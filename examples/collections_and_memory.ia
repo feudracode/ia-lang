@@ -1,0 +1,134 @@
+// Milestone 2 flagship example:
+// - Generic List<T> & deterministic Map<K, V>
+// - Hybrid memory: Zero-GC Arena, deterministic Rc<T>, safe Buffer, and [unsafe] raw pointers
+// - Pure contracted functions verified by automatic property-based fuzzing
+
+pub fn sum_list(xs: List<i64>) -> i64 [pure]
+    requires(list_len(xs) >= 0)
+{
+    let mut total = 0
+    for x in xs {
+        total = total + x
+    }
+    total
+}
+
+pub fn clamp_score(x: i64, lo: i64, hi: i64) -> i64 [pure]
+    requires(lo <= hi)
+    ensures(res => res >= lo && res <= hi)
+{
+    if x < lo {
+        return lo
+    }
+    if x > hi {
+        return hi
+    }
+    x
+}
+
+// Low-level [unsafe] raw byte copy between two Buffers using raw addresses.
+pub fn raw_copy_bytes(dst: Buffer, src: Buffer, n: u64) [unsafe] {
+    let dst_addr = buf_ptr(dst)
+    let src_addr = buf_ptr(src)
+    mem_copy(dst_addr, src_addr, n)
+}
+
+pub fn xor_checksum_unsafe(b: Buffer) -> u64 [unsafe] {
+    let base = buf_ptr(b)
+    let len = buf_len(b)
+    let mut acc: u64 = 0
+    for i in 0..len {
+        let byte = ptr_read_u8(ptr_offset(base, i))
+        acc = acc ^ byte
+    }
+    acc
+}
+
+pub fn main() [io, unsafe] {
+    // 1. Dynamic List<T> + indexing + for-in iteration
+    let nums = [10, 20, 30]
+    list_push(nums, 40)
+    nums[0] = 15
+    print("List sum: ")
+    println(sum_list(nums))
+
+    // 2. Deterministic Map<str, i64>
+    let scores: Map<str, i64> = map_new()
+    map_set(scores, "alice", 95)
+    map_set(scores, "bob", 88)
+    print("Alice score: ")
+    match map_get(scores, "alice") {
+        some(s) => println(s),
+        none => println(0),
+    }
+
+    // 3. Deterministic Rc<T>
+    let cell = rc_new(42)
+    let alias = rc_clone(cell)
+    print("Rc count before drop: ")
+    println(rc_count(cell))
+    let rem = rc_drop(alias)
+    print("Rc count after drop: ")
+    println(rem)
+
+    // 4. Zero-GC Arena + [unsafe] raw copy & checksum
+    let arena = arena_new(256)
+    let a = arena_alloc(arena, 16)
+    let b = arena_alloc(arena, 16)
+    buf_set_u8(a, 0, 0xAA)
+    buf_set_u8(a, 1, 0x55)
+    raw_copy_bytes(b, a, 2)
+    print("Arena used bytes: ")
+    println(arena_used(arena))
+    print("Unsafe XOR checksum: ")
+    println(xor_checksum_unsafe(b))
+    arena_reset(arena)
+}
+
+test "List<T> literals, push, pop, index, and equality" {
+    let xs = [1, 2, 3]
+    list_push(xs, 4)
+    assert list_len(xs) == 4
+    assert xs[3] == 4
+    xs[1] = 20
+    assert xs == [1, 20, 3, 4]
+    assert list_pop(xs) == some(4)
+    assert list_get(xs, 99) == none
+    assert sum_list(xs) == 24
+}
+
+test "Map<K, V> insert, overwrite, lookup, and remove" {
+    let m: Map<str, i64> = map_new()
+    map_set(m, "k1", 10)
+    map_set(m, "k2", 20)
+    map_set(m, "k1", 99)
+    assert map_len(m) == 2
+    assert map_has(m, "k2")
+    assert map_get(m, "k1") == some(99)
+    assert map_remove(m, "k1") == some(99)
+    assert !map_has(m, "k1")
+    assert map_len(m) == 1
+}
+
+test "Rc<T> deterministic refcounting" {
+    let r1 = rc_new(123)
+    assert rc_count(r1) == 1
+    let r2 = rc_clone(r1)
+    assert rc_count(r1) == 2
+    assert rc_get(r2) == 123
+    assert rc_drop(r2) == 1
+    assert rc_count(r1) == 1
+    assert rc_drop(r1) == 0
+}
+
+test "Arena bump allocation, reset, and [unsafe] raw copy" {
+    let arena = arena_new(128)
+    let b1 = arena_alloc(arena, 10)
+    let b2 = arena_alloc(arena, 10)
+    assert arena_used(arena) == 32
+    buf_set_i64(b1, 0, 123456789)
+    raw_copy_bytes(b2, b1, 8)
+    assert buf_get_i64(b2, 0) == 123456789
+    arena_reset(arena)
+    assert arena_used(arena) == 0
+}

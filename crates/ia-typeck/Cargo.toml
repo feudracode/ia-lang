@@ -1,0 +1,9 @@
+[package]
+name = "ia-typeck"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ia-diagnostics.workspace = true
+ia-ast.workspace = true

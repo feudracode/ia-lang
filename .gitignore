@@ -1,0 +1,9 @@
+/target
+**/*.rs.bk
+*.wasm
+*.o
+.DS_Store
+.vscode/
+playground/dist/
+playground/node_modules/
+playground/pkg/

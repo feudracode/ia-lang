@@ -1,0 +1,9 @@
+[package]
+name = "ia-ir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ia-ast.workspace = true
+ia-typeck.workspace = true

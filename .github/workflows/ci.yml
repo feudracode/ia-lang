@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test-and-parity:
+    name: Build, Unit Tests & Dual-Backend Parity (WASM == Cranelift Native)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run full workspace tests (including WASM == Cranelift parity)
+        run: cargo test --workspace
+      - name: Build CLI and verify example binaries & contract fuzzing
+        run: |
+          cargo run -p ia-cli -- check examples/transfer.ia
+          cargo run -p ia-cli -- test --target both --fuzz 64 examples/transfer.ia
+          cargo run -p ia-cli -- test --target both --fuzz 64 examples/shapes_and_fib.ia
+          cargo run -p ia-cli -- test --target both --fuzz 64 examples/collections_and_memory.ia
+          cargo run -p ia-cli -- build --target wasm examples/transfer.ia -o /tmp/transfer.wasm
+          cargo run -p ia-cli -- build --target native examples/collections_and_memory.ia -o /tmp/collections_native
+          /tmp/collections_native

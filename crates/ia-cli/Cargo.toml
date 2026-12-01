@@ -1,0 +1,23 @@
+[package]
+name = "ia-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ia"
+path = "src/main.rs"
+
+[dependencies]
+ia-diagnostics.workspace = true
+ia-ast.workspace = true
+ia-parser.workspace = true
+ia-typeck.workspace = true
+ia-surface.workspace = true
+ia-ir.workspace = true
+ia-codegen-wasm.workspace = true
+ia-codegen-cranelift.workspace = true
+ia-runtime.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true

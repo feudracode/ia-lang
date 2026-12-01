@@ -1,0 +1,57 @@
+// Algorithms, enums, floating-point math, and dual-backend parity demo.
+
+pub enum Shape {
+    Circle(f64),
+    Rect(f64, f64),
+    Triangle(f64, f64),
+}
+
+pub fn area(s: Shape) -> f64 [pure] {
+    match s {
+        Shape::Circle(r) => 3.14159265 * r * r,
+        Shape::Rect(w, h) => w * h,
+        Shape::Triangle(b, h) => 0.5 * b * h,
+    }
+}
+
+pub fn fib_rec(n: i64) -> i64 [pure]
+    requires(n >= 0)
+    ensures(res => res >= 0)
+{
+    if n <= 1 {
+        return n
+    }
+    fib_rec(n - 1) + fib_rec(n - 2)
+}
+
+pub fn fib_iter(n: i64) -> i64 [pure]
+    requires(n >= 0)
+    ensures(res => res >= 0)
+{
+    let mut a = 0
+    let mut b = 1
+    for i in 0..n {
+        let next = a + b
+        a = b
+        b = next
+    }
+    a
+}
+
+pub fn main() [io] {
+    print("fib(20) = ")
+    println(fib_iter(20))
+    print("rect area = ")
+    println(area(Shape::Rect(6.0, 7.0)))
+}
+
+test "recursive and iterative fibonacci match" {
+    for n in 0..16 {
+        assert fib_rec(n) == fib_iter(n)
+    }
+}
+
+test "shape areas" {
+    assert area(Shape::Rect(4.0, 5.0)) == 20.0
+    assert area(Shape::Triangle(10.0, 6.0)) == 30.0
+}

@@ -1,0 +1,834 @@
+//! Dual-backend conformance & parity test suite.
+//!
+//! Every runtime test compiles the same IA source to BOTH:
+//!   1. WebAssembly (`wasm-encoder`, validated by `wasmparser`, executed via `wasmtime`)
+//!   2. Native x86_64/ARM64 machine code (`cranelift-jit`)
+//! and asserts bit-for-bit identical stdout and trap behavior.
+
+use ia_diagnostics::DiagnosticCategory;
+use ia_runtime::{run_parity, RunOutcome};
+
+fn check_source(src: &str) -> (ia_ast::Program, ia_typeck::CheckedProgram, Vec<ia_diagnostics::Diagnostic>) {
+    let parsed = ia_parser::parse(src, "test.ia");
+    let mut diags = parsed.diagnostics;
+    let checked = ia_typeck::check(&parsed.program, src, "test.ia");
+    diags.extend(checked.diagnostics.clone());
+    (parsed.program, checked, diags)
+}
+
+fn eval_parity(src: &str) -> RunOutcome {
+    let (prog, checked, diags) = check_source(src);
+    assert!(
+        diags.is_empty(),
+        "unexpected compiler diagnostics:\n{diags:#?}"
+    );
+    let ir = ia_ir::lower(&prog, &checked);
+    run_parity(&ir, "main").expect("parity execution failed")
+}
+
+#[test]
+fn parity_arithmetic_and_precedence() {
+    let out = eval_parity(
+        r#"
+fn main() [io] {
+    println(2 + 3 * 4)
+    println((2 + 3) * 4)
+    println(-10 + 25)
+    println(17 / 5)
+    println(17 % 5)
+    println(abs(-42))
+    println(min(9, 3))
+    println(max(9, 3))
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "14\n20\n15\n3\n2\n42\n3\n9\n");
+}
+
+#[test]
+fn parity_unsigned_and_bitwise() {
+    let out = eval_parity(
+        r#"
+fn xor_mix(a: u64, b: u64) -> u64 [pure] {
+    let x = (a ^ b) | 1
+    (x << 2) >> 1
+}
+
+fn main() [io] {
+    let v: u64 = xor_mix(10, 6)
+    println(v)
+    println(15 & 6)
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "26\n6\n");
+}
+
+#[test]
+fn parity_floats_and_comparisons() {
+    let out = eval_parity(
+        r#"
+fn main() [io] {
+    let a = 2.5
+    let b = 4.0
+    println(a * b)
+    println(-a + 3.5)
+    println(a < b)
+    println(a >= b)
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "10.0\n1.0\ntrue\nfalse\n");
+}
+
+#[test]
+fn parity_short_circuit_boolean() {
+    let out = eval_parity(
+        r#"
+fn bomb() -> bool [pure] {
+    assert false, "should_not_run"
+    true
+}
+
+fn main() [io] {
+    let a = false && bomb()
+    let b = true || bomb()
+    println(a)
+    println(b)
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "false\ntrue\n");
+}
+
+#[test]
+fn parity_loops_break_and_continue() {
+    let out = eval_parity(
+        r#"
+fn main() [io] {
+    let mut sum = 0
+    for i in 0..10 {
+        if i % 2 == 0 {
+            continue
+        }
+        if i == 9 {
+            break
+        }
+        sum = sum + i
+    }
+    println(sum)
+
+    let mut n = 5
+    let mut fact = 1
+    while n > 1 {
+        fact = fact * n
+        n = n - 1
+    }
+    println(fact)
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    // 1 + 3 + 5 + 7 = 16; 5! = 120
+    assert_eq!(out.stdout, "16\n120\n");
+}
+
+#[test]
+fn parity_recursion_fibonacci() {
+    let out = eval_parity(
+        r#"
+fn fib(n: i64) -> i64 [pure] {
+    if n <= 1 {
+        return n
+    }
+    fib(n - 1) + fib(n - 2)
+}
+
+fn main() [io] {
+    println(fib(15))
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "610\n");
+}
+
+#[test]
+fn parity_structs_nested_and_equality() {
+    let out = eval_parity(
+        r#"
+struct Point { x: i64, y: i64 }
+struct Segment { a: Point, b: Point }
+
+fn manhattan(s: Segment) -> i64 [pure] {
+    abs(s.a.x - s.b.x) + abs(s.a.y - s.b.y)
+}
+
+fn main() [io] {
+    let p1 = Point { x: 2, y: 3 }
+    let p2 = Point { x: 10, y: -1 }
+    let s1 = Segment { a: p1, b: p2 }
+    let s2 = Segment { a: Point { x: 2, y: 3 }, b: Point { x: 10, y: -1 } }
+    let s3 = Segment { a: Point { x: 0, y: 0 }, b: p2 }
+    println(manhattan(s1))
+    println(s1 == s2)
+    println(s1 == s3)
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "12\ntrue\nfalse\n");
+}
+
+#[test]
+fn parity_enums_payloads_and_match() {
+    let out = eval_parity(
+        r#"
+enum Expr {
+    Num(i64),
+    Add(i64, i64),
+    Zero,
+}
+
+fn eval(e: Expr) -> i64 [pure] {
+    match e {
+        Expr::Num(n) => n,
+        Expr::Add(a, b) => a + b,
+        Expr::Zero => 0,
+    }
+}
+
+fn main() [io] {
+    println(eval(Expr::Num(7)))
+    println(eval(Expr::Add(19, 23)))
+    println(eval(Expr::Zero))
+    println(Expr::Add(1, 2) == Expr::Add(1, 2))
+    println(Expr::Add(1, 2) == Expr::Add(1, 3))
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "7\n42\n0\ntrue\nfalse\n");
+}
+
+#[test]
+fn parity_option_result_and_try_propagation() {
+    let out = eval_parity(
+        r#"
+fn safe_div(a: i64, b: i64) -> Result<i64, str> [pure] {
+    if b == 0 {
+        return err("div_zero")
+    }
+    ok(a / b)
+}
+
+fn chain(a: i64, b: i64, c: i64) -> Result<i64, str> [pure] {
+    let x = safe_div(a, b)?
+    let y = safe_div(x, c)?
+    ok(y + 1)
+}
+
+fn find_even(x: i64) -> Option<i64> [pure] {
+    if x % 2 == 0 {
+        some(x)
+    } else {
+        none
+    }
+}
+
+fn double_even(x: i64) -> Option<i64> [pure] {
+    let v = find_even(x)?
+    some(v * 2)
+}
+
+fn main() [io] {
+    println(chain(100, 5, 2) == ok(11))
+    println(chain(100, 0, 2) == err("div_zero"))
+    println(double_even(6) == some(12))
+    println(double_even(7) == none)
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "true\ntrue\ntrue\ntrue\n");
+}
+
+#[test]
+fn parity_strings_and_escapes() {
+    let out = eval_parity(
+        r#"
+fn main() [io] {
+    let a = "hello"
+    let b = "hello"
+    let c = "world!"
+    println(a)
+    println(a == b)
+    println(a != c)
+    println(str_len(c))
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "hello\ntrue\ntrue\n6\n");
+}
+
+#[test]
+fn parity_contracts_pass_and_trap_identically() {
+    let ok_src = r#"
+fn withdraw(balance: u64, amount: u64) -> Result<u64, str> [pure]
+    requires(amount > 0)
+    ensures(res => match res {
+        ok(next) => next == balance - amount,
+        err(_) => amount > balance,
+    })
+{
+    if amount > balance {
+        return err("insufficient")
+    }
+    ok(balance - amount)
+}
+
+fn main() [io] {
+    println(withdraw(100, 30) == ok(70))
+    println(withdraw(100, 200) == err("insufficient"))
+}
+"#;
+    let out = eval_parity(ok_src);
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "true\ntrue\n");
+
+    // Precondition violation must trap identically on both backends
+    let pre_fail = r#"
+fn positive(x: i64) -> i64 [pure]
+    requires(x > 0)
+{
+    x
+}
+
+fn main() [io] {
+    println(positive(-5))
+}
+"#;
+    let trap_out = eval_parity(pre_fail);
+    assert!(
+        trap_out
+            .trap
+            .as_deref()
+            .is_some_and(|m| m.contains("precondition failed")),
+        "expected precondition trap, got {trap_out:?}"
+    );
+
+    // Postcondition violation on early return must trap identically on both backends
+    let post_fail = r#"
+fn buggy_abs(x: i64) -> i64 [pure]
+    ensures(res => res >= 0)
+{
+    if x < 0 {
+        return x
+    }
+    x
+}
+
+fn main() [io] {
+    println(buggy_abs(-3))
+}
+"#;
+    let post_trap = eval_parity(post_fail);
+    assert!(
+        post_trap
+            .trap
+            .as_deref()
+            .is_some_and(|m| m.contains("postcondition")),
+        "expected postcondition trap, got {post_trap:?}"
+    );
+}
+
+#[test]
+fn parity_examples_files_pass_all_tests() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+
+    for rel in ["examples/transfer.ia", "examples/shapes_and_fib.ia"] {
+        let path = root.join(rel);
+        let src = std::fs::read_to_string(&path).expect("read example");
+        let (prog, checked, diags) = check_source(&src);
+        assert!(diags.is_empty(), "{rel} diagnostics: {diags:#?}");
+        let ir = ia_ir::lower(&prog, &checked);
+
+        // Verify main parity
+        let main_out = run_parity(&ir, "main").expect("main parity");
+        assert!(main_out.trap.is_none(), "{rel} main trapped: {main_out:?}");
+
+        // Verify all inline tests pass with parity
+        assert!(!ir.tests.is_empty(), "{rel} should have inline tests");
+        for t in &ir.tests {
+            let tout = run_parity(&ir, &t.export_name).expect("test parity");
+            assert!(
+                tout.trap.is_none(),
+                "{rel} test `{}` failed: {:?}",
+                t.display_name,
+                tout.trap
+            );
+        }
+    }
+}
+
+#[test]
+fn diagnostics_catch_effect_violation_with_patch() {
+    let src = r#"
+fn calc(x: i64) -> i64 [pure] {
+    println(x)
+    x + 1
+}
+"#;
+    let (_, _, diags) = check_source(src);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].code, "E0302");
+    assert_eq!(diags[0].category, DiagnosticCategory::EffectViolation);
+    assert!(!diags[0].suggested_patches.is_empty());
+    assert!(diags[0].suggested_patches[0].with.contains("[io]"));
+}
+
+#[test]
+fn diagnostics_catch_effect_in_contract() {
+    let src = r#"
+fn log_and_true(x: i64) -> bool [io] {
+    println(x)
+    true
+}
+
+fn f(x: i64) -> i64 [io]
+    requires(log_and_true(x))
+{
+    x
+}
+"#;
+    let (_, _, diags) = check_source(src);
+    assert!(diags.iter().any(|d| d.code == "E0303"));
+}
+
+#[test]
+fn diagnostics_catch_non_exhaustive_match() {
+    let src = r#"
+enum Color { Red, Green, Blue }
+
+fn code(c: Color) -> i64 [pure] {
+    match c {
+        Color::Red => 1,
+        Color::Green => 2,
+    }
+}
+"#;
+    let (_, _, diags) = check_source(src);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].code, "E0401");
+    assert!(diags[0].message.contains("Color::Blue"));
+}
+
+#[test]
+fn diagnostics_catch_immutable_assignment_and_typos() {
+    let src = r#"
+fn f() -> i64 [pure] {
+    let count = 1
+    count = 2
+    cont
+}
+"#;
+    let (_, _, diags) = check_source(src);
+    let immut = diags.iter().find(|d| d.code == "E0205").expect("E0205");
+    assert!(immut.suggested_patches[0].with.contains("let mut count"));
+
+    let typo = diags.iter().find(|d| d.code == "E0201").expect("E0201");
+    assert!(typo.in_scope_alternatives.contains(&"count".to_string()));
+}
+
+#[test]
+fn formatter_is_idempotent_and_surface_shrinks_context() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let transfer_path = manifest_dir
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples/transfer.ia");
+    let src = std::fs::read_to_string(&transfer_path).unwrap();
+
+    let p1 = ia_parser::parse(&src, "transfer.ia");
+    assert!(p1.diagnostics.is_empty());
+    let fmt1 = ia_ast::fmt_ast::format_program(&p1.program);
+    let p2 = ia_parser::parse(&fmt1, "transfer.ia");
+    assert!(p2.diagnostics.is_empty(), "formatted output failed to reparse: {:?}", p2.diagnostics);
+    let fmt2 = ia_ast::fmt_ast::format_program(&p2.program);
+    assert_eq!(fmt1, fmt2, "formatter must be idempotent");
+
+    let surface = ia_surface::extract_surface(
+        "transfer",
+        &p1.program,
+        &ia_surface::SurfaceOptions::default(),
+    );
+    assert!(surface.contains("pub fn apply_transfer"));
+    assert!(surface.contains("requires("));
+    assert!(surface.len() < src.len() / 2, "surface should reduce size significantly");
+}
+
+#[test]
+fn formatter_preserves_operator_precedence() {
+    let src = r#"
+fn main() [io] {
+    println((2 + 3) * 4)
+    println(10 - (3 - 1))
+    println(!(true && false))
+}
+"#;
+    let orig = eval_parity(src);
+    let parsed = ia_parser::parse(src, "prec.ia");
+    assert!(parsed.diagnostics.is_empty());
+    let formatted = ia_ast::fmt_ast::format_program(&parsed.program);
+    let after = eval_parity(&formatted);
+    assert_eq!(orig, after, "formatter changed expression semantics:\n{formatted}");
+    assert_eq!(after.stdout, "20\n8\ntrue\n");
+}
+
+#[test]
+fn skill_md_examples_compile_and_pass_parity() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let skill = std::fs::read_to_string(root.join("SKILL.md")).expect("read SKILL.md");
+
+    let mut blocks = Vec::new();
+    let mut in_fence = false;
+    let mut current = String::new();
+    for line in skill.lines() {
+        if !in_fence && line.trim_start().starts_with("```rust") {
+            in_fence = true;
+            current.clear();
+        } else if in_fence && line.trim_start().starts_with("```") {
+            in_fence = false;
+            blocks.push(current.clone());
+        } else if in_fence {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+
+    assert!(blocks.len() >= 5, "expected at least 5 code blocks in SKILL.md");
+
+    for (idx, code) in blocks.iter().enumerate() {
+        let (prog, checked, diags) = check_source(code);
+        assert!(
+            diags.is_empty(),
+            "SKILL.md block #{idx} failed checks:\n{code}\n{diags:#?}"
+        );
+        let ir = ia_ir::lower(&prog, &checked);
+        let wasm = ia_codegen_wasm::compile_wasm(&ir)
+            .unwrap_or_else(|e| panic!("SKILL.md block #{idx} WASM failed: {e}"));
+        assert!(!wasm.is_empty());
+        let obj = ia_codegen_cranelift::compile_object(&ir)
+            .unwrap_or_else(|e| panic!("SKILL.md block #{idx} Cranelift failed: {e}"));
+        assert!(!obj.is_empty());
+
+        for t in &ir.tests {
+            let tout = run_parity(&ir, &t.export_name)
+                .unwrap_or_else(|e| panic!("SKILL.md block #{idx} test `{}` parity failed: {e}", t.display_name));
+            assert!(
+                tout.trap.is_none(),
+                "SKILL.md block #{idx} test `{}` trapped: {:?}",
+                t.display_name,
+                tout.trap
+            );
+        }
+    }
+}
+
+#[test]
+fn aot_native_binary_matches_wasm_output() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = std::fs::read_to_string(root.join("examples/transfer.ia")).expect("read transfer.ia");
+    let (prog, checked, diags) = check_source(&src);
+    assert!(diags.is_empty(), "diagnostics: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+
+    let wasm_out = ia_runtime::run_module(&ir, "main", ia_runtime::Target::Wasm).expect("wasm run");
+    assert!(wasm_out.trap.is_none());
+
+    let obj = ia_codegen_cranelift::compile_object(&ir).expect("compile native object");
+    let tmp = std::env::temp_dir();
+    let pid = std::process::id();
+    let obj_path = tmp.join(format!("ia_test_aot_{pid}.o"));
+    let shim_path = tmp.join(format!("ia_test_aot_shim_{pid}.c"));
+    let bin_path = tmp.join(format!("ia_test_aot_bin_{pid}"));
+
+    std::fs::write(&obj_path, obj).expect("write .o");
+    std::fs::write(&shim_path, ia_codegen_cranelift::NATIVE_RUNTIME_SHIM_C).expect("write shim.c");
+
+    let link = std::process::Command::new("cc")
+        .arg(&obj_path)
+        .arg(&shim_path)
+        .arg("-lm")
+        .arg("-o")
+        .arg(&bin_path)
+        .status()
+        .expect("invoke cc");
+    assert!(link.success(), "linking standalone native binary failed");
+
+    let run = std::process::Command::new(&bin_path)
+        .output()
+        .expect("execute standalone native binary");
+
+    let _ = std::fs::remove_file(&obj_path);
+    let _ = std::fs::remove_file(&shim_path);
+    let _ = std::fs::remove_file(&bin_path);
+
+    assert!(run.status.success(), "native binary exited non-zero");
+    let native_stdout = String::from_utf8_lossy(&run.stdout);
+    assert_eq!(native_stdout, wasm_out.stdout);
+}
+
+#[test]
+fn parity_list_operations_growth_and_bounds_trap() {
+    let out = eval_parity(
+        r#"
+fn main() [io] {
+    let xs: List<i64> = list_new()
+    for i in 0..12 {
+        list_push(xs, i * i)
+    }
+    println(list_len(xs))
+    println(xs[11])
+    xs[0] = 999
+    let mut sum = 0
+    for x in xs {
+        sum = sum + x
+    }
+    println(sum)
+    println(list_pop(xs) == some(121))
+    println(list_get(xs, 50) == none)
+    println([1, 2, 3] == [1, 2, 3])
+    println([1, 2, 3] == [1, 2, 4])
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    // sum of squares 0..12 = 506, + 999 = 1505
+    assert_eq!(out.stdout, "12\n121\n1505\ntrue\ntrue\ntrue\nfalse\n");
+
+    // Out-of-bounds index must trap identically on WASM and Native
+    let oob = eval_parity(
+        r#"
+fn main() [io] {
+    let xs = [10, 20]
+    println(xs[5])
+}
+"#,
+    );
+    assert!(
+        oob.trap
+            .as_deref()
+            .is_some_and(|m| m.contains("list index out of bounds")),
+        "expected list OOB trap, got {oob:?}"
+    );
+}
+
+#[test]
+fn parity_map_operations_and_growth() {
+    let out = eval_parity(
+        r#"
+fn main() [io] {
+    let m: Map<str, i64> = map_new()
+    map_set(m, "a", 1)
+    map_set(m, "b", 2)
+    map_set(m, "c", 3)
+    map_set(m, "d", 4)
+    map_set(m, "e", 5)
+    map_set(m, "b", 200)
+    println(map_len(m))
+    println(map_has(m, "e"))
+    println(map_get(m, "b") == some(200))
+    println(map_remove(m, "c") == some(3))
+    println(map_len(m))
+    println(map_get(m, "c") == none)
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "5\ntrue\ntrue\ntrue\n4\ntrue\n");
+}
+
+#[test]
+fn parity_rc_arena_buffer_and_unsafe_pointers() {
+    let out = eval_parity(
+        r#"
+fn copy_and_xor(dst: Buffer, src: Buffer, len: u64) -> u64 [unsafe] {
+    let d = buf_ptr(dst)
+    let s = buf_ptr(src)
+    mem_copy(d, s, len)
+    let mut x: u64 = 0
+    for i in 0..4 {
+        x = x ^ ptr_read_u8(ptr_offset(d, i))
+    }
+    x
+}
+
+fn main() [io, unsafe] {
+    // Deterministic Rc<T>
+    let r = rc_new(77)
+    let r2 = rc_clone(r)
+    println(rc_count(r))
+    println(rc_get(r2))
+    println(rc_drop(r2))
+    println(rc_drop(r))
+
+    // Zero-GC Arena + Buffer + [unsafe]
+    let arena = arena_new(128)
+    let a = arena_alloc(arena, 16)
+    let b = arena_alloc(arena, 16)
+    println(arena_used(arena))
+    buf_set_u8(a, 0, 0x10)
+    buf_set_u8(a, 1, 0x20)
+    buf_set_u8(a, 2, 0x05)
+    buf_set_u8(a, 3, 0x00)
+    println(copy_and_xor(b, a, 4))
+    buf_set_i64(b, 8, -987654321)
+    println(buf_get_i64(b, 8))
+    arena_reset(arena)
+    println(arena_used(arena))
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    // 0x10 ^ 0x20 ^ 0x05 = 0x35 = 53
+    assert_eq!(out.stdout, "2\n77\n1\n0\n32\n53\n-987654321\n0\n");
+
+    // Reading a dropped Rc must trap identically on both backends
+    let dropped_rc = eval_parity(
+        r#"
+fn main() [io] {
+    let r = rc_new(10)
+    let _ = rc_drop(r)
+    println(rc_get(r))
+}
+"#,
+    );
+    assert!(
+        dropped_rc
+            .trap
+            .as_deref()
+            .is_some_and(|m| m.contains("dropped Rc")),
+        "expected dropped Rc trap, got {dropped_rc:?}"
+    );
+}
+
+#[test]
+fn diagnostics_reject_unsafe_call_from_pure_function() {
+    let src = r#"
+fn sneak_ptr(b: Buffer) -> u64 [pure] {
+    buf_ptr(b)
+}
+"#;
+    let (_, _, diags) = check_source(src);
+    assert_eq!(diags.len(), 1);
+    assert_eq!(diags[0].code, "E0302");
+    assert_eq!(diags[0].category, DiagnosticCategory::EffectViolation);
+    assert!(diags[0].suggested_patches[0].with.contains("[unsafe]"));
+}
+
+#[test]
+fn contract_fuzzer_verifies_valid_contracts_and_catches_bugs() {
+    // 1. Valid contracted example (`transfer.ia`) passes 64 fuzz cases on BOTH backends
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let transfer_src = std::fs::read_to_string(root.join("examples/transfer.ia")).unwrap();
+    let (prog, checked, diags) = check_source(&transfer_src);
+    assert!(diags.is_empty());
+    let ir = ia_ir::lower(&prog, &checked);
+
+    let report = ia_runtime::fuzz::fuzz_contracts(
+        &prog,
+        &checked,
+        &ir,
+        &ia_runtime::fuzz::FuzzConfig {
+            cases_per_fn: 64,
+            seed: 42,
+            target: ia_runtime::fuzz::FuzzTarget::Both,
+        },
+    )
+    .expect("fuzz_contracts failed");
+    assert!(report.ok, "transfer.ia fuzz failed: {report:#?}");
+    assert_eq!(report.functions_fuzzed, 2);
+    assert!(report.total_passed > 50);
+
+    // 2. Buggy function with broken postcondition is caught automatically with a counterexample!
+    let buggy_src = r#"
+pub fn buggy_clamp(x: i64, lo: i64, hi: i64) -> i64 [pure]
+    requires(lo <= hi)
+    ensures(res => res >= lo && res <= hi)
+{
+    if x < lo {
+        return lo
+    }
+    // BUG: forgot to clamp upper bound `x > hi`!
+    x
+}
+"#;
+    let (bprog, bchecked, bdiags) = check_source(buggy_src);
+    assert!(bdiags.is_empty());
+    let bir = ia_ir::lower(&bprog, &bchecked);
+    let breport = ia_runtime::fuzz::fuzz_contracts(
+        &bprog,
+        &bchecked,
+        &bir,
+        &ia_runtime::fuzz::FuzzConfig {
+            cases_per_fn: 64,
+            seed: 42,
+            target: ia_runtime::fuzz::FuzzTarget::Both,
+        },
+    )
+    .expect("buggy fuzz run failed");
+    assert!(!breport.ok, "fuzzer should have caught buggy_clamp");
+    assert_eq!(breport.total_failed, 1);
+    let ce = breport.functions[0]
+        .counterexample
+        .as_ref()
+        .expect("expected counterexample");
+    assert!(ce.error.contains("postcondition"));
+}
+
+#[test]
+fn parity_collections_and_memory_example_and_aot() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = std::fs::read_to_string(root.join("examples/collections_and_memory.ia"))
+        .expect("read collections_and_memory.ia");
+    let (prog, checked, diags) = check_source(&src);
+    assert!(diags.is_empty(), "diagnostics: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+
+    let main_out = run_parity(&ir, "main").expect("main parity");
+    assert!(main_out.trap.is_none());
+    assert!(main_out.stdout.contains("List sum: 105"));
+    assert!(main_out.stdout.contains("Unsafe XOR checksum: 255"));
+
+    for t in &ir.tests {
+        let tout = run_parity(&ir, &t.export_name).expect("test parity");
+        assert!(tout.trap.is_none(), "test `{}` failed: {:?}", t.display_name, tout.trap);
+    }
+
+    let frep = ia_runtime::fuzz::fuzz_contracts(
+        &prog,
+        &checked,
+        &ir,
+        &ia_runtime::fuzz::FuzzConfig {
+            cases_per_fn: 48,
+            seed: 7,
+            target: ia_runtime::fuzz::FuzzTarget::Both,
+        },
+    )
+    .expect("fuzz collections_and_memory.ia");
+    assert!(frep.ok, "fuzz failed: {frep:#?}");
+    assert_eq!(frep.functions_fuzzed, 2);
+}

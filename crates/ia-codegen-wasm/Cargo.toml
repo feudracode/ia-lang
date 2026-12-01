@@ -1,0 +1,10 @@
+[package]
+name = "ia-codegen-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ia-ir.workspace = true
+wasm-encoder.workspace = true
+wasmparser.workspace = true

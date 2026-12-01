@@ -1,0 +1,59 @@
+// Flagship example: Banking transfer with strict effects, contracts, Result, and inline tests.
+
+pub struct Transfer {
+    from: u64,
+    to: u64,
+    amount: u64,
+}
+
+pub fn apply_transfer(balance: u64, tx: Transfer) -> Result<u64, str> [pure]
+    requires(tx.amount > 0)
+    ensures(res => match res {
+        ok(next) => next == balance - tx.amount,
+        err(_) => tx.amount > balance,
+    })
+{
+    if tx.amount > balance {
+        return err("insufficient_funds")
+    }
+    ok(balance - tx.amount)
+}
+
+pub fn batch_two(balance: u64, a: Transfer, b: Transfer) -> Result<u64, str> [pure]
+    requires(a.amount > 0 && b.amount > 0)
+{
+    let after_a = apply_transfer(balance, a)?
+    let after_b = apply_transfer(after_a, b)?
+    ok(after_b)
+}
+
+pub fn main() [io] {
+    let t1 = Transfer { from: 1, to: 2, amount: 35 }
+    let t2 = Transfer { from: 1, to: 3, amount: 40 }
+    match batch_two(100, t1, t2) {
+        ok(rem) => {
+            print("Remaining balance: ")
+            println(rem)
+        },
+        err(reason) => {
+            print("Transfer failed: ")
+            println(reason)
+        },
+    }
+}
+
+test "apply_transfer succeeds within balance" {
+    let tx = Transfer { from: 1, to: 2, amount: 40 }
+    assert apply_transfer(100, tx) == ok(60)
+}
+
+test "apply_transfer rejects overdraft" {
+    let tx = Transfer { from: 1, to: 2, amount: 500 }
+    assert apply_transfer(100, tx) == err("insufficient_funds")
+}
+
+test "batch_two propagates error via ?" {
+    let a = Transfer { from: 1, to: 2, amount: 70 }
+    let b = Transfer { from: 1, to: 3, amount: 50 }
+    assert batch_two(100, a, b) == err("insufficient_funds")
+}

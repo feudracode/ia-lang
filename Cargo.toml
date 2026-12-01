@@ -1,0 +1,45 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/ia-diagnostics",
+    "crates/ia-ast",
+    "crates/ia-lexer",
+    "crates/ia-parser",
+    "crates/ia-typeck",
+    "crates/ia-surface",
+    "crates/ia-ir",
+    "crates/ia-codegen-wasm",
+    "crates/ia-codegen-cranelift",
+    "crates/ia-runtime",
+    "crates/ia-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[workspace.dependencies]
+ia-diagnostics = { path = "crates/ia-diagnostics" }
+ia-ast = { path = "crates/ia-ast" }
+ia-lexer = { path = "crates/ia-lexer" }
+ia-parser = { path = "crates/ia-parser" }
+ia-typeck = { path = "crates/ia-typeck" }
+ia-surface = { path = "crates/ia-surface" }
+ia-ir = { path = "crates/ia-ir" }
+ia-codegen-wasm = { path = "crates/ia-codegen-wasm" }
+ia-codegen-cranelift = { path = "crates/ia-codegen-cranelift" }
+ia-runtime = { path = "crates/ia-runtime" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+clap = { version = "4.6", features = ["derive"] }
+wasm-encoder = "0.263.0"
+wasmparser = "0.263.0"
+wasmtime = "51.0.0"
+cranelift-codegen = "0.138.0"
+cranelift-frontend = "0.138.0"
+cranelift-module = "0.138.0"
+cranelift-jit = "0.138.0"
+cranelift-object = "0.138.0"
+cranelift-native = "0.138.0"

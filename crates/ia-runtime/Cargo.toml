@@ -1,0 +1,19 @@
+[package]
+name = "ia-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ia-ast.workspace = true
+ia-typeck.workspace = true
+ia-ir.workspace = true
+ia-codegen-wasm.workspace = true
+ia-codegen-cranelift.workspace = true
+wasmtime.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+ia-diagnostics.workspace = true
+ia-parser.workspace = true
+ia-surface.workspace = true
