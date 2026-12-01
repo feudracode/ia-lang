@@ -13,6 +13,7 @@ pub enum Ty {
     F64,
     Bool,
     Str,
+    Html,
     Unit,
     Struct(String),
     Enum(String),
@@ -45,6 +46,7 @@ impl fmt::Display for Ty {
             Ty::F64 => write!(f, "f64"),
             Ty::Bool => write!(f, "bool"),
             Ty::Str => write!(f, "str"),
+            Ty::Html => write!(f, "Html"),
             Ty::Unit => write!(f, "unit"),
             Ty::Struct(n) | Ty::Enum(n) => write!(f, "{n}"),
             Ty::Option(t) => write!(f, "Option<{t}>"),
@@ -86,6 +88,7 @@ pub struct CheckedProgram {
     pub structs: HashMap<String, StructDef>,
     pub enums: HashMap<String, EnumDef>,
     pub functions: HashMap<String, FnSig>,
+    pub hot_reload_structs: HashSet<String>,
     /// Resolved expression types keyed by `(span.start, span.end)`.
     pub expr_types: HashMap<(usize, usize), Ty>,
     pub diagnostics: Vec<Diagnostic>,
@@ -98,6 +101,7 @@ pub fn check(program: &Program, source: &str, file: &str) -> CheckedProgram {
         structs: checker.structs,
         enums: checker.enums,
         functions: checker.functions,
+        hot_reload_structs: checker.hot_reload_structs,
         expr_types: checker.expr_types,
         diagnostics: checker.diagnostics,
     }
@@ -117,6 +121,7 @@ struct Checker<'a> {
     structs: HashMap<String, StructDef>,
     enums: HashMap<String, EnumDef>,
     functions: HashMap<String, FnSig>,
+    hot_reload_structs: HashSet<String>,
     expr_types: HashMap<(usize, usize), Ty>,
     diagnostics: Vec<Diagnostic>,
     scopes: Vec<HashMap<String, VarInfo>>,
@@ -137,6 +142,7 @@ impl<'a> Checker<'a> {
             structs: HashMap::new(),
             enums: HashMap::new(),
             functions: HashMap::new(),
+            hot_reload_structs: HashSet::new(),
             expr_types: HashMap::new(),
             diagnostics: Vec::new(),
             scopes: Vec::new(),
@@ -205,6 +211,153 @@ impl<'a> Checker<'a> {
                 name: "str_len".into(),
                 params: vec![("s".into(), Ty::Str)],
                 ret: Ty::I64,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "str_concat".into(),
+            FnSig {
+                name: "str_concat".into(),
+                params: vec![("a".into(), Ty::Str), ("b".into(), Ty::Str)],
+                ret: Ty::Str,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "str_eq".into(),
+            FnSig {
+                name: "str_eq".into(),
+                params: vec![("a".into(), Ty::Str), ("b".into(), Ty::Str)],
+                ret: Ty::Bool,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "i64_to_str".into(),
+            FnSig {
+                name: "i64_to_str".into(),
+                params: vec![("n".into(), Ty::I64)],
+                ret: Ty::Str,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "u64_to_str".into(),
+            FnSig {
+                name: "u64_to_str".into(),
+                params: vec![("n".into(), Ty::U64)],
+                ret: Ty::Str,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "bool_to_str".into(),
+            FnSig {
+                name: "bool_to_str".into(),
+                params: vec![("b".into(), Ty::Bool)],
+                ret: Ty::Str,
+                effects: EffectSet::pure(),
+            },
+        );
+
+        // Pure Elm/MVU HTML DSL builtins ([pure])
+        self.functions.insert(
+            "text".into(),
+            FnSig {
+                name: "text".into(),
+                params: vec![("content".into(), Ty::Str)],
+                ret: Ty::Html,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "el".into(),
+            FnSig {
+                name: "el".into(),
+                params: vec![
+                    ("tag".into(), Ty::Str),
+                    ("attrs".into(), Ty::Str),
+                    ("children".into(), Ty::List(Box::new(Ty::Html))),
+                ],
+                ret: Ty::Html,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "div".into(),
+            FnSig {
+                name: "div".into(),
+                params: vec![
+                    ("attrs".into(), Ty::Str),
+                    ("children".into(), Ty::List(Box::new(Ty::Html))),
+                ],
+                ret: Ty::Html,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "span".into(),
+            FnSig {
+                name: "span".into(),
+                params: vec![
+                    ("attrs".into(), Ty::Str),
+                    ("children".into(), Ty::List(Box::new(Ty::Html))),
+                ],
+                ret: Ty::Html,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "h1".into(),
+            FnSig {
+                name: "h1".into(),
+                params: vec![("content".into(), Ty::Str)],
+                ret: Ty::Html,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "p".into(),
+            FnSig {
+                name: "p".into(),
+                params: vec![("content".into(), Ty::Str)],
+                ret: Ty::Html,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "btn".into(),
+            FnSig {
+                name: "btn".into(),
+                params: vec![("label".into(), Ty::Str), ("action".into(), Ty::Str)],
+                ret: Ty::Html,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "on_click".into(),
+            FnSig {
+                name: "on_click".into(),
+                params: vec![("action".into(), Ty::Str)],
+                ret: Ty::Str,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "attr".into(),
+            FnSig {
+                name: "attr".into(),
+                params: vec![("name".into(), Ty::Str), ("value".into(), Ty::Str)],
+                ret: Ty::Str,
+                effects: EffectSet::pure(),
+            },
+        );
+        self.functions.insert(
+            "html_to_str".into(),
+            FnSig {
+                name: "html_to_str".into(),
+                params: vec![("html".into(), Ty::Html)],
+                ret: Ty::Str,
                 effects: EffectSet::pure(),
             },
         );
@@ -585,9 +738,124 @@ impl<'a> Checker<'a> {
         // Pass 3: check function bodies, contracts, and tests
         for item in &program.items {
             match item {
+                Item::Struct(s) => {
+                    if s.attrs.iter().any(|a| a.name == "hot_reload") {
+                        self.hot_reload_structs.insert(s.name.clone());
+                    }
+                }
                 Item::Fn(f) => self.check_fn(f),
                 Item::Test(t) => self.check_test(t),
                 _ => {}
+            }
+        }
+
+        // Pass 4: validate `@hot_reload` state serializability and pure MVU invariants
+        self.check_hot_reload_invariants(program);
+    }
+
+    fn is_hot_reload_serializable(&self, ty: &Ty, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Ty::I64 | Ty::U64 | Ty::F64 | Ty::Bool | Ty::Str | Ty::Html | Ty::Unit => true,
+            Ty::Option(t) | Ty::List(t) => self.is_hot_reload_serializable(t, visited),
+            Ty::Result(ok, err) => {
+                self.is_hot_reload_serializable(ok, visited)
+                    && self.is_hot_reload_serializable(err, visited)
+            }
+            Ty::Struct(name) => {
+                if !visited.insert(format!("S:{name}")) {
+                    return true;
+                }
+                self.structs.get(name).is_some_and(|d| {
+                    d.fields
+                        .iter()
+                        .all(|(_, ft)| self.is_hot_reload_serializable(ft, visited))
+                })
+            }
+            Ty::Enum(name) => {
+                if !visited.insert(format!("E:{name}")) {
+                    return true;
+                }
+                self.enums.get(name).is_some_and(|d| {
+                    d.variants.iter().all(|(_, fts)| {
+                        fts.iter()
+                            .all(|ft| self.is_hot_reload_serializable(ft, visited))
+                    })
+                })
+            }
+            Ty::Arena | Ty::Buffer | Ty::Rc(_) | Ty::Map(_, _) | Ty::Range => false,
+            Ty::Unknown => true,
+        }
+    }
+
+    fn check_hot_reload_invariants(&mut self, program: &Program) {
+        for item in &program.items {
+            match item {
+                Item::Struct(s) if s.attrs.iter().any(|a| a.name == "hot_reload") => {
+                    if let Some(def) = self.structs.get(&s.name).cloned() {
+                        for (field_decl, (fname, fty)) in s.fields.iter().zip(def.fields.iter()) {
+                            let mut visited = HashSet::new();
+                            if !self.is_hot_reload_serializable(fty, &mut visited) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "E0402",
+                                        DiagnosticCategory::TypeError,
+                                        &self.file,
+                                        field_decl.span,
+                                        format!(
+                                            "`@hot_reload` struct `{}` field `{fname}` has non-serializable type `{fty}` (use value types, `str`, `struct`, `enum`, `Option`, `Result`, or `List`)",
+                                            s.name
+                                        ),
+                                    )
+                                    .with_spec_ref("SKILL.md#web-mvu"),
+                                );
+                            }
+                        }
+                    }
+                }
+                Item::Fn(f) if f.attrs.iter().any(|a| a.name == "hot_reload") => {
+                    if !f.effects.is_pure() {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E0304",
+                                DiagnosticCategory::EffectViolation,
+                                &self.file,
+                                f.sig_span,
+                                format!(
+                                    "`@hot_reload` function `{}` must be `[pure]`, found {}",
+                                    f.name, f.effects
+                                ),
+                            )
+                            .with_expected_found("[pure]", f.effects.to_string())
+                            .with_spec_ref("SKILL.md#web-mvu"),
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // If a `@hot_reload` struct is present and MVU entrypoints exist, enforce `[pure]`
+        if !self.hot_reload_structs.is_empty() {
+            for item in &program.items {
+                if let Item::Fn(f) = item {
+                    if matches!(f.name.as_str(), "init" | "update" | "view") && !f.effects.is_pure()
+                    {
+                        self.diagnostics.push(
+                            Diagnostic::error(
+                                "E0304",
+                                DiagnosticCategory::EffectViolation,
+                                &self.file,
+                                f.sig_span,
+                                format!(
+                                    "MVU function `{}` must be `[pure]` for deterministic `@hot_reload`, found {}",
+                                    f.name, f.effects
+                                ),
+                            )
+                            .with_expected_found("[pure]", f.effects.to_string())
+                            .with_spec_ref("SKILL.md#web-mvu"),
+                        );
+                    }
+                }
             }
         }
     }
@@ -601,6 +869,7 @@ impl<'a> Checker<'a> {
                 "f32" | "f64" | "float" => Ty::F64,
                 "bool" => Ty::Bool,
                 "str" => Ty::Str,
+                "Html" => Ty::Html,
                 "unit" => Ty::Unit,
                 "Arena" => Ty::Arena,
                 "Buffer" => Ty::Buffer,
@@ -618,6 +887,7 @@ impl<'a> Checker<'a> {
                             "f64".into(),
                             "bool".into(),
                             "str".into(),
+                            "Html".into(),
                             "unit".into(),
                             "Arena".into(),
                             "Buffer".into(),
@@ -1018,6 +1288,10 @@ impl<'a> Checker<'a> {
                 let lt = self.check_expr(left, None);
                 let rt = self.check_expr(right, if lt != Ty::Unknown { Some(&lt) } else { None });
                 match op {
+                    BinOp::Add if lt == Ty::Str => {
+                        self.expect_type(&Ty::Str, &rt, right.span, "string concatenation `+` requires `str` operands");
+                        Ty::Str
+                    }
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                         if lt != Ty::Unknown && !lt.is_numeric() {
                             self.diagnostics.push(Diagnostic::error(
@@ -1535,14 +1809,14 @@ impl<'a> Checker<'a> {
                 ));
             } else {
                 let arg_ty = self.check_expr(&args[0], None);
-                if !matches!(arg_ty, Ty::I64 | Ty::U64 | Ty::F64 | Ty::Bool | Ty::Str | Ty::Unknown)
+                if !matches!(arg_ty, Ty::I64 | Ty::U64 | Ty::F64 | Ty::Bool | Ty::Str | Ty::Html | Ty::Unknown)
                 {
                     self.diagnostics.push(Diagnostic::error(
                         "E0204",
                         DiagnosticCategory::TypeError,
                         &self.file,
                         args[0].span,
-                        format!("`{fn_name}` supports primitives (`i64`, `u64`, `f64`, `bool`, `str`), found `{arg_ty}`"),
+                        format!("`{fn_name}` supports primitives (`i64`, `u64`, `f64`, `bool`, `str`, `Html`), found `{arg_ty}`"),
                     ));
                 }
             }

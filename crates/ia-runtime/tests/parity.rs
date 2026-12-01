@@ -559,29 +559,15 @@ fn aot_native_binary_matches_wasm_output() {
     let obj = ia_codegen_cranelift::compile_object(&ir).expect("compile native object");
     let tmp = std::env::temp_dir();
     let pid = std::process::id();
-    let obj_path = tmp.join(format!("ia_test_aot_{pid}.o"));
-    let shim_path = tmp.join(format!("ia_test_aot_shim_{pid}.c"));
-    let bin_path = tmp.join(format!("ia_test_aot_bin_{pid}"));
+    let raw_bin_path = tmp.join(format!("ia_test_aot_bin_{pid}"));
 
-    std::fs::write(&obj_path, obj).expect("write .o");
-    std::fs::write(&shim_path, ia_codegen_cranelift::NATIVE_RUNTIME_SHIM_C).expect("write shim.c");
-
-    let link = std::process::Command::new("cc")
-        .arg(&obj_path)
-        .arg(&shim_path)
-        .arg("-lm")
-        .arg("-o")
-        .arg(&bin_path)
-        .status()
-        .expect("invoke cc");
-    assert!(link.success(), "linking standalone native binary failed");
+    let bin_path = ia_codegen_cranelift::link_native_executable(&obj, &raw_bin_path)
+        .expect("linking standalone native binary failed");
 
     let run = std::process::Command::new(&bin_path)
         .output()
         .expect("execute standalone native binary");
 
-    let _ = std::fs::remove_file(&obj_path);
-    let _ = std::fs::remove_file(&shim_path);
     let _ = std::fs::remove_file(&bin_path);
 
     assert!(run.status.success(), "native binary exited non-zero");
@@ -831,4 +817,191 @@ fn parity_collections_and_memory_example_and_aot() {
     .expect("fuzz collections_and_memory.ia");
     assert!(frep.ok, "fuzz failed: {frep:#?}");
     assert_eq!(frep.functions_fuzzed, 2);
+}
+
+#[test]
+fn parity_strings_conversions_and_html_dsl() {
+    let out = eval_parity(
+        r#"
+fn main() [io] {
+    println(str_concat("Hello, ", "IA!"))
+    println("a" + "b" + "c")
+    println(str_concat("", ""))
+    println(str_eq("same", "sa" + "me"))
+    println(str_eq("same", "diff"))
+    println(i64_to_str(0))
+    println(i64_to_str(42))
+    println(i64_to_str(-123456))
+    // i64::MIN without literal overflow: (-9223372036854775807 - 1)
+    let min_i64 = -9223372036854775807 - 1
+    println(i64_to_str(min_i64))
+    let big_u: u64 = 1844674407370955161
+    println(u64_to_str(big_u))
+    println(bool_to_str(true))
+    println(bool_to_str(false))
+
+    // Pure HTML DSL + XSS escaping
+    let escaped = text("<script>alert(\"x&y'z\")</script>")
+    println(html_to_str(escaped))
+    let card = div(attr("class", "box"), [
+        h1("Title & Co"),
+        p("Count: " + i64_to_str(7)),
+        btn("+1", "Inc"),
+        el("section", on_click("go"), [span("", [text("ok")])]),
+    ])
+    println(html_to_str(card))
+    println(card == div(attr("class", "box"), [
+        h1("Title & Co"),
+        p("Count: 7"),
+        btn("+1", "Inc"),
+        el("section", on_click("go"), [span("", [text("ok")])]),
+    ]))
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "unexpected trap: {:?}", out.trap);
+    assert_eq!(
+        out.stdout,
+        concat!(
+            "Hello, IA!\n",
+            "abc\n",
+            "\n",
+            "true\n",
+            "false\n",
+            "0\n",
+            "42\n",
+            "-123456\n",
+            "-9223372036854775808\n",
+            "1844674407370955161\n",
+            "true\n",
+            "false\n",
+            "&lt;script&gt;alert(&quot;x&amp;y&#39;z&quot;)&lt;/script&gt;\n",
+            "<div class=\"box\"><h1>Title &amp; Co</h1><p>Count: 7</p><button data-ia-click=\"Inc\">+1</button><section data-ia-click=\"go\"><span>ok</span></section></div>\n",
+            "true\n",
+        )
+    );
+}
+
+#[test]
+fn parity_mvu_counter_example_wasm_exports_and_fuzz() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = std::fs::read_to_string(root.join("examples/counter_mvu.ia"))
+        .expect("read counter_mvu.ia");
+    let (prog, checked, diags) = check_source(&src);
+    assert!(diags.is_empty(), "counter_mvu diagnostics: {diags:#?}");
+    assert!(checked.hot_reload_structs.contains("State"));
+
+    let ir = ia_ir::lower(&prog, &checked);
+    assert!(ir.has_mvu, "counter_mvu should synthesize MVU exports");
+
+    // 1. Parity on main + inline tests
+    let main_out = run_parity(&ir, "main").expect("counter_mvu main parity");
+    assert!(main_out.trap.is_none());
+    assert!(main_out.stdout.contains("ia-card"));
+    assert!(main_out.stdout.contains("data-ia-click=\"Inc\""));
+    for t in &ir.tests {
+        let tout = run_parity(&ir, &t.export_name).expect("counter_mvu test parity");
+        assert!(tout.trap.is_none(), "test `{}` failed: {:?}", t.display_name, tout.trap);
+    }
+
+    // 2. Contract fuzzing on MVU pure functions (`update` and `view`)
+    let frep = ia_runtime::fuzz::fuzz_contracts(
+        &prog,
+        &checked,
+        &ir,
+        &ia_runtime::fuzz::FuzzConfig {
+            cases_per_fn: 48,
+            seed: 99,
+            target: ia_runtime::fuzz::FuzzTarget::Both,
+        },
+    )
+    .expect("fuzz counter_mvu");
+    assert!(frep.ok, "counter_mvu fuzz failed: {frep:#?}");
+    assert_eq!(frep.functions_fuzzed, 2);
+
+    // 3. Exercise synthesized WASM MVU runtime ABI directly via Wasmtime!
+    let wasm_bytes = ia_codegen_wasm::compile_wasm(&ir).expect("compile MVU wasm");
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::new(&engine, &wasm_bytes).expect("wasmtime module");
+    let mut linker = wasmtime::Linker::<()>::new(&engine);
+    linker.func_wrap("env", "print_i64", |_: i64| {}).unwrap();
+    linker.func_wrap("env", "print_u64", |_: i64| {}).unwrap();
+    linker.func_wrap("env", "print_f64", |_: f64| {}).unwrap();
+    linker.func_wrap("env", "print_bool", |_: i64| {}).unwrap();
+    linker.func_wrap("env", "print_str", |_: i64| {}).unwrap();
+    linker.func_wrap("env", "print_newline", || {}).unwrap();
+    linker.func_wrap("env", "trap", |_: i64| {}).unwrap();
+
+    let mut store = wasmtime::Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &module).expect("instantiate");
+    let mem = inst.get_memory(&mut store, "memory").expect("memory");
+    let f_meta = inst.get_typed_func::<(), i64>(&mut store, "__ia_mvu_meta").unwrap();
+    let f_init = inst.get_typed_func::<(), i64>(&mut store, "__ia_mvu_init").unwrap();
+    let f_view = inst.get_typed_func::<i64, i64>(&mut store, "__ia_mvu_view").unwrap();
+    let f_disp = inst.get_typed_func::<(i64, i64, i64), i64>(&mut store, "__ia_mvu_dispatch").unwrap();
+    let f_alloc_str = inst.get_typed_func::<i64, i64>(&mut store, "__ia_mvu_alloc_str").unwrap();
+
+    let read_str = |store: &wasmtime::Store<()>, ptr: i64| -> String {
+        let data = mem.data(store);
+        let addr = ptr as usize;
+        let len = i64::from_le_bytes(data[addr..addr + 8].try_into().unwrap()) as usize;
+        String::from_utf8_lossy(&data[addr + 8..addr + 8 + len]).into_owned()
+    };
+
+    let meta_ptr = f_meta.call(&mut store, ()).unwrap();
+    let meta = read_str(&store, meta_ptr);
+    assert!(meta.contains("\"state_struct\":\"State\""), "meta: {meta}");
+    assert!(meta.contains("\"hot_reload\":true"), "meta: {meta}");
+
+    let s0 = f_init.call(&mut store, ()).unwrap();
+    let html0_ptr = f_view.call(&mut store, s0).unwrap();
+    let html0 = read_str(&store, html0_ptr);
+    assert!(html0.contains(">0<"), "initial html: {html0}");
+
+    // Dispatch "Inc" twice
+    let write_str = |store: &mut wasmtime::Store<()>, s: &str| -> i64 {
+        let ptr = f_alloc_str.call(&mut *store, s.len() as i64).unwrap();
+        mem.data_mut(store)[ptr as usize + 8..ptr as usize + 8 + s.len()]
+            .copy_from_slice(s.as_bytes());
+        ptr
+    };
+    let inc_ptr = write_str(&mut store, "Inc");
+    let s1 = f_disp.call(&mut store, (s0, inc_ptr, 0)).unwrap();
+    let s2 = f_disp.call(&mut store, (s1, inc_ptr, 0)).unwrap();
+    let html2_ptr = f_view.call(&mut store, s2).unwrap();
+    let html2 = read_str(&store, html2_ptr);
+    assert!(html2.contains(">2<"), "after 2x Inc html: {html2}");
+}
+
+#[test]
+fn diagnostics_enforce_hot_reload_invariants() {
+    // 1. Non-serializable Arena field in @hot_reload struct
+    let bad_state = r#"
+@hot_reload
+struct State {
+    arena: Arena,
+}
+"#;
+    let (_, _, diags) = check_source(bad_state);
+    assert!(
+        diags.iter().any(|d| d.code == "E0402"),
+        "expected E0402 for Arena in @hot_reload struct, got {diags:#?}"
+    );
+
+    // 2. Non-pure update() alongside @hot_reload struct
+    let impure_mvu = r#"
+@hot_reload
+struct State { count: i64 }
+
+fn update(s: State, ev: str) -> State [io] {
+    println(ev)
+    s
+}
+"#;
+    let (_, _, diags2) = check_source(impure_mvu);
+    assert!(
+        diags2.iter().any(|d| d.code == "E0304"),
+        "expected E0304 for impure MVU update, got {diags2:#?}"
+    );
 }

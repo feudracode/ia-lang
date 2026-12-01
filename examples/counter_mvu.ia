@@ -1,0 +1,110 @@
+// Milestone 3 flagship example: Pure Elm/MVU web app with @hot_reload state preservation.
+// Run live with <20ms WASM Hot Reload:
+//   ia dev examples/counter_mvu.ia
+// Or run inline tests + contract fuzzing on BOTH WASM and Cranelift Native:
+//   ia test --target both --fuzz 64 examples/counter_mvu.ia
+
+@hot_reload
+pub struct State {
+    count: i64,
+    step: i64,
+    title: str,
+}
+
+pub enum Event {
+    Inc,
+    Dec,
+    Reset,
+    StepUp,
+    StepDown,
+}
+
+pub fn init() -> State [pure] {
+    State {
+        count: 0,
+        step: 1,
+        title: "IA Counter — Hot Reload <20ms",
+    }
+}
+
+pub fn update(state: State, event: Event) -> State [pure]
+    requires(state.step >= 1)
+    ensures(next => next.step >= 1)
+{
+    match event {
+        Event::Inc => State {
+            count: state.count + state.step,
+            step: state.step,
+            title: state.title,
+        },
+        Event::Dec => State {
+            count: state.count - state.step,
+            step: state.step,
+            title: state.title,
+        },
+        Event::Reset => State {
+            count: 0,
+            step: state.step,
+            title: state.title,
+        },
+        Event::StepUp => State {
+            count: state.count,
+            step: state.step + 1,
+            title: state.title,
+        },
+        Event::StepDown => State {
+            count: state.count,
+            step: max(1, state.step - 1),
+            title: state.title,
+        },
+    }
+}
+
+pub fn view(state: State) -> Html [pure]
+    ensures(h => str_len(html_to_str(h)) > 0)
+{
+    let badge_text = "Step: " + i64_to_str(state.step)
+    let count_text = i64_to_str(state.count)
+    div(attr("class", "ia-card"), [
+        h1(state.title),
+        p("Pure Elm/MVU compiled to WebAssembly. Edit view() or update() and save to Hot Reload without losing your counter!"),
+        div(attr("class", "ia-counter"), [
+            span(attr("class", "ia-count-value"), [text(count_text)]),
+            span(attr("class", "ia-step-badge"), [text(badge_text)]),
+        ]),
+        div(attr("class", "ia-actions"), [
+            btn("- Dec", "Dec"),
+            btn("Reset", "Reset"),
+            btn("+ Inc", "Inc"),
+        ]),
+        div(attr("class", "ia-actions"), [
+            btn("Step -1", "StepDown"),
+            btn("Step +1", "StepUp"),
+        ]),
+    ])
+}
+
+pub fn main() [io] {
+    let s0 = init()
+    let s1 = update(s0, Event::Inc)
+    let s2 = update(s1, Event::StepUp)
+    let s3 = update(s2, Event::Inc)
+    println(html_to_str(view(s3)))
+}
+
+test "MVU init, update, and pure HTML view" {
+    let s0 = init()
+    assert s0.count == 0
+    assert s0.step == 1
+    let s1 = update(s0, Event::Inc)
+    assert s1.count == 1
+    let s2 = update(s1, Event::StepUp)
+    assert s2.step == 2
+    let s3 = update(s2, Event::Inc)
+    assert s3.count == 3
+    let s4 = update(s3, Event::Dec)
+    assert s4.count == 1
+    let s5 = update(s4, Event::Reset)
+    assert s5.count == 0
+    assert str_len(html_to_str(view(s3))) > 50
+}

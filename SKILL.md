@@ -18,7 +18,7 @@
 
 ## Types {#types}
 
-- Primitives: `i64` (alias `int`, `i8`, `i16`, `i32`), `u64` (alias `u8`, `u16`, `u32`), `f64` (alias `float`, `f32`), `bool`, `str`, `unit` (`()`).
+- Primitives: `i64` (alias `int`, `i8`, `i16`, `i32`), `u64` (alias `u8`, `u16`, `u32`), `f64` (alias `float`, `f32`), `bool`, `str`, `Html`, `unit` (`()`).
 - Compound: `struct Name { field: Type }`, `enum Name { A, B(i64, str) }`, `Option<T>`, `Result<T, E>`.
 - Collections & Hybrid Memory: `List<T>`, `Map<K, V>`, `Rc<T>` (deterministic refcounting), `Arena` (zero-GC bump allocator), `Buffer` (bounds-checked byte slice).
 
@@ -37,8 +37,9 @@ pub fn greet(name: str) [io] {
 
 Effect inclusion rule: a caller with effects `E_caller` can call a callee with `E_callee` only if `E_callee ⊆ E_caller`.
 Builtins:
-- `[io]`: `print(v)`, `println(v)` (accepts `i64`, `u64`, `f64`, `bool`, `str`)
-- `[pure]` math/strings: `abs(i64) -> i64`, `min(i64, i64) -> i64`, `max(i64, i64) -> i64`, `str_len(str) -> i64`
+- `[io]`: `print(v)`, `println(v)` (accepts `i64`, `u64`, `f64`, `bool`, `str`, `Html`)
+- `[pure]` math/strings: `abs(i64) -> i64`, `min(i64, i64) -> i64`, `max(i64, i64) -> i64`, `str_len(str) -> i64`, `str_concat(str, str) -> str` (or `a + b`), `str_eq(str, str) -> bool`, `i64_to_str(i64) -> str`, `u64_to_str(u64) -> str`, `bool_to_str(bool) -> str`
+- `[pure]` Web HTML DSL: `text(str) -> Html` (XSS-escaped), `el(tag, attrs, List<Html>) -> Html`, `div(attrs, List<Html>) -> Html`, `span(attrs, List<Html>) -> Html`, `h1(str) -> Html`, `p(str) -> Html`, `btn(label, action) -> Html`, `on_click(action) -> str`, `attr(k, v) -> str`, `html_to_str(Html) -> str`
 - `[pure]` `List<T>`: `list_new()`, `list_push(xs, v)`, `list_pop(xs) -> Option<T>`, `list_len(xs) -> i64`, `list_get(xs, i) -> Option<T>`, `list_set(xs, i, v)` (plus `[a, b]`, `xs[i]`, `xs[i] = v`, `for x in xs`)
 - `[pure]` `Map<K, V>`: `map_new()`, `map_set(m, k, v)`, `map_get(m, k) -> Option<V>`, `map_has(m, k) -> bool`, `map_len(m) -> i64`, `map_remove(m, k) -> Option<V>`
 - `[pure]` `Rc<T>`: `rc_new(v)`, `rc_clone(r)`, `rc_get(r) -> T`, `rc_count(r) -> i64`, `rc_drop(r) -> i64`
@@ -136,12 +137,56 @@ test "withdraw rejects overdraft" {
 }
 ```
 
-## CLI Workflow for AI Agents
+## Web Elm/MVU & `@hot_reload` {#web-mvu}
+
+Annotate `struct State` with `@hot_reload` (serializable fields only, `E0402`) and write pure `init`, `update`, and `view` functions (`E0304` enforces `[pure]`):
+
+```rust
+@hot_reload
+pub struct State {
+    count: i64,
+}
+
+pub enum Event {
+    Inc,
+    Reset,
+}
+
+pub fn init() -> State [pure] {
+    State { count: 0 }
+}
+
+pub fn update(state: State, event: Event) -> State [pure] {
+    match event {
+        Event::Inc => State { count: state.count + 1 },
+        Event::Reset => State { count: 0 },
+    }
+}
+
+pub fn view(state: State) -> Html [pure] {
+    div(attr("class", "counter"), [
+        h1("Count: " + i64_to_str(state.count)),
+        btn("+1", "Inc"),
+        btn("Reset", "Reset"),
+    ])
+}
+
+test "mvu counter updates and renders html" {
+    let s1 = update(init(), Event::Inc)
+    assert s1.count == 1
+    assert html_to_str(view(s1)) == "<div class=\"counter\"><h1>Count: 1</h1><button data-ia-click=\"Inc\">+1</button><button data-ia-click=\"Reset\">Reset</button></div>"
+}
+```
+
+## CLI & AI Agent Tooling
 
 - `ia check --json <file.ia>` — structured diagnostics with `code`, `expected`, `found`, `in_scope_alternatives`, `suggested_patches`, and `spec_ref`.
 - `ia surface <file.ia>` — compact public API outline (strips function bodies to save 5x–10x context tokens).
 - `ia test --target both --fuzz 64 --json <file.ia>` — runs all tests + property-based contract fuzzing on BOTH WASM and Cranelift Native.
 - `ia fuzz <file.ia> --cases 100 --target both --json` — fuzzes every contracted `[pure]` function and reports reproducible counterexamples.
+- `ia dev <app.ia>` — `<20 ms` Hot Reload WebAssembly dev server preserving `@hot_reload` `State` across code edits.
+- `ia mcp` — built-in Model Context Protocol server over stdio (`ia_check`, `ia_surface`, `ia_test`, `ia_fuzz`, `ia_run`).
+- `ia lsp` — built-in Language Server Protocol server over stdio (diagnostics, quick-fix patches, hover, completion, formatting, symbols, go-to-definition).
 - `ia run --target wasm|native <file.ia>` — compiles and executes `main()`.
 - `ia build --target wasm|native <file.ia>` — emits `.wasm` module or standalone native executable.
 - `ia fmt <file.ia>` — canonical formatter.

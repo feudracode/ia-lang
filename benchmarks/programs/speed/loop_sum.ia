@@ -1,0 +1,11 @@
+fn run_loop(n: i64) -> i64 [pure] {
+    let mut acc = 1
+    for i in 0..n {
+        acc = ((acc * 31) + i) % 1000000007
+    }
+    acc
+}
+
+pub fn main() [io] {
+    println(run_loop(20000000))
+}

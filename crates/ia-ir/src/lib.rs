@@ -199,6 +199,7 @@ pub struct IrModule {
     pub functions: Vec<IrFunction>,
     pub tests: Vec<IrTestEntry>,
     pub main_fn: Option<FnId>,
+    pub has_mvu: bool,
 }
 
 impl fmt::Display for IrModule {
@@ -239,6 +240,7 @@ pub fn lower(program: &Program, checked: &CheckedProgram) -> IrModule {
         functions: lowerer.functions,
         tests: lowerer.tests,
         main_fn: lowerer.main_fn,
+        has_mvu: lowerer.has_mvu,
     }
 }
 
@@ -250,6 +252,7 @@ struct Lowerer<'a> {
     functions: Vec<IrFunction>,
     tests: Vec<IrTestEntry>,
     main_fn: Option<FnId>,
+    has_mvu: bool,
 }
 
 struct FnBuilder<'a, 'b> {
@@ -272,6 +275,7 @@ impl<'a> Lowerer<'a> {
             functions: Vec::new(),
             tests: Vec::new(),
             main_fn: None,
+            has_mvu: false,
         }
     }
 
@@ -328,6 +332,342 @@ impl<'a> Lowerer<'a> {
                 });
             }
         }
+
+        // Synthesize Elm/MVU & @hot_reload bridge exports when `init`, `update`, `view` are present
+        self.synthesize_mvu_bridges();
+    }
+
+    fn synthesize_mvu_bridges(&mut self) {
+        let (Some(&init_id), Some(&update_id), Some(&view_id)) = (
+            self.fn_ids.get("init"),
+            self.fn_ids.get("update"),
+            self.fn_ids.get("view"),
+        ) else {
+            return;
+        };
+        let (Some(init_sig), Some(update_sig), Some(view_sig)) = (
+            self.checked.functions.get("init"),
+            self.checked.functions.get("update"),
+            self.checked.functions.get("view"),
+        ) else {
+            return;
+        };
+
+        let Ty::Struct(state_name) = &init_sig.ret else {
+            return;
+        };
+        if !init_sig.params.is_empty()
+            || update_sig.params.len() != 2
+            || update_sig.params[0].1 != Ty::Struct(state_name.clone())
+            || update_sig.ret != Ty::Struct(state_name.clone())
+            || view_sig.params.len() != 1
+            || view_sig.params[0].1 != Ty::Struct(state_name.clone())
+            || view_sig.ret != Ty::Html
+        {
+            return;
+        }
+
+        self.has_mvu = true;
+        let state_name = state_name.clone();
+        let event_ty = update_sig.params[1].1.clone();
+
+        // 1. __ia_mvu_init() -> i64
+        let f_init_id = FnId(self.functions.len() as u32);
+        self.functions.push(IrFunction {
+            id: f_init_id,
+            name: "__ia_mvu_init".to_string(),
+            exported: true,
+            params: vec![],
+            locals: vec![],
+            ret_ty: IrType::I64,
+            body: vec![IrStmt::Return(Some(IrExpr::Call {
+                fn_id: init_id,
+                args: vec![],
+                ret_ty: IrType::I64,
+            }))],
+        });
+
+        // 2. __ia_mvu_view(state: i64) -> i64
+        let f_view_id = FnId(self.functions.len() as u32);
+        self.functions.push(IrFunction {
+            id: f_view_id,
+            name: "__ia_mvu_view".to_string(),
+            exported: true,
+            params: vec![IrLocal {
+                id: LocalId(0),
+                name: "state".to_string(),
+                ty: IrType::I64,
+            }],
+            locals: vec![],
+            ret_ty: IrType::I64,
+            body: vec![IrStmt::Return(Some(IrExpr::Call {
+                fn_id: view_id,
+                args: vec![IrExpr::LocalGet(LocalId(0))],
+                ret_ty: IrType::I64,
+            }))],
+        });
+
+        // 3. __ia_mvu_dispatch(state: i64, action: i64, arg: i64) -> i64
+        let f_dispatch_id = FnId(self.functions.len() as u32);
+        let mut dispatch_locals = Vec::new();
+        let mut dispatch_body = Vec::new();
+        match &event_ty {
+            Ty::Str => {
+                dispatch_body.push(IrStmt::Return(Some(IrExpr::Call {
+                    fn_id: update_id,
+                    args: vec![
+                        IrExpr::LocalGet(LocalId(0)),
+                        IrExpr::LocalGet(LocalId(1)),
+                    ],
+                    ret_ty: IrType::I64,
+                })));
+            }
+            Ty::Enum(ename) => {
+                if let Some(edef) = self.checked.enums.get(ename).cloned() {
+                    let ev_loc = LocalId(3);
+                    dispatch_locals.push(IrLocal {
+                        id: ev_loc,
+                        name: "__ev".to_string(),
+                        ty: IrType::I64,
+                    });
+                    for (vidx, (vname, ftys)) in edef.variants.iter().enumerate() {
+                        let sid = self.intern_str(vname);
+                        let sz = ((ftys.len() + 1) * 8) as i64;
+                        let mut then_body = vec![
+                            IrStmt::SetLocal {
+                                local: ev_loc,
+                                value: IrExpr::Builtin {
+                                    op: BuiltinOp::Alloc,
+                                    args: vec![IrExpr::ConstI64(sz)],
+                                },
+                            },
+                            IrStmt::StoreI64 {
+                                ptr: IrExpr::LocalGet(ev_loc),
+                                offset: 0,
+                                value: IrExpr::ConstI64(vidx as i64),
+                            },
+                        ];
+                        if let Some(first_fty) = ftys.first() {
+                            if IrType::slot_type(first_fty) == IrType::F64 {
+                                then_body.push(IrStmt::StoreF64 {
+                                    ptr: IrExpr::LocalGet(ev_loc),
+                                    offset: 8,
+                                    value: IrExpr::ConstF64(0.0),
+                                });
+                            } else {
+                                then_body.push(IrStmt::StoreI64 {
+                                    ptr: IrExpr::LocalGet(ev_loc),
+                                    offset: 8,
+                                    value: IrExpr::LocalGet(LocalId(2)),
+                                });
+                            }
+                        }
+                        then_body.push(IrStmt::Return(Some(IrExpr::Call {
+                            fn_id: update_id,
+                            args: vec![
+                                IrExpr::LocalGet(LocalId(0)),
+                                IrExpr::LocalGet(ev_loc),
+                            ],
+                            ret_ty: IrType::I64,
+                        })));
+                        dispatch_body.push(IrStmt::If {
+                            cond: IrExpr::Builtin {
+                                op: BuiltinOp::StrEq,
+                                args: vec![
+                                    IrExpr::LocalGet(LocalId(1)),
+                                    IrExpr::StrConst(sid),
+                                ],
+                            },
+                            then_body,
+                            else_body: vec![],
+                        });
+                    }
+                }
+                dispatch_body.push(IrStmt::Return(Some(IrExpr::LocalGet(LocalId(0)))));
+            }
+            _ => {
+                dispatch_body.push(IrStmt::Return(Some(IrExpr::LocalGet(LocalId(0)))));
+            }
+        }
+        self.functions.push(IrFunction {
+            id: f_dispatch_id,
+            name: "__ia_mvu_dispatch".to_string(),
+            exported: true,
+            params: vec![
+                IrLocal {
+                    id: LocalId(0),
+                    name: "state".to_string(),
+                    ty: IrType::I64,
+                },
+                IrLocal {
+                    id: LocalId(1),
+                    name: "action".to_string(),
+                    ty: IrType::I64,
+                },
+                IrLocal {
+                    id: LocalId(2),
+                    name: "arg".to_string(),
+                    ty: IrType::I64,
+                },
+            ],
+            locals: dispatch_locals,
+            ret_ty: IrType::I64,
+            body: dispatch_body,
+        });
+
+        // 4. __ia_mvu_alloc(size: i64) -> i64
+        let f_alloc_id = FnId(self.functions.len() as u32);
+        self.functions.push(IrFunction {
+            id: f_alloc_id,
+            name: "__ia_mvu_alloc".to_string(),
+            exported: true,
+            params: vec![IrLocal {
+                id: LocalId(0),
+                name: "size".to_string(),
+                ty: IrType::I64,
+            }],
+            locals: vec![],
+            ret_ty: IrType::I64,
+            body: vec![IrStmt::Return(Some(IrExpr::Builtin {
+                op: BuiltinOp::Alloc,
+                args: vec![IrExpr::LocalGet(LocalId(0))],
+            }))],
+        });
+
+        // 5. __ia_mvu_alloc_str(len: i64) -> i64
+        let f_alloc_str_id = FnId(self.functions.len() as u32);
+        let ptr_loc = LocalId(1);
+        self.functions.push(IrFunction {
+            id: f_alloc_str_id,
+            name: "__ia_mvu_alloc_str".to_string(),
+            exported: true,
+            params: vec![IrLocal {
+                id: LocalId(0),
+                name: "len".to_string(),
+                ty: IrType::I64,
+            }],
+            locals: vec![IrLocal {
+                id: ptr_loc,
+                name: "ptr".to_string(),
+                ty: IrType::I64,
+            }],
+            ret_ty: IrType::I64,
+            body: vec![
+                IrStmt::SetLocal {
+                    local: ptr_loc,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::Alloc,
+                        args: vec![IrExpr::BinOp {
+                            op: IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::LocalGet(LocalId(0))),
+                            rhs: Box::new(IrExpr::ConstI64(8)),
+                        }],
+                    },
+                },
+                IrStmt::StoreI64 {
+                    ptr: IrExpr::LocalGet(ptr_loc),
+                    offset: 0,
+                    value: IrExpr::LocalGet(LocalId(0)),
+                },
+                IrStmt::Return(Some(IrExpr::LocalGet(ptr_loc))),
+            ],
+        });
+
+        // 6. __ia_mvu_meta() -> i64 (JSON descriptor for schema-aware hot reload)
+        let meta_json = self.build_mvu_meta_json(&state_name, &event_ty);
+        let meta_sid = self.intern_str(&meta_json);
+        let f_meta_id = FnId(self.functions.len() as u32);
+        self.functions.push(IrFunction {
+            id: f_meta_id,
+            name: "__ia_mvu_meta".to_string(),
+            exported: true,
+            params: vec![],
+            locals: vec![],
+            ret_ty: IrType::I64,
+            body: vec![IrStmt::Return(Some(IrExpr::StrConst(meta_sid)))],
+        });
+    }
+
+    fn build_mvu_meta_json(&self, state_name: &str, event_ty: &Ty) -> String {
+        fn esc(s: &str) -> String {
+            s.replace('\\', "\\\\").replace('"', "\\\"")
+        }
+        fn ty_json(ty: &Ty) -> String {
+            match ty {
+                Ty::I64 => "\"i64\"".into(),
+                Ty::U64 => "\"u64\"".into(),
+                Ty::F64 => "\"f64\"".into(),
+                Ty::Bool => "\"bool\"".into(),
+                Ty::Str => "\"str\"".into(),
+                Ty::Html => "\"Html\"".into(),
+                Ty::Unit => "\"unit\"".into(),
+                Ty::Struct(n) => format!("{{\"struct\":\"{}\"}}", esc(n)),
+                Ty::Enum(n) => format!("{{\"enum\":\"{}\"}}", esc(n)),
+                Ty::Option(t) => format!("{{\"option\":{}}}", ty_json(t)),
+                Ty::Result(ok, err) => {
+                    format!("{{\"result\":[{},{}]}}", ty_json(ok), ty_json(err))
+                }
+                Ty::List(t) => format!("{{\"list\":{}}}", ty_json(t)),
+                _ => "\"unknown\"".into(),
+            }
+        }
+
+        let hot_reload = self.checked.hot_reload_structs.contains(state_name);
+        let mut struct_names: Vec<&String> = self.checked.structs.keys().collect();
+        struct_names.sort();
+        let structs_json: Vec<String> = struct_names
+            .into_iter()
+            .map(|sname| {
+                let def = &self.checked.structs[sname];
+                let fields: Vec<String> = def
+                    .fields
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (fname, fty))| {
+                        format!(
+                            "{{\"name\":\"{}\",\"type\":{},\"offset\":{}}}",
+                            esc(fname),
+                            ty_json(fty),
+                            i * 8
+                        )
+                    })
+                    .collect();
+                format!("\"{}\":[{}]", esc(sname), fields.join(","))
+            })
+            .collect();
+
+        let mut enum_names: Vec<&String> = self.checked.enums.keys().collect();
+        enum_names.sort();
+        let enums_json: Vec<String> = enum_names
+            .into_iter()
+            .map(|ename| {
+                let def = &self.checked.enums[ename];
+                let vars: Vec<String> = def
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .map(|(tag, (vname, ftys))| {
+                        let fs: Vec<String> = ftys.iter().map(ty_json).collect();
+                        format!(
+                            "{{\"name\":\"{}\",\"tag\":{},\"fields\":[{}]}}",
+                            esc(vname),
+                            tag,
+                            fs.join(",")
+                        )
+                    })
+                    .collect();
+                format!("\"{}\":[{}]", esc(ename), vars.join(","))
+            })
+            .collect();
+
+        format!(
+            "{{\"state_struct\":\"{}\",\"hot_reload\":{},\"event_type\":{},\"structs\":{{{}}},\"enums\":{{{}}}}}",
+            esc(state_name),
+            hot_reload,
+            ty_json(event_ty),
+            structs_json.join(","),
+            enums_json.join(",")
+        )
     }
 
     fn lower_fn(&mut self, f: &FnDecl) -> IrFunction {
@@ -818,6 +1158,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     };
                 }
 
+                if *op == BinOp::Add && lt == Ty::Str {
+                    return self.emit_str_concat(lv, rv, out);
+                }
+
                 let ir_op = match (&lt, op) {
                     (Ty::F64, BinOp::Add) => IrBinOp::F64Add,
                     (Ty::F64, BinOp::Sub) => IrBinOp::F64Sub,
@@ -867,7 +1211,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                                 Ty::U64 => BuiltinOp::PrintU64,
                                 Ty::F64 => BuiltinOp::PrintF64,
                                 Ty::Bool => BuiltinOp::PrintBool,
-                                Ty::Str => BuiltinOp::PrintStr,
+                                Ty::Str | Ty::Html => BuiltinOp::PrintStr,
                                 _ => BuiltinOp::PrintI64,
                             };
                             out.push(IrStmt::Expr(IrExpr::Builtin {
@@ -911,6 +1255,119 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                                 op: BuiltinOp::StrLen,
                                 args: vec![s],
                             };
+                        }
+                        "str_concat" => {
+                            let a = self.lower_expr(&args[0], out);
+                            let b = self.lower_expr(&args[1], out);
+                            return self.emit_str_concat(a, b, out);
+                        }
+                        "str_eq" => {
+                            let a = self.lower_expr(&args[0], out);
+                            let b = self.lower_expr(&args[1], out);
+                            return IrExpr::Builtin {
+                                op: BuiltinOp::StrEq,
+                                args: vec![a, b],
+                            };
+                        }
+                        "i64_to_str" => {
+                            let v = self.lower_expr(&args[0], out);
+                            return self.emit_int_to_str(v, true, out);
+                        }
+                        "u64_to_str" => {
+                            let v = self.lower_expr(&args[0], out);
+                            return self.emit_int_to_str(v, false, out);
+                        }
+                        "bool_to_str" => {
+                            let b = self.lower_expr(&args[0], out);
+                            let res = self.alloc_local("__b2s", IrType::I64);
+                            let t_sid = self.lowerer.intern_str("true");
+                            let f_sid = self.lowerer.intern_str("false");
+                            out.push(IrStmt::If {
+                                cond: b,
+                                then_body: vec![IrStmt::SetLocal {
+                                    local: res,
+                                    value: IrExpr::StrConst(t_sid),
+                                }],
+                                else_body: vec![IrStmt::SetLocal {
+                                    local: res,
+                                    value: IrExpr::StrConst(f_sid),
+                                }],
+                            });
+                            return IrExpr::LocalGet(res);
+                        }
+                        "html_to_str" => {
+                            return self.lower_expr(&args[0], out);
+                        }
+                        "text" => {
+                            let s = self.lower_expr(&args[0], out);
+                            return self.emit_html_escape(s, out);
+                        }
+                        "on_click" => {
+                            let act = self.lower_expr(&args[0], out);
+                            let esc = self.emit_html_escape(act, out);
+                            let pfx = IrExpr::StrConst(self.lowerer.intern_str("data-ia-click=\""));
+                            let sfx = IrExpr::StrConst(self.lowerer.intern_str("\""));
+                            let step1 = self.emit_str_concat(pfx, esc, out);
+                            return self.emit_str_concat(step1, sfx, out);
+                        }
+                        "attr" => {
+                            let name = self.lower_expr(&args[0], out);
+                            let val = self.lower_expr(&args[1], out);
+                            let esc = self.emit_html_escape(val, out);
+                            let eq_q = IrExpr::StrConst(self.lowerer.intern_str("=\""));
+                            let q = IrExpr::StrConst(self.lowerer.intern_str("\""));
+                            let s1 = self.emit_str_concat(name, eq_q, out);
+                            let s2 = self.emit_str_concat(s1, esc, out);
+                            return self.emit_str_concat(s2, q, out);
+                        }
+                        "h1" => {
+                            let s = self.lower_expr(&args[0], out);
+                            let esc = self.emit_html_escape(s, out);
+                            let open = IrExpr::StrConst(self.lowerer.intern_str("<h1>"));
+                            let close = IrExpr::StrConst(self.lowerer.intern_str("</h1>"));
+                            let s1 = self.emit_str_concat(open, esc, out);
+                            return self.emit_str_concat(s1, close, out);
+                        }
+                        "p" => {
+                            let s = self.lower_expr(&args[0], out);
+                            let esc = self.emit_html_escape(s, out);
+                            let open = IrExpr::StrConst(self.lowerer.intern_str("<p>"));
+                            let close = IrExpr::StrConst(self.lowerer.intern_str("</p>"));
+                            let s1 = self.emit_str_concat(open, esc, out);
+                            return self.emit_str_concat(s1, close, out);
+                        }
+                        "btn" => {
+                            let label = self.lower_expr(&args[0], out);
+                            let action = self.lower_expr(&args[1], out);
+                            let esc_act = self.emit_html_escape(action, out);
+                            let esc_lbl = self.emit_html_escape(label, out);
+                            let p1 = IrExpr::StrConst(
+                                self.lowerer.intern_str("<button data-ia-click=\""),
+                            );
+                            let p2 = IrExpr::StrConst(self.lowerer.intern_str("\">"));
+                            let p3 = IrExpr::StrConst(self.lowerer.intern_str("</button>"));
+                            let s1 = self.emit_str_concat(p1, esc_act, out);
+                            let s2 = self.emit_str_concat(s1, p2, out);
+                            let s3 = self.emit_str_concat(s2, esc_lbl, out);
+                            return self.emit_str_concat(s3, p3, out);
+                        }
+                        "el" => {
+                            let tag = self.lower_expr(&args[0], out);
+                            let attrs = self.lower_expr(&args[1], out);
+                            let children = self.lower_expr(&args[2], out);
+                            return self.emit_html_el(tag, attrs, children, out);
+                        }
+                        "div" => {
+                            let tag = IrExpr::StrConst(self.lowerer.intern_str("div"));
+                            let attrs = self.lower_expr(&args[0], out);
+                            let children = self.lower_expr(&args[1], out);
+                            return self.emit_html_el(tag, attrs, children, out);
+                        }
+                        "span" => {
+                            let tag = IrExpr::StrConst(self.lowerer.intern_str("span"));
+                            let attrs = self.lower_expr(&args[0], out);
+                            let children = self.lower_expr(&args[1], out);
+                            return self.emit_html_el(tag, attrs, children, out);
                         }
                         other if self.is_jalon2_builtin(other) => {
                             return self.lower_jalon2_builtin(other, args, &ty, out);
@@ -1456,7 +1913,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 lhs: Box::new(lv),
                 rhs: Box::new(rv),
             },
-            Ty::Str => IrExpr::Builtin {
+            Ty::Str | Ty::Html => IrExpr::Builtin {
                 op: BuiltinOp::StrEq,
                 args: vec![lv, rv],
             },
@@ -3558,6 +4015,938 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             }
             _ => IrExpr::ConstI64(0),
         }
+    }
+
+    fn emit_str_concat(&mut self, av: IrExpr, bv: IrExpr, out: &mut Vec<IrStmt>) -> IrExpr {
+        let a = self.alloc_local("__sc_a", IrType::I64);
+        let b = self.alloc_local("__sc_b", IrType::I64);
+        let la = self.alloc_local("__sc_la", IrType::I64);
+        let lb = self.alloc_local("__sc_lb", IrType::I64);
+        let total = self.alloc_local("__sc_tot", IrType::I64);
+        let dst = self.alloc_local("__sc_dst", IrType::I64);
+        out.push(IrStmt::SetLocal { local: a, value: av });
+        out.push(IrStmt::SetLocal { local: b, value: bv });
+        out.push(IrStmt::SetLocal {
+            local: la,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(a)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: lb,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(b)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: total,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(la)),
+                rhs: Box::new(IrExpr::LocalGet(lb)),
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: dst,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::Alloc,
+                args: vec![IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(total)),
+                    rhs: Box::new(IrExpr::ConstI64(8)),
+                }],
+            },
+        });
+        out.push(IrStmt::StoreI64 {
+            ptr: IrExpr::LocalGet(dst),
+            offset: 0,
+            value: IrExpr::LocalGet(total),
+        });
+        out.push(IrStmt::MemCopy {
+            dst: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(dst)),
+                rhs: Box::new(IrExpr::ConstI64(8)),
+            },
+            src: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(a)),
+                rhs: Box::new(IrExpr::ConstI64(8)),
+            },
+            len: IrExpr::LocalGet(la),
+        });
+        out.push(IrStmt::MemCopy {
+            dst: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(dst)),
+                    rhs: Box::new(IrExpr::ConstI64(8)),
+                }),
+                rhs: Box::new(IrExpr::LocalGet(la)),
+            },
+            src: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(b)),
+                rhs: Box::new(IrExpr::ConstI64(8)),
+            },
+            len: IrExpr::LocalGet(lb),
+        });
+        IrExpr::LocalGet(dst)
+    }
+
+    fn emit_int_to_str(&mut self, val: IrExpr, signed: bool, out: &mut Vec<IrStmt>) -> IrExpr {
+        let v = self.alloc_local("__i2s_v", IrType::I64);
+        let res = self.alloc_local("__i2s_res", IrType::I64);
+        let neg = self.alloc_local("__i2s_neg", IrType::I64);
+        let u = self.alloc_local("__i2s_u", IrType::I64);
+        let tmp = self.alloc_local("__i2s_tmp", IrType::I64);
+        let pos = self.alloc_local("__i2s_pos", IrType::I64);
+        let total = self.alloc_local("__i2s_tot", IrType::I64);
+        let widx = self.alloc_local("__i2s_w", IrType::I64);
+        let k = self.alloc_local("__i2s_k", IrType::I64);
+
+        let zero_sid = self.lowerer.intern_str("0");
+        out.push(IrStmt::SetLocal { local: v, value: val });
+
+        let mut nonzero_body = Vec::new();
+        nonzero_body.push(IrStmt::SetLocal {
+            local: neg,
+            value: IrExpr::ConstI64(0),
+        });
+        nonzero_body.push(IrStmt::SetLocal {
+            local: u,
+            value: IrExpr::LocalGet(v),
+        });
+        if signed {
+            nonzero_body.push(IrStmt::If {
+                cond: IrExpr::BinOp {
+                    op: IrBinOp::I64SLt,
+                    lhs: Box::new(IrExpr::LocalGet(v)),
+                    rhs: Box::new(IrExpr::ConstI64(0)),
+                },
+                then_body: vec![
+                    IrStmt::SetLocal {
+                        local: neg,
+                        value: IrExpr::ConstI64(1),
+                    },
+                    IrStmt::SetLocal {
+                        local: u,
+                        value: IrExpr::BinOp {
+                            op: IrBinOp::I64Sub,
+                            lhs: Box::new(IrExpr::ConstI64(0)),
+                            rhs: Box::new(IrExpr::LocalGet(v)),
+                        },
+                    },
+                ],
+                else_body: vec![],
+            });
+        }
+        nonzero_body.push(IrStmt::SetLocal {
+            local: tmp,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::Alloc,
+                args: vec![IrExpr::ConstI64(32)],
+            },
+        });
+        nonzero_body.push(IrStmt::SetLocal {
+            local: pos,
+            value: IrExpr::ConstI64(0),
+        });
+        nonzero_body.push(IrStmt::Loop(vec![
+            IrStmt::If {
+                cond: IrExpr::BinOp {
+                    op: IrBinOp::I64Eq,
+                    lhs: Box::new(IrExpr::LocalGet(u)),
+                    rhs: Box::new(IrExpr::ConstI64(0)),
+                },
+                then_body: vec![IrStmt::Break],
+                else_body: vec![],
+            },
+            IrStmt::StoreU8 {
+                ptr: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(tmp)),
+                    rhs: Box::new(IrExpr::LocalGet(pos)),
+                },
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::BinOp {
+                        op: IrBinOp::I64URem,
+                        lhs: Box::new(IrExpr::LocalGet(u)),
+                        rhs: Box::new(IrExpr::ConstI64(10)),
+                    }),
+                    rhs: Box::new(IrExpr::ConstI64(48)),
+                },
+            },
+            IrStmt::SetLocal {
+                local: pos,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(pos)),
+                    rhs: Box::new(IrExpr::ConstI64(1)),
+                },
+            },
+            IrStmt::SetLocal {
+                local: u,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64UDiv,
+                    lhs: Box::new(IrExpr::LocalGet(u)),
+                    rhs: Box::new(IrExpr::ConstI64(10)),
+                },
+            },
+        ]));
+
+        nonzero_body.push(IrStmt::SetLocal {
+            local: total,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(pos)),
+                rhs: Box::new(IrExpr::LocalGet(neg)),
+            },
+        });
+        nonzero_body.push(IrStmt::SetLocal {
+            local: res,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::Alloc,
+                args: vec![IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(total)),
+                    rhs: Box::new(IrExpr::ConstI64(8)),
+                }],
+            },
+        });
+        nonzero_body.push(IrStmt::StoreI64 {
+            ptr: IrExpr::LocalGet(res),
+            offset: 0,
+            value: IrExpr::LocalGet(total),
+        });
+        nonzero_body.push(IrStmt::SetLocal {
+            local: widx,
+            value: IrExpr::ConstI64(0),
+        });
+        nonzero_body.push(IrStmt::If {
+            cond: IrExpr::LocalGet(neg),
+            then_body: vec![
+                IrStmt::StoreU8 {
+                    ptr: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(res)),
+                        rhs: Box::new(IrExpr::ConstI64(8)),
+                    },
+                    value: IrExpr::ConstI64(45), // '-'
+                },
+                IrStmt::SetLocal {
+                    local: widx,
+                    value: IrExpr::ConstI64(1),
+                },
+            ],
+            else_body: vec![],
+        });
+        nonzero_body.push(IrStmt::SetLocal {
+            local: k,
+            value: IrExpr::ConstI64(0),
+        });
+        nonzero_body.push(IrStmt::Loop(vec![
+            IrStmt::If {
+                cond: IrExpr::BinOp {
+                    op: IrBinOp::I64SGe,
+                    lhs: Box::new(IrExpr::LocalGet(k)),
+                    rhs: Box::new(IrExpr::LocalGet(pos)),
+                },
+                then_body: vec![IrStmt::Break],
+                else_body: vec![],
+            },
+            IrStmt::StoreU8 {
+                ptr: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(res)),
+                        rhs: Box::new(IrExpr::ConstI64(8)),
+                    }),
+                    rhs: Box::new(IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(widx)),
+                        rhs: Box::new(IrExpr::LocalGet(k)),
+                    }),
+                },
+                value: IrExpr::Builtin {
+                    op: BuiltinOp::LoadU8,
+                    args: vec![IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(tmp)),
+                        rhs: Box::new(IrExpr::BinOp {
+                            op: IrBinOp::I64Sub,
+                            lhs: Box::new(IrExpr::BinOp {
+                                op: IrBinOp::I64Sub,
+                                lhs: Box::new(IrExpr::LocalGet(pos)),
+                                rhs: Box::new(IrExpr::ConstI64(1)),
+                            }),
+                            rhs: Box::new(IrExpr::LocalGet(k)),
+                        }),
+                    }],
+                },
+            },
+            IrStmt::SetLocal {
+                local: k,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(k)),
+                    rhs: Box::new(IrExpr::ConstI64(1)),
+                },
+            },
+        ]));
+
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64Eq,
+                lhs: Box::new(IrExpr::LocalGet(v)),
+                rhs: Box::new(IrExpr::ConstI64(0)),
+            },
+            then_body: vec![IrStmt::SetLocal {
+                local: res,
+                value: IrExpr::StrConst(zero_sid),
+            }],
+            else_body: nonzero_body,
+        });
+
+        IrExpr::LocalGet(res)
+    }
+
+    fn emit_html_escape(&mut self, sv: IrExpr, out: &mut Vec<IrStmt>) -> IrExpr {
+        let s = self.alloc_local("__he_s", IrType::I64);
+        let len = self.alloc_local("__he_len", IrType::I64);
+        let i = self.alloc_local("__he_i", IrType::I64);
+        let ch = self.alloc_local("__he_ch", IrType::I64);
+        let out_len = self.alloc_local("__he_olen", IrType::I64);
+        let dst = self.alloc_local("__he_dst", IrType::I64);
+        let pos = self.alloc_local("__he_pos", IrType::I64);
+
+        let amp_sid = self.lowerer.intern_str("&amp;");
+        let lt_sid = self.lowerer.intern_str("&lt;");
+        let gt_sid = self.lowerer.intern_str("&gt;");
+        let quot_sid = self.lowerer.intern_str("&quot;");
+        let apos_sid = self.lowerer.intern_str("&#39;");
+
+        out.push(IrStmt::SetLocal { local: s, value: sv });
+        out.push(IrStmt::SetLocal {
+            local: len,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(s)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: out_len,
+            value: IrExpr::ConstI64(0),
+        });
+        out.push(IrStmt::SetLocal {
+            local: i,
+            value: IrExpr::ConstI64(0),
+        });
+
+        let add_olen = |n: i64| -> Vec<IrStmt> {
+            vec![IrStmt::SetLocal {
+                local: out_len,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(out_len)),
+                    rhs: Box::new(IrExpr::ConstI64(n)),
+                },
+            }]
+        };
+        let eq_ch = |code: i64| IrExpr::BinOp {
+            op: IrBinOp::I64Eq,
+            lhs: Box::new(IrExpr::LocalGet(ch)),
+            rhs: Box::new(IrExpr::ConstI64(code)),
+        };
+
+        // Pass 1: compute escaped byte length
+        out.push(IrStmt::Loop(vec![
+            IrStmt::If {
+                cond: IrExpr::BinOp {
+                    op: IrBinOp::I64SGe,
+                    lhs: Box::new(IrExpr::LocalGet(i)),
+                    rhs: Box::new(IrExpr::LocalGet(len)),
+                },
+                then_body: vec![IrStmt::Break],
+                else_body: vec![],
+            },
+            IrStmt::SetLocal {
+                local: ch,
+                value: IrExpr::Builtin {
+                    op: BuiltinOp::LoadU8,
+                    args: vec![IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::BinOp {
+                            op: IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::LocalGet(s)),
+                            rhs: Box::new(IrExpr::ConstI64(8)),
+                        }),
+                        rhs: Box::new(IrExpr::LocalGet(i)),
+                    }],
+                },
+            },
+            IrStmt::If {
+                cond: eq_ch(38), // '&'
+                then_body: add_olen(5),
+                else_body: vec![IrStmt::If {
+                    cond: eq_ch(60), // '<'
+                    then_body: add_olen(4),
+                    else_body: vec![IrStmt::If {
+                        cond: eq_ch(62), // '>'
+                        then_body: add_olen(4),
+                        else_body: vec![IrStmt::If {
+                            cond: eq_ch(34), // '"'
+                            then_body: add_olen(6),
+                            else_body: vec![IrStmt::If {
+                                cond: eq_ch(39), // '\''
+                                then_body: add_olen(5),
+                                else_body: add_olen(1),
+                            }],
+                        }],
+                    }],
+                }],
+            },
+            IrStmt::SetLocal {
+                local: i,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(i)),
+                    rhs: Box::new(IrExpr::ConstI64(1)),
+                },
+            },
+        ]));
+
+        // Fast path: if no characters needed escaping, return `s` directly
+        let copy_entity = |sid: StrId, n: i64| -> Vec<IrStmt> {
+            vec![
+                IrStmt::MemCopy {
+                    dst: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::BinOp {
+                            op: IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::LocalGet(dst)),
+                            rhs: Box::new(IrExpr::ConstI64(8)),
+                        }),
+                        rhs: Box::new(IrExpr::LocalGet(pos)),
+                    },
+                    src: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::StrConst(sid)),
+                        rhs: Box::new(IrExpr::ConstI64(8)),
+                    },
+                    len: IrExpr::ConstI64(n),
+                },
+                IrStmt::SetLocal {
+                    local: pos,
+                    value: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::ConstI64(n)),
+                    },
+                },
+            ]
+        };
+
+        let escape_body = vec![
+            IrStmt::SetLocal {
+                local: dst,
+                value: IrExpr::Builtin {
+                    op: BuiltinOp::Alloc,
+                    args: vec![IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(out_len)),
+                        rhs: Box::new(IrExpr::ConstI64(8)),
+                    }],
+                },
+            },
+            IrStmt::StoreI64 {
+                ptr: IrExpr::LocalGet(dst),
+                offset: 0,
+                value: IrExpr::LocalGet(out_len),
+            },
+            IrStmt::SetLocal {
+                local: i,
+                value: IrExpr::ConstI64(0),
+            },
+            IrStmt::SetLocal {
+                local: pos,
+                value: IrExpr::ConstI64(0),
+            },
+            IrStmt::Loop(vec![
+                IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SGe,
+                        lhs: Box::new(IrExpr::LocalGet(i)),
+                        rhs: Box::new(IrExpr::LocalGet(len)),
+                    },
+                    then_body: vec![IrStmt::Break],
+                    else_body: vec![],
+                },
+                IrStmt::SetLocal {
+                    local: ch,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadU8,
+                        args: vec![IrExpr::BinOp {
+                            op: IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::LocalGet(s)),
+                                rhs: Box::new(IrExpr::ConstI64(8)),
+                            }),
+                            rhs: Box::new(IrExpr::LocalGet(i)),
+                        }],
+                    },
+                },
+                IrStmt::If {
+                    cond: eq_ch(38),
+                    then_body: copy_entity(amp_sid, 5),
+                    else_body: vec![IrStmt::If {
+                        cond: eq_ch(60),
+                        then_body: copy_entity(lt_sid, 4),
+                        else_body: vec![IrStmt::If {
+                            cond: eq_ch(62),
+                            then_body: copy_entity(gt_sid, 4),
+                            else_body: vec![IrStmt::If {
+                                cond: eq_ch(34),
+                                then_body: copy_entity(quot_sid, 6),
+                                else_body: vec![IrStmt::If {
+                                    cond: eq_ch(39),
+                                    then_body: copy_entity(apos_sid, 5),
+                                    else_body: vec![
+                                        IrStmt::StoreU8 {
+                                            ptr: IrExpr::BinOp {
+                                                op: IrBinOp::I64Add,
+                                                lhs: Box::new(IrExpr::BinOp {
+                                                    op: IrBinOp::I64Add,
+                                                    lhs: Box::new(IrExpr::LocalGet(dst)),
+                                                    rhs: Box::new(IrExpr::ConstI64(8)),
+                                                }),
+                                                rhs: Box::new(IrExpr::LocalGet(pos)),
+                                            },
+                                            value: IrExpr::LocalGet(ch),
+                                        },
+                                        IrStmt::SetLocal {
+                                            local: pos,
+                                            value: IrExpr::BinOp {
+                                                op: IrBinOp::I64Add,
+                                                lhs: Box::new(IrExpr::LocalGet(pos)),
+                                                rhs: Box::new(IrExpr::ConstI64(1)),
+                                            },
+                                        },
+                                    ],
+                                }],
+                            }],
+                        }],
+                    }],
+                },
+                IrStmt::SetLocal {
+                    local: i,
+                    value: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(i)),
+                        rhs: Box::new(IrExpr::ConstI64(1)),
+                    },
+                },
+            ]),
+        ];
+
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64Eq,
+                lhs: Box::new(IrExpr::LocalGet(out_len)),
+                rhs: Box::new(IrExpr::LocalGet(len)),
+            },
+            then_body: vec![IrStmt::SetLocal {
+                local: dst,
+                value: IrExpr::LocalGet(s),
+            }],
+            else_body: escape_body,
+        });
+
+        IrExpr::LocalGet(dst)
+    }
+
+    fn emit_html_el(
+        &mut self,
+        tag_v: IrExpr,
+        attrs_v: IrExpr,
+        children_v: IrExpr,
+        out: &mut Vec<IrStmt>,
+    ) -> IrExpr {
+        let tag = self.alloc_local("__el_tag", IrType::I64);
+        let attrs = self.alloc_local("__el_attrs", IrType::I64);
+        let children = self.alloc_local("__el_ch", IrType::I64);
+        let tlen = self.alloc_local("__el_tlen", IrType::I64);
+        let alen = self.alloc_local("__el_alen", IrType::I64);
+        let clen = self.alloc_local("__el_clen", IrType::I64);
+        let cbytes = self.alloc_local("__el_cb", IrType::I64);
+        let i = self.alloc_local("__el_i", IrType::I64);
+        let child = self.alloc_local("__el_c", IrType::I64);
+        let child_len = self.alloc_local("__el_cl", IrType::I64);
+        let total = self.alloc_local("__el_tot", IrType::I64);
+        let dst = self.alloc_local("__el_dst", IrType::I64);
+        let pos = self.alloc_local("__el_pos", IrType::I64);
+
+        out.push(IrStmt::SetLocal { local: tag, value: tag_v });
+        out.push(IrStmt::SetLocal { local: attrs, value: attrs_v });
+        out.push(IrStmt::SetLocal { local: children, value: children_v });
+        out.push(IrStmt::SetLocal {
+            local: tlen,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(tag)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: alen,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(attrs)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: clen,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(children)],
+            },
+        });
+
+        // Sum children byte lengths
+        out.push(IrStmt::SetLocal {
+            local: cbytes,
+            value: IrExpr::ConstI64(0),
+        });
+        out.push(IrStmt::SetLocal {
+            local: i,
+            value: IrExpr::ConstI64(0),
+        });
+        out.push(IrStmt::Loop(vec![
+            IrStmt::If {
+                cond: IrExpr::BinOp {
+                    op: IrBinOp::I64SGe,
+                    lhs: Box::new(IrExpr::LocalGet(i)),
+                    rhs: Box::new(IrExpr::LocalGet(clen)),
+                },
+                then_body: vec![IrStmt::Break],
+                else_body: vec![],
+            },
+            IrStmt::SetLocal {
+                local: child,
+                value: IrExpr::Builtin {
+                    op: BuiltinOp::LoadI64(0),
+                    args: vec![IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::Builtin {
+                            op: BuiltinOp::LoadI64(16),
+                            args: vec![IrExpr::LocalGet(children)],
+                        }),
+                        rhs: Box::new(IrExpr::BinOp {
+                            op: IrBinOp::I64Mul,
+                            lhs: Box::new(IrExpr::LocalGet(i)),
+                            rhs: Box::new(IrExpr::ConstI64(8)),
+                        }),
+                    }],
+                },
+            },
+            IrStmt::SetLocal {
+                local: cbytes,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(cbytes)),
+                    rhs: Box::new(IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(child)],
+                    }),
+                },
+            },
+            IrStmt::SetLocal {
+                local: i,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(i)),
+                    rhs: Box::new(IrExpr::ConstI64(1)),
+                },
+            },
+        ]));
+
+        // total = 5 + 2*tlen + cbytes + (if alen > 0 { 1 + alen } else { 0 })
+        out.push(IrStmt::SetLocal {
+            local: total,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::ConstI64(5)),
+                    rhs: Box::new(IrExpr::BinOp {
+                        op: IrBinOp::I64Mul,
+                        lhs: Box::new(IrExpr::LocalGet(tlen)),
+                        rhs: Box::new(IrExpr::ConstI64(2)),
+                    }),
+                }),
+                rhs: Box::new(IrExpr::LocalGet(cbytes)),
+            },
+        });
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64SGt,
+                lhs: Box::new(IrExpr::LocalGet(alen)),
+                rhs: Box::new(IrExpr::ConstI64(0)),
+            },
+            then_body: vec![IrStmt::SetLocal {
+                local: total,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(total)),
+                    rhs: Box::new(IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(alen)),
+                        rhs: Box::new(IrExpr::ConstI64(1)),
+                    }),
+                },
+            }],
+            else_body: vec![],
+        });
+
+        out.push(IrStmt::SetLocal {
+            local: dst,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::Alloc,
+                args: vec![IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(total)),
+                    rhs: Box::new(IrExpr::ConstI64(8)),
+                }],
+            },
+        });
+        out.push(IrStmt::StoreI64 {
+            ptr: IrExpr::LocalGet(dst),
+            offset: 0,
+            value: IrExpr::LocalGet(total),
+        });
+        out.push(IrStmt::SetLocal {
+            local: pos,
+            value: IrExpr::ConstI64(0),
+        });
+
+        let dst_at_pos = || IrExpr::BinOp {
+            op: IrBinOp::I64Add,
+            lhs: Box::new(IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(dst)),
+                rhs: Box::new(IrExpr::ConstI64(8)),
+            }),
+            rhs: Box::new(IrExpr::LocalGet(pos)),
+        };
+
+        // '<'
+        out.push(IrStmt::StoreU8 {
+            ptr: dst_at_pos(),
+            value: IrExpr::ConstI64(60),
+        });
+        out.push(IrStmt::SetLocal {
+            local: pos,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(pos)),
+                rhs: Box::new(IrExpr::ConstI64(1)),
+            },
+        });
+
+        // tag
+        out.push(IrStmt::MemCopy {
+            dst: dst_at_pos(),
+            src: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(tag)),
+                rhs: Box::new(IrExpr::ConstI64(8)),
+            },
+            len: IrExpr::LocalGet(tlen),
+        });
+        out.push(IrStmt::SetLocal {
+            local: pos,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(pos)),
+                rhs: Box::new(IrExpr::LocalGet(tlen)),
+            },
+        });
+
+        // optional ' ' + attrs
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64SGt,
+                lhs: Box::new(IrExpr::LocalGet(alen)),
+                rhs: Box::new(IrExpr::ConstI64(0)),
+            },
+            then_body: vec![
+                IrStmt::StoreU8 {
+                    ptr: dst_at_pos(),
+                    value: IrExpr::ConstI64(32), // ' '
+                },
+                IrStmt::SetLocal {
+                    local: pos,
+                    value: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::ConstI64(1)),
+                    },
+                },
+                IrStmt::MemCopy {
+                    dst: dst_at_pos(),
+                    src: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(attrs)),
+                        rhs: Box::new(IrExpr::ConstI64(8)),
+                    },
+                    len: IrExpr::LocalGet(alen),
+                },
+                IrStmt::SetLocal {
+                    local: pos,
+                    value: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::LocalGet(alen)),
+                    },
+                },
+            ],
+            else_body: vec![],
+        });
+
+        // '>'
+        out.push(IrStmt::StoreU8 {
+            ptr: dst_at_pos(),
+            value: IrExpr::ConstI64(62),
+        });
+        out.push(IrStmt::SetLocal {
+            local: pos,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(pos)),
+                rhs: Box::new(IrExpr::ConstI64(1)),
+            },
+        });
+
+        // copy children
+        out.push(IrStmt::SetLocal {
+            local: i,
+            value: IrExpr::ConstI64(0),
+        });
+        out.push(IrStmt::Loop(vec![
+            IrStmt::If {
+                cond: IrExpr::BinOp {
+                    op: IrBinOp::I64SGe,
+                    lhs: Box::new(IrExpr::LocalGet(i)),
+                    rhs: Box::new(IrExpr::LocalGet(clen)),
+                },
+                then_body: vec![IrStmt::Break],
+                else_body: vec![],
+            },
+            IrStmt::SetLocal {
+                local: child,
+                value: IrExpr::Builtin {
+                    op: BuiltinOp::LoadI64(0),
+                    args: vec![IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::Builtin {
+                            op: BuiltinOp::LoadI64(16),
+                            args: vec![IrExpr::LocalGet(children)],
+                        }),
+                        rhs: Box::new(IrExpr::BinOp {
+                            op: IrBinOp::I64Mul,
+                            lhs: Box::new(IrExpr::LocalGet(i)),
+                            rhs: Box::new(IrExpr::ConstI64(8)),
+                        }),
+                    }],
+                },
+            },
+            IrStmt::SetLocal {
+                local: child_len,
+                value: IrExpr::Builtin {
+                    op: BuiltinOp::LoadI64(0),
+                    args: vec![IrExpr::LocalGet(child)],
+                },
+            },
+            IrStmt::MemCopy {
+                dst: dst_at_pos(),
+                src: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(child)),
+                    rhs: Box::new(IrExpr::ConstI64(8)),
+                },
+                len: IrExpr::LocalGet(child_len),
+            },
+            IrStmt::SetLocal {
+                local: pos,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(pos)),
+                    rhs: Box::new(IrExpr::LocalGet(child_len)),
+                },
+            },
+            IrStmt::SetLocal {
+                local: i,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(i)),
+                    rhs: Box::new(IrExpr::ConstI64(1)),
+                },
+            },
+        ]));
+
+        // "</" + tag + ">"
+        out.push(IrStmt::StoreU8 {
+            ptr: dst_at_pos(),
+            value: IrExpr::ConstI64(60),
+        });
+        out.push(IrStmt::SetLocal {
+            local: pos,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(pos)),
+                rhs: Box::new(IrExpr::ConstI64(1)),
+            },
+        });
+        out.push(IrStmt::StoreU8 {
+            ptr: dst_at_pos(),
+            value: IrExpr::ConstI64(47), // '/'
+        });
+        out.push(IrStmt::SetLocal {
+            local: pos,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(pos)),
+                rhs: Box::new(IrExpr::ConstI64(1)),
+            },
+        });
+        out.push(IrStmt::MemCopy {
+            dst: dst_at_pos(),
+            src: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(tag)),
+                rhs: Box::new(IrExpr::ConstI64(8)),
+            },
+            len: IrExpr::LocalGet(tlen),
+        });
+        out.push(IrStmt::SetLocal {
+            local: pos,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(pos)),
+                rhs: Box::new(IrExpr::LocalGet(tlen)),
+            },
+        });
+        out.push(IrStmt::StoreU8 {
+            ptr: dst_at_pos(),
+            value: IrExpr::ConstI64(62),
+        });
+
+        IrExpr::LocalGet(dst)
     }
 
     fn struct_field_layout(&self, sname: &str, field: &str) -> Option<(i32, Ty)> {

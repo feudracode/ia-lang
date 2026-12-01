@@ -1,0 +1,36 @@
+@hot_reload
+pub struct State {
+    count: i64,
+    step: i64,
+}
+
+pub enum Event {
+    Inc,
+    Dec,
+    Reset,
+}
+
+pub fn init() -> State [pure] {
+    State { count: 0, step: 1 }
+}
+
+pub fn update(state: State, event: Event) -> State [pure]
+    requires(state.step >= 1)
+    ensures(next => next.step >= 1)
+{
+    match event {
+        Event::Inc => State { count: state.count + state.step, step: state.step },
+        Event::Dec => State { count: state.count - state.step, step: state.step },
+        Event::Reset => State { count: 0, step: state.step },
+    }
+}
+
+pub fn view(state: State) -> Html [pure] {
+    div(attr("class", "card"), [
+        h1("Counter"),
+        p("Value: " + i64_to_str(state.count)),
+        btn("-1", "Dec"),
+        btn("Reset", "Reset"),
+        btn("+1", "Inc"),
+    ])
+}

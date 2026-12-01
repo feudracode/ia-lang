@@ -790,6 +790,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "ia-playground-wasm"
+version = "0.1.0"
+dependencies = [
+ "ia-ast",
+ "ia-codegen-wasm",
+ "ia-diagnostics",
+ "ia-ir",
+ "ia-parser",
+ "ia-surface",
+ "ia-typeck",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "ia-runtime"
 version = "0.1.0"
 dependencies = [

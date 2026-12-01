@@ -1,0 +1,203 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "IA",
+  "scopeName": "source.ia",
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#attributes" },
+    { "include": "#strings" },
+    { "include": "#effects" },
+    { "include": "#contracts" },
+    { "include": "#keywords" },
+    { "include": "#constants" },
+    { "include": "#types" },
+    { "include": "#builtins" },
+    { "include": "#numbers" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        {
+          "name": "comment.line.double-slash.ia",
+          "match": "//.*$"
+        },
+        {
+          "name": "comment.block.ia",
+          "begin": "/\\*",
+          "end": "\\*/",
+          "patterns": [
+            { "include": "#comments" }
+          ]
+        }
+      ]
+    },
+    "attributes": {
+      "patterns": [
+        {
+          "name": "meta.attribute.ia",
+          "match": "(@[A-Za-z_][A-Za-z0-9_]*)(\\([^)]*\\))?",
+          "captures": {
+            "1": { "name": "entity.other.attribute-name.ia" },
+            "2": { "name": "meta.attribute.arguments.ia" }
+          }
+        }
+      ]
+    },
+    "strings": {
+      "name": "string.quoted.double.ia",
+      "begin": "\"",
+      "end": "\"",
+      "patterns": [
+        {
+          "name": "constant.character.escape.ia",
+          "match": "\\\\[nrt\\\\\"0]"
+        }
+      ]
+    },
+    "effects": {
+      "patterns": [
+        {
+          "name": "meta.effect-set.ia",
+          "begin": "\\[(?=\\s*(?:pure|io|fs|net|unsafe)\\b)",
+          "end": "\\]",
+          "beginCaptures": { "0": { "name": "punctuation.brackets.effect.ia" } },
+          "endCaptures": { "0": { "name": "punctuation.brackets.effect.ia" } },
+          "patterns": [
+            {
+              "name": "storage.modifier.effect.pure.ia",
+              "match": "\\bpure\\b"
+            },
+            {
+              "name": "storage.modifier.effect.side.ia",
+              "match": "\\b(io|fs|net)\\b"
+            },
+            {
+              "name": "invalid.illegal.effect.unsafe.ia",
+              "match": "\\bunsafe\\b"
+            }
+          ]
+        }
+      ]
+    },
+    "contracts": {
+      "patterns": [
+        {
+          "name": "keyword.other.contract.ia",
+          "match": "\\b(requires|ensures)\\b"
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        {
+          "name": "keyword.control.ia",
+          "match": "\\b(if|else|match|for|in|while|return|break|continue|assert)\\b"
+        },
+        {
+          "name": "keyword.declaration.ia",
+          "match": "\\b(fn|let|mut|type|struct|enum|pub|use|test)\\b"
+        },
+        {
+          "name": "support.function.constructor.ia",
+          "match": "\\b(ok|err|some|none)\\b"
+        }
+      ]
+    },
+    "constants": {
+      "patterns": [
+        {
+          "name": "constant.language.boolean.ia",
+          "match": "\\b(true|false)\\b"
+        }
+      ]
+    },
+    "types": {
+      "patterns": [
+        {
+          "name": "storage.type.primitive.ia",
+          "match": "\\b(i8|i16|i32|i64|int|u8|u16|u32|u64|f32|f64|float|bool|str|unit)\\b"
+        },
+        {
+          "name": "support.type.stdlib.ia",
+          "match": "\\b(Option|Result|List|Map|Rc|Arena|Buffer|Html)\\b"
+        },
+        {
+          "name": "entity.name.type.ia",
+          "match": "\\b[A-Z][A-Za-z0-9_]*\\b"
+        }
+      ]
+    },
+    "builtins": {
+      "patterns": [
+        {
+          "name": "support.function.builtin.io.ia",
+          "match": "\\b(print|println)\\b"
+        },
+        {
+          "name": "support.function.builtin.pure.ia",
+          "match": "\\b(abs|min|max|str_len|str_concat|str_eq|i64_to_str|u64_to_str|bool_to_str|list_new|list_push|list_pop|list_len|list_get|list_set|map_new|map_set|map_get|map_has|map_len|map_remove|rc_new|rc_clone|rc_get|rc_count|rc_drop|arena_new|arena_alloc|arena_used|arena_cap|arena_reset|buf_new|buf_len|buf_get_u8|buf_set_u8|buf_get_i64|buf_set_i64|el|text|div|span|h1|p|btn|on_click|attr|html_to_str)\\b"
+        },
+        {
+          "name": "support.function.builtin.unsafe.ia",
+          "match": "\\b(buf_ptr|ptr_offset|ptr_read_u8|ptr_write_u8|ptr_read_i64|ptr_write_i64|mem_copy)\\b"
+        }
+      ]
+    },
+    "numbers": {
+      "patterns": [
+        {
+          "name": "constant.numeric.hex.ia",
+          "match": "\\b0[xX][0-9a-fA-F_]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.ia",
+          "match": "\\b[0-9][0-9_]*\\.[0-9][0-9_]*\\b"
+        },
+        {
+          "name": "constant.numeric.integer.ia",
+          "match": "\\b[0-9][0-9_]*\\b"
+        }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        {
+          "match": "\\b([a-z_][a-zA-Z0-9_]*)\\s*(?=\\()",
+          "captures": {
+            "1": { "name": "entity.name.function.ia" }
+          }
+        }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        {
+          "name": "keyword.operator.arrow.ia",
+          "match": "(->|=>)"
+        },
+        {
+          "name": "keyword.operator.range.ia",
+          "match": "\\.\\."
+        },
+        {
+          "name": "keyword.operator.try.ia",
+          "match": "\\?"
+        },
+        {
+          "name": "keyword.operator.comparison.ia",
+          "match": "(==|!=|<=|>=|<|>)"
+        },
+        {
+          "name": "keyword.operator.logical.ia",
+          "match": "(&&|\\|\\||!)"
+        },
+        {
+          "name": "keyword.operator.arithmetic.ia",
+          "match": "(\\+|-|\\*|/|%|<<|>>|&|\\||\\^|=)"
+        }
+      ]
+    }
+  }
+}

@@ -1,7 +1,11 @@
 //! Command-line interface for the IA programming language (`ia`).
 
+mod dev_server;
+mod lsp;
+mod mcp;
+
 use clap::{Parser, Subcommand, ValueEnum};
-use ia_codegen_cranelift::{compile_object, NATIVE_RUNTIME_SHIM_C};
+use ia_codegen_cranelift::{compile_object, link_native_executable};
 use ia_codegen_wasm::compile_wasm;
 use ia_diagnostics::{Diagnostic, DiagnosticReport, Severity};
 use ia_runtime::fuzz::{fuzz_contracts, FuzzConfig, FuzzSuiteReport, FuzzTarget};
@@ -9,7 +13,7 @@ use ia_runtime::{run_module, run_parity, Target};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
@@ -104,6 +108,18 @@ enum Cmd {
     Ir {
         file: PathBuf,
     },
+    /// Start the <20ms Hot Reload WebAssembly dev server for a `.ia` web app
+    Dev {
+        file: PathBuf,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(short, long, default_value_t = 3000)]
+        port: u16,
+    },
+    /// Run the built-in Model Context Protocol (MCP) server over stdio for AI agents
+    Mcp,
+    /// Run the built-in Language Server Protocol (LSP) server over stdio for editors/IDEs
+    Lsp,
 }
 
 fn compile_frontend(
@@ -273,7 +289,16 @@ fn main() -> ExitCode {
                     }
                 }
                 TargetArg::Native => {
-                    let out_path = out.unwrap_or_else(|| file.with_extension(""));
+                    let out_path = out.unwrap_or_else(|| {
+                        #[cfg(windows)]
+                        {
+                            file.with_extension("exe")
+                        }
+                        #[cfg(not(windows))]
+                        {
+                            file.with_extension("")
+                        }
+                    });
                     let obj_bytes = match compile_object(&ir) {
                         Ok(b) => b,
                         Err(e) => {
@@ -281,38 +306,13 @@ fn main() -> ExitCode {
                             return ExitCode::FAILURE;
                         }
                     };
-                    let tmp_dir = std::env::temp_dir();
-                    let pid = std::process::id();
-                    let obj_path = tmp_dir.join(format!("ia_build_{pid}.o"));
-                    let shim_path = tmp_dir.join(format!("ia_shim_{pid}.c"));
-                    if let Err(e) = fs::write(&obj_path, &obj_bytes) {
-                        eprintln!("error writing object file: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                    if let Err(e) = fs::write(&shim_path, NATIVE_RUNTIME_SHIM_C) {
-                        eprintln!("error writing runtime shim: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                    let status = Command::new("cc")
-                        .arg(&obj_path)
-                        .arg(&shim_path)
-                        .arg("-lm")
-                        .arg("-o")
-                        .arg(&out_path)
-                        .status();
-                    let _ = fs::remove_file(&obj_path);
-                    let _ = fs::remove_file(&shim_path);
-                    match status {
-                        Ok(s) if s.success() => {
-                            println!("built native executable: {}", out_path.display());
+                    match link_native_executable(&obj_bytes, &out_path) {
+                        Ok(built_path) => {
+                            println!("built native executable: {}", built_path.display());
                             ExitCode::SUCCESS
                         }
-                        Ok(s) => {
-                            eprintln!("linker exited with status {s}");
-                            ExitCode::FAILURE
-                        }
                         Err(e) => {
-                            eprintln!("failed to invoke system linker `cc`: {e}");
+                            eprintln!("{e}");
                             ExitCode::FAILURE
                         }
                     }
@@ -569,5 +569,26 @@ fn main() -> ExitCode {
             let _ = writeln!(std::io::stdout(), "{ir}");
             ExitCode::SUCCESS
         }
+        Cmd::Dev { file, host, port } => match dev_server::run_dev_cli(&file, &host, port) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("dev server error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Cmd::Mcp => match mcp::run_mcp_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("mcp server error: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        Cmd::Lsp => match lsp::run_lsp_stdio() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("lsp server error: {e}");
+                ExitCode::FAILURE
+            }
+        },
     }
 }

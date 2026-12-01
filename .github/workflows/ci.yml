@@ -15,8 +15,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-      - name: Run full workspace tests (including WASM == Cranelift parity)
+      - name: Run full workspace tests with zero warnings (including WASM == Cranelift parity, MCP, LSP, Dev Server)
+        env:
+          RUSTFLAGS: "-D warnings"
         run: cargo test --workspace
       - name: Build CLI and verify example binaries & contract fuzzing
         run: |
@@ -24,6 +28,16 @@ jobs:
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/transfer.ia
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/shapes_and_fib.ia
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/collections_and_memory.ia
+          cargo run -p ia-cli -- test --target both --fuzz 64 examples/counter_mvu.ia
           cargo run -p ia-cli -- build --target wasm examples/transfer.ia -o /tmp/transfer.wasm
           cargo run -p ia-cli -- build --target native examples/collections_and_memory.ia -o /tmp/collections_native
           /tmp/collections_native
+      - name: Build & verify zero-backend Browser Playground WASM compiler
+        run: |
+          cargo build --profile playground --target wasm32-unknown-unknown -p ia-playground-wasm
+          cp target/wasm32-unknown-unknown/playground/ia_playground_wasm.wasm web/playground/ia_playground_wasm.wasm
+          node web/playground/test_playground.mjs
+      - name: Verify reproducible token & AI self-healing benchmarks
+        run: |
+          python3 benchmarks/bench_tokens.py
+          python3 benchmarks/bench_ai_accuracy.py --mode self-heal

@@ -29,6 +29,7 @@
 | `f64` | `float`, `f32` | IEEE-754 64-bit float |
 | `bool` | — | `i64` (`0` = `false`, `1` = `true`) |
 | `str` | — | Heap/static pointer to `{ len: i64, bytes: [u8; len] }` |
+| `Html` | — | Distinct XSS-escaped HTML type backed by `{ len: i64, bytes: [u8; len] }` |
 | `unit` | `()` | Void return / unit scalar |
 | `struct S` | — | Heap pointer to `8 * N` bytes; field `i` at offset `8 * i` |
 | `enum E` | — | Heap pointer: `tag: i64` at `0`, payload `i` at `8 * (i + 1)` |
@@ -67,5 +68,5 @@ Functions may attach zero or more preconditions and postconditions:
 | `E0001–E0099` | Lexer | `E0001` unexpected char, `E0002` unterminated block comment, `E0004` unterminated string |
 | `E0100–E0199` | Syntax | `E0100` syntax error, `E0101` `function`/`def` → `fn` patch, `E0102` `null`/`nil` → `none` patch |
 | `E0200–E0299` | Types & Names | `E0201` unknown symbol (+ Levenshtein hints), `E0204` type mismatch, `E0205` immutable assign (+ `let mut` patch), `E0206` invalid `?` |
-| `E0300–E0399` | Effects | `E0301` unknown effect, `E0302` effect violation (+ signature patch), `E0303` non-pure contract |
-| `E0400–E0499` | Safety | `E0401` non-exhaustive `match` (lists exact missing variants) |
+| `E0300–E0399` | Effects | `E0301` unknown effect, `E0302` effect violation (+ signature patch), `E0303` non-pure contract, `E0304` non-pure `@hot_reload` / MVU function |
+| `E0400–E0499` | Safety | `E0401` non-exhaustive `match` (lists exact missing variants), `E0402` non-serializable field inside `@hot_reload struct` |

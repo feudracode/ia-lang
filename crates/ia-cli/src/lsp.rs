@@ -1,0 +1,797 @@
+//! Native Language Server Protocol (LSP 3.17) server over stdio (`ia lsp`).
+//!
+//! Provides live diagnostics, Quick Fix code actions backed by IA's self-healing
+//! `suggested_patches`, hover signatures (with effects & contracts), autocomplete,
+//! document symbols, go-to-definition, and canonical formatting (`ia fmt`).
+
+use ia_ast::fmt_ast::{format_expr_inline, format_program, format_type_expr};
+use ia_ast::{Contract, Item, Program};
+use ia_diagnostics::{Diagnostic, DiagnosticCategory, Severity, Span};
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Write};
+
+struct DocState {
+    text: String,
+    program: Program,
+    diagnostics: Vec<Diagnostic>,
+}
+
+pub struct LspServer {
+    docs: HashMap<String, DocState>,
+    shutdown_requested: bool,
+}
+
+impl LspServer {
+    pub fn new() -> Self {
+        Self {
+            docs: HashMap::new(),
+            shutdown_requested: false,
+        }
+    }
+
+    fn analyze_doc(&mut self, uri: &str, text: String) -> Value {
+        let parsed = ia_parser::parse(&text, uri);
+        let mut diags = parsed.diagnostics;
+        let checked = ia_typeck::check(&parsed.program, &text, uri);
+        diags.extend(checked.diagnostics);
+
+        let lsp_diags: Vec<Value> = diags.iter().map(diagnostic_to_lsp).collect();
+        self.docs.insert(
+            uri.to_string(),
+            DocState {
+                text,
+                program: parsed.program,
+                diagnostics: diags,
+            },
+        );
+
+        json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/publishDiagnostics",
+            "params": {
+                "uri": uri,
+                "diagnostics": lsp_diags
+            }
+        })
+    }
+
+    /// Process a single LSP JSON-RPC message and return zero or more outgoing messages
+    /// (response and/or notifications such as `publishDiagnostics`) plus whether to exit.
+    pub fn handle_message(&mut self, msg: &Value) -> (Vec<Value>, bool) {
+        let method = msg.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = msg.get("id").cloned();
+
+        match method {
+            "initialize" => {
+                let resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "result": {
+                        "capabilities": {
+                            "textDocumentSync": 1,
+                            "hoverProvider": true,
+                            "completionProvider": {
+                                "triggerCharacters": [".", ":", "@"]
+                            },
+                            "codeActionProvider": {
+                                "codeActionKinds": ["quickfix"]
+                            },
+                            "documentFormattingProvider": true,
+                            "documentSymbolProvider": true,
+                            "definitionProvider": true
+                        },
+                        "serverInfo": {
+                            "name": "ia-lsp",
+                            "version": env!("CARGO_PKG_VERSION")
+                        }
+                    }
+                });
+                (vec![resp], false)
+            }
+            "initialized" => (vec![], false),
+            "shutdown" => {
+                self.shutdown_requested = true;
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": Value::Null
+                    })],
+                    false,
+                )
+            }
+            "exit" => (vec![], true),
+            "textDocument/didOpen" => {
+                if let (Some(uri), Some(text)) = (
+                    msg.pointer("/params/textDocument/uri").and_then(Value::as_str),
+                    msg.pointer("/params/textDocument/text").and_then(Value::as_str),
+                ) {
+                    let notif = self.analyze_doc(uri, text.to_string());
+                    return (vec![notif], false);
+                }
+                (vec![], false)
+            }
+            "textDocument/didChange" => {
+                if let (Some(uri), Some(text)) = (
+                    msg.pointer("/params/textDocument/uri").and_then(Value::as_str),
+                    msg.pointer("/params/contentChanges/0/text").and_then(Value::as_str),
+                ) {
+                    let notif = self.analyze_doc(uri, text.to_string());
+                    return (vec![notif], false);
+                }
+                (vec![], false)
+            }
+            "textDocument/didClose" => {
+                if let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) {
+                    self.docs.remove(uri);
+                    return (
+                        vec![json!({
+                            "jsonrpc": "2.0",
+                            "method": "textDocument/publishDiagnostics",
+                            "params": { "uri": uri, "diagnostics": [] }
+                        })],
+                        false,
+                    );
+                }
+                (vec![], false)
+            }
+            "textDocument/didSave" => {
+                if let (Some(uri), Some(text)) = (
+                    msg.pointer("/params/textDocument/uri").and_then(Value::as_str),
+                    msg.pointer("/params/text").and_then(Value::as_str),
+                ) {
+                    let notif = self.analyze_doc(uri, text.to_string());
+                    return (vec![notif], false);
+                }
+                (vec![], false)
+            }
+            "textDocument/hover" => {
+                let result = self.compute_hover(msg).unwrap_or(Value::Null);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": result
+                    })],
+                    false,
+                )
+            }
+            "textDocument/completion" => {
+                let items = self.compute_completions(msg);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": items
+                    })],
+                    false,
+                )
+            }
+            "textDocument/codeAction" => {
+                let actions = self.compute_code_actions(msg);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": actions
+                    })],
+                    false,
+                )
+            }
+            "textDocument/formatting" => {
+                let edits = self.compute_formatting(msg);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": edits
+                    })],
+                    false,
+                )
+            }
+            "textDocument/documentSymbol" => {
+                let syms = self.compute_document_symbols(msg);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": syms
+                    })],
+                    false,
+                )
+            }
+            "textDocument/definition" => {
+                let def = self.compute_definition(msg).unwrap_or(Value::Null);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": def
+                    })],
+                    false,
+                )
+            }
+            _ => {
+                if let Some(req_id) = id {
+                    (
+                        vec![json!({
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": Value::Null
+                        })],
+                        false,
+                    )
+                } else {
+                    (vec![], false)
+                }
+            }
+        }
+    }
+
+    fn compute_hover(&self, msg: &Value) -> Option<Value> {
+        let uri = msg.pointer("/params/textDocument/uri")?.as_str()?;
+        let line = msg.pointer("/params/position/line")?.as_u64()? as usize;
+        let ch = msg.pointer("/params/position/character")?.as_u64()? as usize;
+        let doc = self.docs.get(uri)?;
+        let word = word_at_position(&doc.text, line, ch)?;
+
+        // 1. User declarations
+        for item in &doc.program.items {
+            match item {
+                Item::Fn(f) if f.name == word => {
+                    let ps: Vec<String> = f
+                        .params
+                        .iter()
+                        .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
+                        .collect();
+                    let ret = f
+                        .return_type
+                        .as_ref()
+                        .map(|r| format!(" -> {}", format_type_expr(r)))
+                        .unwrap_or_default();
+                    let mut md = format!(
+                        "```ia\n{}fn {}({}){ret} {}\n```",
+                        if f.is_pub { "pub " } else { "" },
+                        f.name,
+                        ps.join(", "),
+                        f.effects
+                    );
+                    for c in &f.contracts {
+                        match c {
+                            Contract::Requires { expr, .. } => {
+                                md.push_str(&format!("\n- `requires({})`", format_expr_inline(expr)));
+                            }
+                            Contract::Ensures { binding, expr, .. } => {
+                                if let Some(b) = binding {
+                                    md.push_str(&format!(
+                                        "\n- `ensures({b} => {})`",
+                                        format_expr_inline(expr)
+                                    ));
+                                } else {
+                                    md.push_str(&format!(
+                                        "\n- `ensures({})`",
+                                        format_expr_inline(expr)
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    return Some(json!({
+                        "contents": { "kind": "markdown", "value": md }
+                    }));
+                }
+                Item::Struct(s) if s.name == word => {
+                    let fs: Vec<String> = s
+                        .fields
+                        .iter()
+                        .map(|f| format!("    {}: {},", f.name, format_type_expr(&f.ty)))
+                        .collect();
+                    let md = format!("```ia\nstruct {} {{\n{}\n}}\n```", s.name, fs.join("\n"));
+                    return Some(json!({
+                        "contents": { "kind": "markdown", "value": md }
+                    }));
+                }
+                Item::Enum(e) if e.name == word => {
+                    let vs: Vec<String> = e
+                        .variants
+                        .iter()
+                        .map(|v| {
+                            if v.fields.is_empty() {
+                                format!("    {},", v.name)
+                            } else {
+                                let ft: Vec<String> =
+                                    v.fields.iter().map(format_type_expr).collect();
+                                format!("    {}({}),", v.name, ft.join(", "))
+                            }
+                        })
+                        .collect();
+                    let md = format!("```ia\nenum {} {{\n{}\n}}\n```", e.name, vs.join("\n"));
+                    return Some(json!({
+                        "contents": { "kind": "markdown", "value": md }
+                    }));
+                }
+                _ => {}
+            }
+        }
+
+        // 2. Builtin hover docs
+        for (name, sig, desc) in BUILTIN_DOCS {
+            if *name == word {
+                let md = format!("```ia\n{sig}\n```\n{desc}");
+                return Some(json!({
+                    "contents": { "kind": "markdown", "value": md }
+                }));
+            }
+        }
+        None
+    }
+
+    fn compute_completions(&self, msg: &Value) -> Vec<Value> {
+        let mut items = Vec::new();
+
+        for kw in [
+            "fn", "let", "mut", "pub", "struct", "enum", "type", "use", "if", "else", "match",
+            "for", "in", "while", "return", "break", "continue", "requires", "ensures", "test",
+            "assert", "ok", "err", "some", "none", "true", "false",
+        ] {
+            items.push(json!({
+                "label": kw,
+                "kind": 14 // Keyword
+            }));
+        }
+
+        for (name, sig, desc) in BUILTIN_DOCS {
+            items.push(json!({
+                "label": name,
+                "kind": 3, // Function
+                "detail": sig,
+                "documentation": desc
+            }));
+        }
+
+        if let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) {
+            if let Some(doc) = self.docs.get(uri) {
+                for item in &doc.program.items {
+                    match item {
+                        Item::Fn(f) => items.push(json!({
+                            "label": f.name,
+                            "kind": 3,
+                            "detail": format!("fn {} {}", f.name, f.effects)
+                        })),
+                        Item::Struct(s) => items.push(json!({
+                            "label": s.name,
+                            "kind": 22, // Struct
+                            "detail": format!("struct {}", s.name)
+                        })),
+                        Item::Enum(e) => {
+                            items.push(json!({
+                                "label": e.name,
+                                "kind": 13, // Enum
+                                "detail": format!("enum {}", e.name)
+                            }));
+                            for v in &e.variants {
+                                items.push(json!({
+                                    "label": format!("{}::{}", e.name, v.name),
+                                    "kind": 20 // EnumMember
+                                }));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        items
+    }
+
+    fn compute_code_actions(&self, msg: &Value) -> Vec<Value> {
+        let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) else {
+            return vec![];
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return vec![];
+        };
+        let req_start_line = msg
+            .pointer("/params/range/start/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let req_end_line = msg
+            .pointer("/params/range/end/line")
+            .and_then(Value::as_u64)
+            .unwrap_or(usize::MAX as u64) as usize;
+
+        let lines: Vec<&str> = doc.text.lines().collect();
+        let mut actions = Vec::new();
+        for d in &doc.diagnostics {
+            let d_line = d.span.line.saturating_sub(1);
+            if d_line < req_start_line || d_line > req_end_line {
+                continue;
+            }
+            for patch in &d.suggested_patches {
+                let p_line = patch.line.saturating_sub(1);
+                let line_len = lines.get(p_line).map(|l| l.len()).unwrap_or(0);
+                actions.push(json!({
+                    "title": format!("IA Quick Fix [{}]: {}", d.code, patch.description),
+                    "kind": "quickfix",
+                    "diagnostics": [diagnostic_to_lsp(d)],
+                    "isPreferred": true,
+                    "edit": {
+                        "changes": {
+                            uri: [{
+                                "range": {
+                                    "start": { "line": p_line, "character": 0 },
+                                    "end": { "line": p_line, "character": line_len }
+                                },
+                                "newText": patch.with
+                            }]
+                        }
+                    }
+                }));
+            }
+        }
+        actions
+    }
+
+    fn compute_formatting(&self, msg: &Value) -> Vec<Value> {
+        let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) else {
+            return vec![];
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return vec![];
+        };
+        let has_syntax_err = doc.diagnostics.iter().any(|d| {
+            matches!(
+                d.category,
+                DiagnosticCategory::Lexer | DiagnosticCategory::Syntax
+            )
+        });
+        if has_syntax_err {
+            return vec![];
+        }
+        let formatted = format_program(&doc.program);
+        let line_count = doc.text.lines().count();
+        let last_col = doc.text.lines().last().map(|l| l.len()).unwrap_or(0);
+        vec![json!({
+            "range": {
+                "start": { "line": 0, "character": 0 },
+                "end": { "line": line_count, "character": last_col }
+            },
+            "newText": formatted
+        })]
+    }
+
+    fn compute_document_symbols(&self, msg: &Value) -> Vec<Value> {
+        let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) else {
+            return vec![];
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return vec![];
+        };
+        let mut syms = Vec::new();
+        for item in &doc.program.items {
+            match item {
+                Item::Fn(f) => syms.push(json!({
+                    "name": f.name,
+                    "detail": f.effects.to_string(),
+                    "kind": 12, // Function
+                    "range": span_to_lsp_range(f.span),
+                    "selectionRange": span_to_lsp_range(f.sig_span),
+                })),
+                Item::Struct(s) => syms.push(json!({
+                    "name": s.name,
+                    "kind": 23, // Struct
+                    "range": span_to_lsp_range(s.span),
+                    "selectionRange": span_to_lsp_range(s.span),
+                })),
+                Item::Enum(e) => syms.push(json!({
+                    "name": e.name,
+                    "kind": 10, // Enum
+                    "range": span_to_lsp_range(e.span),
+                    "selectionRange": span_to_lsp_range(e.span),
+                })),
+                Item::TypeAlias(t) => syms.push(json!({
+                    "name": t.name,
+                    "kind": 26, // TypeParameter
+                    "range": span_to_lsp_range(t.span),
+                    "selectionRange": span_to_lsp_range(t.span),
+                })),
+                Item::Test(t) => syms.push(json!({
+                    "name": format!("test \"{}\"", t.name),
+                    "kind": 12,
+                    "range": span_to_lsp_range(t.span),
+                    "selectionRange": span_to_lsp_range(t.span),
+                })),
+                Item::Use(_) => {}
+            }
+        }
+        syms
+    }
+
+    fn compute_definition(&self, msg: &Value) -> Option<Value> {
+        let uri = msg.pointer("/params/textDocument/uri")?.as_str()?;
+        let line = msg.pointer("/params/position/line")?.as_u64()? as usize;
+        let ch = msg.pointer("/params/position/character")?.as_u64()? as usize;
+        let doc = self.docs.get(uri)?;
+        let word = word_at_position(&doc.text, line, ch)?;
+
+        for item in &doc.program.items {
+            let span = match item {
+                Item::Fn(f) if f.name == word => Some(f.sig_span),
+                Item::Struct(s) if s.name == word => Some(s.span),
+                Item::Enum(e) if e.name == word => Some(e.span),
+                Item::TypeAlias(t) if t.name == word => Some(t.span),
+                _ => None,
+            };
+            if let Some(sp) = span {
+                return Some(json!({
+                    "uri": uri,
+                    "range": span_to_lsp_range(sp)
+                }));
+            }
+        }
+        None
+    }
+}
+
+fn span_to_lsp_range(span: Span) -> Value {
+    let start_line = span.line.saturating_sub(1);
+    let start_col = span.col.saturating_sub(1);
+    let end_line = span.end_line.saturating_sub(1).max(start_line);
+    let end_col = if span.end_line == span.line {
+        span.end_col.saturating_sub(1).max(start_col + 1)
+    } else {
+        span.end_col.saturating_sub(1)
+    };
+    json!({
+        "start": { "line": start_line, "character": start_col },
+        "end": { "line": end_line, "character": end_col }
+    })
+}
+
+fn diagnostic_to_lsp(d: &Diagnostic) -> Value {
+    let sev = match d.severity {
+        Severity::Error => 1,
+        Severity::Warning => 2,
+    };
+    json!({
+        "range": span_to_lsp_range(d.span),
+        "severity": sev,
+        "code": d.code,
+        "source": "ia",
+        "message": d.message
+    })
+}
+
+fn word_at_position(text: &str, line: usize, character: usize) -> Option<String> {
+    let line_str = text.lines().nth(line)?;
+    let chars: Vec<char> = line_str.chars().collect();
+    if chars.is_empty() {
+        return None;
+    }
+    let idx = character.min(chars.len().saturating_sub(1));
+    let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if !is_ident(chars[idx]) {
+        return None;
+    }
+    let mut start = idx;
+    while start > 0 && is_ident(chars[start - 1]) {
+        start -= 1;
+    }
+    let mut end = idx + 1;
+    while end < chars.len() && is_ident(chars[end]) {
+        end += 1;
+    }
+    Some(chars[start..end].iter().collect())
+}
+
+const BUILTIN_DOCS: &[(&str, &str, &str)] = &[
+    ("print", "fn print(v: primitive) [io]", "Print value to stdout without trailing newline."),
+    ("println", "fn println(v: primitive) [io]", "Print value to stdout followed by a newline."),
+    ("abs", "fn abs(x: i64) -> i64 [pure]", "Absolute value of a signed 64-bit integer."),
+    ("min", "fn min(a: i64, b: i64) -> i64 [pure]", "Minimum of two i64 values."),
+    ("max", "fn max(a: i64, b: i64) -> i64 [pure]", "Maximum of two i64 values."),
+    ("str_len", "fn str_len(s: str) -> i64 [pure]", "UTF-8 byte length of a string."),
+    ("str_concat", "fn str_concat(a: str, b: str) -> str [pure]", "Concatenate two strings (also available via `a + b`)."),
+    ("str_eq", "fn str_eq(a: str, b: str) -> bool [pure]", "Compare two strings for byte equality."),
+    ("i64_to_str", "fn i64_to_str(n: i64) -> str [pure]", "Convert a signed 64-bit integer to decimal string."),
+    ("u64_to_str", "fn u64_to_str(n: u64) -> str [pure]", "Convert an unsigned 64-bit integer to decimal string."),
+    ("bool_to_str", "fn bool_to_str(b: bool) -> str [pure]", "Convert a boolean to `\"true\"` or `\"false\"`."),
+    ("text", "fn text(s: str) -> Html [pure]", "Create HTML-escaped text node (XSS-safe)."),
+    ("el", "fn el(tag: str, attrs: str, children: List<Html>) -> Html [pure]", "Construct a pure HTML element."),
+    ("div", "fn div(attrs: str, children: List<Html>) -> Html [pure]", "Construct a `<div>` element."),
+    ("span", "fn span(attrs: str, children: List<Html>) -> Html [pure]", "Construct a `<span>` element."),
+    ("h1", "fn h1(content: str) -> Html [pure]", "Construct an escaped `<h1>` heading."),
+    ("p", "fn p(content: str) -> Html [pure]", "Construct an escaped `<p>` paragraph."),
+    ("btn", "fn btn(label: str, action: str) -> Html [pure]", "Construct a `<button data-ia-click=\"action\">label</button>` bound to MVU `update`."),
+    ("on_click", "fn on_click(action: str) -> str [pure]", "Return a `data-ia-click=\"action\"` HTML attribute."),
+    ("attr", "fn attr(name: str, value: str) -> str [pure]", "Return an escaped `name=\"value\"` HTML attribute."),
+    ("html_to_str", "fn html_to_str(h: Html) -> str [pure]", "Render a pure `Html` value to its string representation."),
+    ("list_new", "fn list_new() -> List<T> [pure]", "Create an empty growable `List<T>`."),
+    ("list_push", "fn list_push(xs: List<T>, v: T) [pure]", "Append an element to `List<T>`."),
+    ("list_pop", "fn list_pop(xs: List<T>) -> Option<T> [pure]", "Pop and return the last element of `List<T>`."),
+    ("list_len", "fn list_len(xs: List<T>) -> i64 [pure]", "Return the number of elements in `List<T>`."),
+    ("list_get", "fn list_get(xs: List<T>, idx: i64) -> Option<T> [pure]", "Bounds-checked optional lookup into `List<T>`."),
+    ("list_set", "fn list_set(xs: List<T>, idx: i64, v: T) [pure]", "Bounds-checked index assignment in `List<T>`."),
+    ("map_new", "fn map_new() -> Map<K, V> [pure]", "Create a deterministic insertion-ordered `Map<K, V>`."),
+    ("map_set", "fn map_set(m: Map<K, V>, k: K, v: V) [pure]", "Insert or overwrite a key-value entry in `Map<K, V>`."),
+    ("map_get", "fn map_get(m: Map<K, V>, k: K) -> Option<V> [pure]", "Lookup a key in `Map<K, V>`."),
+    ("map_has", "fn map_has(m: Map<K, V>, k: K) -> bool [pure]", "Check whether a key exists in `Map<K, V>`."),
+    ("map_len", "fn map_len(m: Map<K, V>) -> i64 [pure]", "Number of entries in `Map<K, V>`."),
+    ("map_remove", "fn map_remove(m: Map<K, V>, k: K) -> Option<V> [pure]", "Remove a key from `Map<K, V>` and return its previous value."),
+    ("rc_new", "fn rc_new(v: T) -> Rc<T> [pure]", "Allocate a deterministically reference-counted `Rc<T>` cell."),
+    ("rc_clone", "fn rc_clone(r: Rc<T>) -> Rc<T> [pure]", "Increment refcount and return a handle to the same cell."),
+    ("rc_get", "fn rc_get(r: Rc<T>) -> T [pure]", "Read inner value of live `Rc<T>` (traps if dropped)."),
+    ("rc_count", "fn rc_count(r: Rc<T>) -> i64 [pure]", "Return current deterministic refcount."),
+    ("rc_drop", "fn rc_drop(r: Rc<T>) -> i64 [pure]", "Decrement refcount and return remaining count."),
+    ("arena_new", "fn arena_new(cap_bytes: i64) -> Arena [pure]", "Allocate a zero-GC bump allocator arena."),
+    ("arena_alloc", "fn arena_alloc(a: Arena, size: i64) -> Buffer [pure]", "O(1) bump-allocate an 8-byte aligned `Buffer` from an `Arena`."),
+    ("arena_used", "fn arena_used(a: Arena) -> i64 [pure]", "Bytes currently allocated in the `Arena`."),
+    ("arena_cap", "fn arena_cap(a: Arena) -> i64 [pure]", "Total capacity in bytes of the `Arena`."),
+    ("arena_reset", "fn arena_reset(a: Arena) [pure]", "O(1) bulk reset of all arena allocations."),
+    ("buf_new", "fn buf_new(len: i64) -> Buffer [pure]", "Allocate a zeroed bounds-checked byte `Buffer`."),
+    ("buf_len", "fn buf_len(b: Buffer) -> i64 [pure]", "Length in bytes of `Buffer`."),
+    ("buf_get_u8", "fn buf_get_u8(b: Buffer, idx: i64) -> u64 [pure]", "Bounds-checked byte read."),
+    ("buf_set_u8", "fn buf_set_u8(b: Buffer, idx: i64, v: u64) [pure]", "Bounds-checked byte write."),
+    ("buf_get_i64", "fn buf_get_i64(b: Buffer, off: i64) -> i64 [pure]", "Bounds-checked 64-bit integer read."),
+    ("buf_set_i64", "fn buf_set_i64(b: Buffer, off: i64, v: i64) [pure]", "Bounds-checked 64-bit integer write."),
+    ("buf_ptr", "fn buf_ptr(b: Buffer) -> u64 [unsafe]", "Extract raw base address of a `Buffer` (requires `[unsafe]`)."),
+    ("ptr_offset", "fn ptr_offset(addr: u64, off: i64) -> u64 [unsafe]", "Raw pointer byte offset arithmetic (requires `[unsafe]`)."),
+    ("ptr_read_u8", "fn ptr_read_u8(addr: u64) -> u64 [unsafe]", "Unchecked raw byte read (requires `[unsafe]`)."),
+    ("ptr_write_u8", "fn ptr_write_u8(addr: u64, v: u64) [unsafe]", "Unchecked raw byte write (requires `[unsafe]`)."),
+    ("ptr_read_i64", "fn ptr_read_i64(addr: u64) -> i64 [unsafe]", "Unchecked raw 64-bit read (requires `[unsafe]`)."),
+    ("ptr_write_i64", "fn ptr_write_i64(addr: u64, v: i64) [unsafe]", "Unchecked raw 64-bit write (requires `[unsafe]`)."),
+    ("mem_copy", "fn mem_copy(dst: u64, src: u64, len: u64) [unsafe]", "Overlap-safe raw byte copy (requires `[unsafe]`)."),
+];
+
+pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
+    let mut content_length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok();
+            }
+        }
+    }
+    let len = content_length.unwrap_or(0);
+    if len == 0 {
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; len];
+    reader.read_exact(&mut buf)?;
+    let val: Value = serde_json::from_slice(&buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    Ok(Some(val))
+}
+
+pub fn write_lsp_message<W: Write>(writer: &mut W, msg: &Value) -> io::Result<()> {
+    let text = serde_json::to_string(msg).unwrap();
+    write!(writer, "Content-Length: {}\r\n\r\n{text}", text.len())?;
+    writer.flush()
+}
+
+/// Run the stdio LSP server loop until `exit` or EOF.
+pub fn run_lsp_stdio() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+    let mut server = LspServer::new();
+
+    while let Some(msg) = read_lsp_message(&mut reader).map_err(|e| e.to_string())? {
+        let (outgoing, should_exit) = server.handle_message(&msg);
+        for out in outgoing {
+            write_lsp_message(&mut writer, &out).map_err(|e| e.to_string())?;
+        }
+        if should_exit {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lsp_publishes_diagnostics_quickfix_hover_symbols_definition_and_format() {
+        let mut srv = LspServer::new();
+        let uri = "file:///demo.ia";
+
+        // 1. initialize
+        let (out, exit) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}
+        }));
+        assert!(!exit);
+        assert_eq!(out[0]["result"]["capabilities"]["hoverProvider"], true);
+
+        // 2. didOpen with an effect violation (`println` in `[pure]`)
+        let src = "fn calc(x: i64) -> i64 [pure] {\n    println(x)\n    x + 1\n}\n";
+        let (diags_out, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": uri, "languageId": "ia", "version": 1, "text": src }
+            }
+        }));
+        assert_eq!(diags_out[0]["method"], "textDocument/publishDiagnostics");
+        assert_eq!(diags_out[0]["params"]["diagnostics"][0]["code"], "E0302");
+
+        // 3. codeAction returns the suggested [io] quick fix patch!
+        let (ca_out, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 3, "character": 0 } }
+            }
+        }));
+        let actions = ca_out[0]["result"].as_array().unwrap();
+        assert_eq!(actions.len(), 1);
+        assert!(actions[0]["title"].as_str().unwrap().contains("E0302"));
+        assert!(actions[0]["edit"]["changes"][uri][0]["newText"]
+            .as_str()
+            .unwrap()
+            .contains("[io]"));
+
+        // 4. hover on `calc` and on builtin `println`
+        let (hv1, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 4 } }
+        }));
+        assert!(hv1[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("fn calc(x: i64) -> i64 [pure]"));
+
+        let (hv2, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 1, "character": 6 } }
+        }));
+        assert!(hv2[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("[io]"));
+
+        // 5. documentSymbol + definition + completion + formatting
+        let (syms, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "textDocument/documentSymbol",
+            "params": { "textDocument": { "uri": uri } }
+        }));
+        assert_eq!(syms[0]["result"][0]["name"], "calc");
+
+        let (def, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 6, "method": "textDocument/definition",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 4 } }
+        }));
+        assert_eq!(def[0]["result"]["uri"], uri);
+
+        let (comp, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": "textDocument/completion",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 1, "character": 4 } }
+        }));
+        assert!(comp[0]["result"].as_array().unwrap().len() > 40);
+
+        let (fmt, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 8, "method": "textDocument/formatting",
+            "params": { "textDocument": { "uri": uri } }
+        }));
+        assert!(!fmt[0]["result"].as_array().unwrap().is_empty());
+
+        // 6. Content-Length framing round-trip test
+        let mut wire = Vec::new();
+        let req = json!({"jsonrpc": "2.0", "id": 9, "method": "shutdown"});
+        write_lsp_message(&mut wire, &req).unwrap();
+        let mut cursor = BufReader::new(wire.as_slice());
+        let decoded = read_lsp_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(decoded, req);
+    }
+}

@@ -1,0 +1,139 @@
+{
+  "tokenizer": "regex-bpe-approx",
+  "programs": [
+    {
+      "program": "transfer",
+      "counts": {
+        "ia": {
+          "tokens": 192,
+          "chars": 649,
+          "lines": 26
+        },
+        "rs": {
+          "tokens": 226,
+          "chars": 801,
+          "lines": 27
+        },
+        "ts": {
+          "tokens": 318,
+          "chars": 1152,
+          "lines": 34
+        },
+        "py": {
+          "tokens": 257,
+          "chars": 993,
+          "lines": 43
+        }
+      },
+      "delta_pct": {
+        "vs_rs": -15.0,
+        "vs_ts": -39.6,
+        "vs_py": -25.3
+      }
+    },
+    {
+      "program": "shapes_and_fib",
+      "counts": {
+        "ia": {
+          "tokens": 174,
+          "chars": 488,
+          "lines": 27
+        },
+        "rs": {
+          "tokens": 198,
+          "chars": 577,
+          "lines": 27
+        },
+        "ts": {
+          "tokens": 233,
+          "chars": 719,
+          "lines": 28
+        },
+        "py": {
+          "tokens": 209,
+          "chars": 698,
+          "lines": 41
+        }
+      },
+      "delta_pct": {
+        "vs_rs": -12.1,
+        "vs_ts": -25.3,
+        "vs_py": -16.7
+      }
+    },
+    {
+      "program": "counter_mvu",
+      "counts": {
+        "ia": {
+          "tokens": 247,
+          "chars": 801,
+          "lines": 36
+        },
+        "rs": {
+          "tokens": 289,
+          "chars": 967,
+          "lines": 34
+        },
+        "ts": {
+          "tokens": 300,
+          "chars": 1018,
+          "lines": 32
+        },
+        "py": {
+          "tokens": 290,
+          "chars": 1030,
+          "lines": 40
+        }
+      },
+      "delta_pct": {
+        "vs_rs": -14.5,
+        "vs_ts": -17.7,
+        "vs_py": -14.8
+      }
+    }
+  ],
+  "totals": {
+    "ia": 613,
+    "rs": 713,
+    "ts": 851,
+    "py": 756
+  },
+  "surface_compression": [
+    {
+      "file": "examples/collections_and_memory.ia",
+      "full_tokens": 1056,
+      "surface_tokens": 116,
+      "token_reduction_pct": 89.0,
+      "full_chars": 3540,
+      "surface_chars": 386,
+      "char_reduction_pct": 89.1
+    },
+    {
+      "file": "examples/counter_mvu.ia",
+      "full_tokens": 818,
+      "surface_tokens": 122,
+      "token_reduction_pct": 85.1,
+      "full_chars": 3004,
+      "surface_chars": 413,
+      "char_reduction_pct": 86.3
+    },
+    {
+      "file": "examples/shapes_and_fib.ia",
+      "full_tokens": 389,
+      "surface_tokens": 110,
+      "token_reduction_pct": 71.7,
+      "full_chars": 1113,
+      "surface_chars": 329,
+      "char_reduction_pct": 70.4
+    },
+    {
+      "file": "examples/transfer.ia",
+      "full_tokens": 463,
+      "surface_tokens": 136,
+      "token_reduction_pct": 70.6,
+      "full_chars": 1640,
+      "surface_chars": 435,
+      "char_reduction_pct": 73.5
+    }
+  ]
+}

@@ -1,0 +1,606 @@
+//! Native Model Context Protocol (MCP) server over stdio (`ia mcp`).
+//!
+//! Exposes 5 AI-native compiler & verification tools for Claude Code, Cursor, and Antigravity:
+//! - `ia_check`   — static type, effect, exhaustiveness & contract diagnostics with patches
+//! - `ia_surface` — compact public API & contract outline (5x–10x LLM context reduction)
+//! - `ia_test`    — execute inline `test "..."` suites (+ optional contract fuzzing) on WASM / Native / Both
+//! - `ia_fuzz`    — property-based contract fuzzer returning reproducible counterexamples
+//! - `ia_run`     — compile and execute `main()` on WebAssembly or Cranelift Native
+
+use ia_diagnostics::{DiagnosticReport, Severity};
+use ia_runtime::fuzz::{fuzz_contracts, FuzzConfig, FuzzTarget};
+use ia_runtime::{run_module, run_parity, Target};
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
+
+const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
+
+enum Framing {
+    Newline,
+    ContentLength,
+}
+
+/// Run the stdio MCP JSON-RPC 2.0 server loop until EOF.
+pub fn run_mcp_stdio() -> Result<(), String> {
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut writer = stdout.lock();
+
+    loop {
+        let Some((msg_str, framing)) = read_message(&mut reader).map_err(|e| e.to_string())? else {
+            break;
+        };
+        if msg_str.trim().is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(&msg_str) {
+            Ok(v) => v,
+            Err(e) => {
+                let err_resp = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {e}") }
+                });
+                write_message(&mut writer, &err_resp, framing).map_err(|e| e.to_string())?;
+                continue;
+            }
+        };
+
+        if let Some(resp) = handle_jsonrpc_request(&req) {
+            write_message(&mut writer, &resp, framing).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, Framing)>> {
+    let mut first_line = String::new();
+    loop {
+        first_line.clear();
+        let n = reader.read_line(&mut first_line)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        if !first_line.trim().is_empty() {
+            break;
+        }
+    }
+
+    // Support both LSP-style `Content-Length:` headers and standard MCP newline-delimited JSON
+    if first_line
+        .to_ascii_lowercase()
+        .starts_with("content-length:")
+    {
+        let len_str = first_line
+            .split_once(':')
+            .map(|(_, v)| v.trim())
+            .unwrap_or("0");
+        let len: usize = len_str.parse().unwrap_or(0);
+        // Drain remaining headers until blank line
+        loop {
+            let mut h = String::new();
+            let n = reader.read_line(&mut h)?;
+            if n == 0 || h == "\r\n" || h == "\n" {
+                break;
+            }
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        Ok(Some((text, Framing::ContentLength)))
+    } else {
+        Ok(Some((first_line, Framing::Newline)))
+    }
+}
+
+fn write_message<W: Write>(writer: &mut W, payload: &Value, framing: Framing) -> io::Result<()> {
+    let text = serde_json::to_string(payload).unwrap();
+    match framing {
+        Framing::Newline => {
+            writeln!(writer, "{text}")?;
+        }
+        Framing::ContentLength => {
+            write!(writer, "Content-Length: {}\r\n\r\n{text}", text.len())?;
+        }
+    }
+    writer.flush()
+}
+
+/// Pure JSON-RPC request dispatcher (directly unit-testable without stdio pipes).
+pub fn handle_jsonrpc_request(req: &Value) -> Option<Value> {
+    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+    let id = req.get("id").cloned();
+
+    // JSON-RPC notifications have no `id` and must not emit a response
+    if id.is_none() && method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap_or(Value::Null);
+
+    match method {
+        "initialize" => {
+            let client_ver = req
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_PROTOCOL_VERSION);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "protocolVersion": client_ver,
+                    "capabilities": {
+                        "tools": {}
+                    },
+                    "serverInfo": {
+                        "name": "ia-mcp",
+                        "version": env!("CARGO_PKG_VERSION")
+                    }
+                }
+            }))
+        }
+        "ping" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {}
+        })),
+        "tools/list" => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": {
+                "tools": tool_definitions()
+            }
+        })),
+        "tools/call" => {
+            let tool_name = req
+                .pointer("/params/name")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let args = req
+                .pointer("/params/arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            let (is_error, result_json) = dispatch_tool(tool_name, &args);
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&result_json).unwrap()
+                    }],
+                    "isError": is_error
+                }
+            }))
+        }
+        _ => Some(json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": {
+                "code": -32601,
+                "message": format!("method not found: `{method}`")
+            }
+        })),
+    }
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "ia_check",
+            "description": "Type-check, effect-check, exhaustiveness-check, and validate contracts in an IA (.ia) file or inline source. Returns structured diagnostics with suggested_patches and SKILL.md references.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to a .ia source file" },
+                    "source": { "type": "string", "description": "Inline IA source code (alternative to file)" }
+                }
+            }
+        },
+        {
+            "name": "ia_surface",
+            "description": "Extract compact public API surface (types, signatures, effects, contracts) from a .ia file or inline source to save 5x-10x LLM context tokens.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to a .ia source file" },
+                    "source": { "type": "string", "description": "Inline IA source code (alternative to file)" },
+                    "include_private": { "type": "boolean", "description": "Include non-pub declarations", "default": false }
+                }
+            }
+        },
+        {
+            "name": "ia_test",
+            "description": "Run all inline `test \"...\"` blocks (and optional property-based contract fuzzing) on WebAssembly, Cranelift Native, or both with strict parity verification.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to a .ia source file" },
+                    "source": { "type": "string", "description": "Inline IA source code (alternative to file)" },
+                    "target": { "type": "string", "enum": ["wasm", "native", "both"], "default": "both" },
+                    "fuzz": { "type": "integer", "description": "Optional number of fuzz inputs per contracted pure function", "minimum": 0 },
+                    "seed": { "type": "integer", "description": "Deterministic PRNG seed for fuzzing" }
+                }
+            }
+        },
+        {
+            "name": "ia_fuzz",
+            "description": "Run the automatic property-based contract fuzzer on all `[pure]` functions with `requires`/`ensures` and return reproducible counterexamples.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to a .ia source file" },
+                    "source": { "type": "string", "description": "Inline IA source code (alternative to file)" },
+                    "cases": { "type": "integer", "default": 64, "minimum": 1 },
+                    "seed": { "type": "integer", "description": "Deterministic PRNG seed" },
+                    "target": { "type": "string", "enum": ["wasm", "native", "both"], "default": "both" }
+                }
+            }
+        },
+        {
+            "name": "ia_run",
+            "description": "Compile and execute `main()` of an IA (.ia) program on WebAssembly (wasmtime) or Cranelift Native JIT, returning captured stdout and any runtime trap.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to a .ia source file" },
+                    "source": { "type": "string", "description": "Inline IA source code (alternative to file)" },
+                    "target": { "type": "string", "enum": ["wasm", "native"], "default": "wasm" }
+                }
+            }
+        }
+    ])
+}
+
+fn load_source(args: &Value) -> Result<(String, String), String> {
+    if let Some(src) = args.get("source").and_then(Value::as_str) {
+        let name = args
+            .get("file")
+            .and_then(Value::as_str)
+            .unwrap_or("inline.ia")
+            .to_string();
+        return Ok((name, src.to_string()));
+    }
+    if let Some(file) = args.get("file").and_then(Value::as_str) {
+        let src = fs::read_to_string(file)
+            .map_err(|e| format!("failed to read `{file}`: {e}"))?;
+        return Ok((file.to_string(), src));
+    }
+    Err("expected either `file` or `source` argument".to_string())
+}
+
+fn parse_fuzz_target(s: &str) -> FuzzTarget {
+    match s {
+        "wasm" => FuzzTarget::Wasm,
+        "native" => FuzzTarget::Native,
+        _ => FuzzTarget::Both,
+    }
+}
+
+fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
+    let (file_name, source) = match load_source(args) {
+        Ok(v) => v,
+        Err(e) => return (true, json!({ "ok": false, "error": e })),
+    };
+
+    match name {
+        "ia_check" => {
+            let parsed = ia_parser::parse(&source, &file_name);
+            let mut diags = parsed.diagnostics;
+            let checked = ia_typeck::check(&parsed.program, &source, &file_name);
+            diags.extend(checked.diagnostics);
+            let report = DiagnosticReport::from_diagnostics(diags);
+            let ok = report.ok;
+            (!ok, serde_json::to_value(report).unwrap())
+        }
+        "ia_surface" => {
+            let include_private = args
+                .get("include_private")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let parsed = ia_parser::parse(&source, &file_name);
+            let mod_name = Path::new(&file_name)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("main");
+            let surface = ia_surface::extract_surface(
+                mod_name,
+                &parsed.program,
+                &ia_surface::SurfaceOptions { include_private },
+            );
+            let reduction_pct = if source.is_empty() {
+                0.0
+            } else {
+                (100.0 * (1.0 - surface.len() as f64 / source.len() as f64)).max(0.0)
+            };
+            (
+                false,
+                json!({
+                    "ok": true,
+                    "module": mod_name,
+                    "source_chars": source.len(),
+                    "surface_chars": surface.len(),
+                    "reduction_pct": (reduction_pct * 10.0).round() / 10.0,
+                    "surface": surface,
+                }),
+            )
+        }
+        "ia_test" => {
+            let parsed = ia_parser::parse(&source, &file_name);
+            let mut diags = parsed.diagnostics;
+            let checked = ia_typeck::check(&parsed.program, &source, &file_name);
+            diags.extend(checked.diagnostics.clone());
+            if diags.iter().any(|d| d.severity == Severity::Error) {
+                let report = DiagnosticReport::from_diagnostics(diags);
+                return (true, serde_json::to_value(report).unwrap());
+            }
+
+            let target_str = args
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("both");
+            let ir = ia_ir::lower(&parsed.program, &checked);
+
+            let mut cases = Vec::new();
+            let mut passed = 0usize;
+            let mut failed = 0usize;
+
+            for t in &ir.tests {
+                let res = match target_str {
+                    "wasm" => run_module(&ir, &t.export_name, Target::Wasm),
+                    "native" => run_module(&ir, &t.export_name, Target::Native),
+                    _ => run_parity(&ir, &t.export_name),
+                };
+                match res {
+                    Ok(out) if out.trap.is_none() => {
+                        passed += 1;
+                        cases.push(json!({ "name": t.display_name, "ok": true }));
+                    }
+                    Ok(out) => {
+                        failed += 1;
+                        cases.push(json!({ "name": t.display_name, "ok": false, "error": out.trap }));
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        cases.push(json!({ "name": t.display_name, "ok": false, "error": e }));
+                    }
+                }
+            }
+
+            let fuzz_cases = args.get("fuzz").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let seed = args
+                .get("seed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0x1A00_C0DE_CAFE_0001);
+
+            let fuzz_val = if fuzz_cases > 0 {
+                let cfg = FuzzConfig {
+                    cases_per_fn: fuzz_cases,
+                    seed,
+                    target: parse_fuzz_target(target_str),
+                };
+                match fuzz_contracts(&parsed.program, &checked, &ir, &cfg) {
+                    Ok(rep) => Some(rep),
+                    Err(e) => return (true, json!({ "ok": false, "error": e })),
+                }
+            } else {
+                None
+            };
+
+            let fuzz_ok = fuzz_val.as_ref().is_none_or(|r| r.ok);
+            let all_ok = failed == 0 && fuzz_ok;
+            (
+                !all_ok,
+                json!({
+                    "ok": all_ok,
+                    "passed": passed,
+                    "failed": failed,
+                    "cases": cases,
+                    "fuzz": fuzz_val,
+                }),
+            )
+        }
+        "ia_fuzz" => {
+            let parsed = ia_parser::parse(&source, &file_name);
+            let mut diags = parsed.diagnostics;
+            let checked = ia_typeck::check(&parsed.program, &source, &file_name);
+            diags.extend(checked.diagnostics.clone());
+            if diags.iter().any(|d| d.severity == Severity::Error) {
+                let report = DiagnosticReport::from_diagnostics(diags);
+                return (true, serde_json::to_value(report).unwrap());
+            }
+            let ir = ia_ir::lower(&parsed.program, &checked);
+            let cases = args.get("cases").and_then(Value::as_u64).unwrap_or(64) as usize;
+            let seed = args
+                .get("seed")
+                .and_then(Value::as_u64)
+                .unwrap_or(0x1A00_C0DE_CAFE_0001);
+            let target = parse_fuzz_target(
+                args.get("target")
+                    .and_then(Value::as_str)
+                    .unwrap_or("both"),
+            );
+            let cfg = FuzzConfig {
+                cases_per_fn: cases.max(1),
+                seed,
+                target,
+            };
+            match fuzz_contracts(&parsed.program, &checked, &ir, &cfg) {
+                Ok(rep) => (!rep.ok, serde_json::to_value(rep).unwrap()),
+                Err(e) => (true, json!({ "ok": false, "error": e })),
+            }
+        }
+        "ia_run" => {
+            let parsed = ia_parser::parse(&source, &file_name);
+            let mut diags = parsed.diagnostics;
+            let checked = ia_typeck::check(&parsed.program, &source, &file_name);
+            diags.extend(checked.diagnostics.clone());
+            if diags.iter().any(|d| d.severity == Severity::Error) {
+                let report = DiagnosticReport::from_diagnostics(diags);
+                return (true, serde_json::to_value(report).unwrap());
+            }
+            let ir = ia_ir::lower(&parsed.program, &checked);
+            if ir.main_fn.is_none() {
+                return (
+                    true,
+                    json!({ "ok": false, "error": format!("`{file_name}` defines no `main` function") }),
+                );
+            }
+            let target = match args.get("target").and_then(Value::as_str).unwrap_or("wasm") {
+                "native" => Target::Native,
+                _ => Target::Wasm,
+            };
+            match run_module(&ir, "main", target) {
+                Ok(out) => {
+                    let ok = out.trap.is_none();
+                    (
+                        !ok,
+                        json!({
+                            "ok": ok,
+                            "stdout": out.stdout,
+                            "trap": out.trap,
+                        }),
+                    )
+                }
+                Err(e) => (true, json!({ "ok": false, "error": e })),
+            }
+        }
+        other => (true, json!({ "ok": false, "error": format!("unknown tool `{other}`") })),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_initialize_and_lists_all_five_tools() {
+        let init = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }))
+        .unwrap();
+        assert_eq!(init["result"]["serverInfo"]["name"], "ia-mcp");
+
+        // Notification returns None
+        assert!(handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .is_none());
+
+        let list = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/list"
+        }))
+        .unwrap();
+        let names: Vec<&str> = list["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["ia_check", "ia_surface", "ia_test", "ia_fuzz", "ia_run"]
+        );
+    }
+
+    #[test]
+    fn mcp_executes_check_surface_test_fuzz_and_run() {
+        let src = r#"
+pub fn safe_inc(x: i64) -> i64 [pure]
+    requires(x >= 0)
+    ensures(r => r == x + 1)
+{
+    x + 1
+}
+
+pub fn main() [io] {
+    println(safe_inc(41))
+}
+
+test "safe_inc works" {
+    assert safe_inc(5) == 6
+}
+"#;
+
+        // 1. ia_check (valid + invalid)
+        let chk = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": { "name": "ia_check", "arguments": { "source": src } }
+        }))
+        .unwrap();
+        assert_eq!(chk["result"]["isError"], false);
+
+        let bad_chk = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": { "name": "ia_check", "arguments": { "source": "fn f() [pure] { println(1) }" } }
+        }))
+        .unwrap();
+        assert_eq!(bad_chk["result"]["isError"], true);
+        assert!(bad_chk["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("E0302"));
+
+        // 2. ia_surface
+        let surf = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": { "name": "ia_surface", "arguments": { "source": src } }
+        }))
+        .unwrap();
+        assert_eq!(surf["result"]["isError"], false);
+        assert!(surf["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("pub fn safe_inc"));
+
+        // 3. ia_test with fuzz
+        let tst = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+            "params": { "name": "ia_test", "arguments": { "source": src, "target": "both", "fuzz": 16 } }
+        }))
+        .unwrap();
+        assert_eq!(tst["result"]["isError"], false);
+        let tst_payload: Value =
+            serde_json::from_str(tst["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(tst_payload["passed"], 1);
+        assert_eq!(tst_payload["fuzz"]["ok"], true);
+
+        // 4. ia_fuzz catching a buggy contract
+        let buggy = r#"
+pub fn bad_abs(x: i64) -> i64 [pure]
+    ensures(r => r >= 0)
+{
+    x
+}
+"#;
+        let fz = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+            "params": { "name": "ia_fuzz", "arguments": { "source": buggy, "cases": 32, "seed": 42 } }
+        }))
+        .unwrap();
+        assert_eq!(fz["result"]["isError"], true);
+        let fz_payload: Value =
+            serde_json::from_str(fz["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(fz_payload["ok"], false);
+        assert!(fz_payload["functions"][0]["counterexample"].is_object());
+
+        // 5. ia_run
+        let run = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 6, "method": "tools/call",
+            "params": { "name": "ia_run", "arguments": { "source": src, "target": "native" } }
+        }))
+        .unwrap();
+        assert_eq!(run["result"]["isError"], false);
+        let run_payload: Value =
+            serde_json::from_str(run["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(run_payload["stdout"], "42\n");
+    }
+}

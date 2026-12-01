@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IA (.ia) Browser Playground — Zero-Backend WASM Compiler</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>IA (<code>.ia</code>) Playground</span>
+      <span class="badge">Zero-Backend WASM Compiler</span>
+      <span id="status-badge" class="badge">Initializing...</span>
+    </div>
+    <div class="controls">
+      <select id="example-select" aria-label="Example program">
+        <option value="counter_mvu">Elm/MVU Hot-Reload Counter</option>
+        <option value="transfer">Bank Transfer + Contracts</option>
+        <option value="hybrid_memory">Hybrid Memory + [unsafe]</option>
+        <option value="self_healing">Self-Healing Diagnostics Demo</option>
+      </select>
+      <button id="btn-fmt" title="Format with canonical ia fmt">Format</button>
+      <button id="btn-reset-state" title="Reset MVU state and run fresh">Fresh Run</button>
+      <button id="btn-run" class="primary" title="Compile & Hot Reload (Ctrl+Enter)">Run / Hot Reload</button>
+      <button id="btn-download" title="Download compiled .wasm binary">Download .wasm</button>
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="pane">
+      <div class="pane-header">
+        <span>playground.ia</span>
+        <span>Press <code>Ctrl+Enter</code> to compile &amp; hot reload</span>
+      </div>
+      <textarea id="editor" spellcheck="false" autocomplete="off" autocorrect="off" autocapitalize="off"></textarea>
+    </section>
+
+    <section class="pane" style="border-right:none;">
+      <div class="tabs">
+        <button class="tab active" data-tab="tab-run">Output &amp; Live UI</button>
+        <button class="tab" data-tab="tab-diag">Diagnostics (--json)</button>
+        <button class="tab" data-tab="tab-surface">Surface (LLM)</button>
+        <button class="tab" data-tab="tab-ir">TypedIR</button>
+      </div>
+
+      <div id="tab-run" class="tab-panel active">
+        <div id="mvu-wrap" style="display:none;">
+          <div class="section-title">
+            Live Elm/MVU Preview · <span id="mvu-reload-info" style="color:var(--accent-2)"></span>
+          </div>
+          <div id="mvu-mount" class="mvu-stage"></div>
+          <div class="section-title">Preserved @hot_reload State</div>
+          <pre id="mvu-state-json" class="code-out">{}</pre>
+        </div>
+
+        <div class="section-title">Program Output (stdout)</div>
+        <pre id="stdout-out" class="code-out"></pre>
+
+        <div class="section-title">Inline Tests (WASM)</div>
+        <div id="tests-out"></div>
+      </div>
+
+      <div id="tab-diag" class="tab-panel">
+        <div class="section-title">Actionable Diagnostics &amp; Patches</div>
+        <div id="diag-cards"></div>
+        <div class="section-title">Raw JSON (`ia check --json`)</div>
+        <pre id="diag-json" class="code-out"></pre>
+      </div>
+
+      <div id="tab-surface" class="tab-panel">
+        <div class="section-title">LLM Surface Compression · <span id="surface-meta"></span></div>
+        <pre id="surface-out" class="code-out"></pre>
+      </div>
+
+      <div id="tab-ir" class="tab-panel">
+        <div class="section-title">Backend-Agnostic Structured TypedIR</div>
+        <pre id="ir-out" class="code-out"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./playground.js"></script>
+</body>
+</html>

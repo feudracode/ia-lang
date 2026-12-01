@@ -4,7 +4,22 @@
 //! function signatures, explicit effects, and contracts—cutting LLM context
 //! token usage by 5x–10x on multi-file repositories.
 
-use ia_ast::{fmt_ast::format_type_expr, Contract, Item, Program};
+use ia_ast::{fmt_ast::format_type_expr, Attr, Contract, Item, Program};
+
+fn format_attr_prefix(attrs: &[Attr]) -> String {
+    let mut s = String::new();
+    for a in attrs {
+        s.push('@');
+        s.push_str(&a.name);
+        if !a.args.is_empty() {
+            s.push('(');
+            s.push_str(&a.args.join(", "));
+            s.push(')');
+        }
+        s.push(' ');
+    }
+    s
+}
 
 pub struct SurfaceOptions {
     pub include_private: bool,
@@ -23,6 +38,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
     for item in &program.items {
         match item {
             Item::Struct(s) if opts.include_private || s.is_pub => {
+                let attrs = format_attr_prefix(&s.attrs);
                 let vis = if s.is_pub { "pub " } else { "" };
                 let fields: Vec<String> = s
                     .fields
@@ -30,12 +46,13 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                     .map(|f| format!("{}: {}", f.name, format_type_expr(&f.ty)))
                     .collect();
                 out.push_str(&format!(
-                    "  {vis}struct {} {{ {} }}\n",
+                    "  {attrs}{vis}struct {} {{ {} }}\n",
                     s.name,
                     fields.join(", ")
                 ));
             }
             Item::Enum(e) if opts.include_private || e.is_pub => {
+                let attrs = format_attr_prefix(&e.attrs);
                 let vis = if e.is_pub { "pub " } else { "" };
                 let variants: Vec<String> = e
                     .variants
@@ -50,7 +67,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                     })
                     .collect();
                 out.push_str(&format!(
-                    "  {vis}enum {} {{ {} }}\n",
+                    "  {attrs}{vis}enum {} {{ {} }}\n",
                     e.name,
                     variants.join(" | ")
                 ));
@@ -64,6 +81,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                 ));
             }
             Item::Fn(f) if opts.include_private || f.is_pub => {
+                let attrs = format_attr_prefix(&f.attrs);
                 let vis = if f.is_pub { "pub " } else { "" };
                 let params: Vec<String> = f
                     .params
@@ -76,7 +94,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                     .map(|r| format!(" -> {}", format_type_expr(r)))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "  {vis}fn {}({}){ret} {}\n",
+                    "  {attrs}{vis}fn {}({}){ret} {}\n",
                     f.name,
                     params.join(", "),
                     f.effects

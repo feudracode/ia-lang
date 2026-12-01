@@ -1,0 +1,72 @@
+{
+  "name": "ia-lang",
+  "displayName": "IA Language (.ia)",
+  "description": "Syntax highlighting, diagnostics, quick-fix patches, formatting, and LSP support for the IA (.ia) AI-first programming language.",
+  "version": "0.1.0",
+  "publisher": "feudracode",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/feudracode/ia-lang.git"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Linters",
+    "Formatters"
+  ],
+  "keywords": [
+    "ia",
+    "ai-first",
+    "webassembly",
+    "cranelift",
+    "effects",
+    "contracts"
+  ],
+  "activationEvents": [
+    "onLanguage:ia"
+  ],
+  "main": "./src/extension.js",
+  "contributes": {
+    "languages": [
+      {
+        "id": "ia",
+        "aliases": [
+          "IA",
+          "ia"
+        ],
+        "extensions": [
+          ".ia"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "ia",
+        "scopeName": "source.ia",
+        "path": "./syntaxes/ia.tmLanguage.json"
+      }
+    ],
+    "configuration": {
+      "title": "IA Language",
+      "properties": {
+        "ia.server.path": {
+          "type": "string",
+          "default": "ia",
+          "description": "Path to the `ia` compiler executable (must support `ia lsp`)."
+        },
+        "ia.lsp.enable": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the built-in IA Language Server (`ia lsp`)."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}

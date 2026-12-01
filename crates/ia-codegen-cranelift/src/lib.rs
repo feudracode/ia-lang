@@ -333,6 +333,10 @@ pub const NATIVE_RUNTIME_SHIM_C: &str = r#"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#endif
 
 void ia_rt_print_i64(int64_t v) { printf("%lld", (long long)v); }
 void ia_rt_print_u64(int64_t v) { printf("%llu", (unsigned long long)(uint64_t)v); }
@@ -382,10 +386,181 @@ void ia_rt_memcpy(int64_t dst, int64_t src, int64_t len) {
 
 extern void ia_user_main(void);
 int main(void) {
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
     ia_user_main();
     return 0;
 }
 "#;
+
+/// Link a compiled Cranelift object file with the C runtime shim into a standalone native executable.
+/// Supports `cc` on Linux/macOS and automatically discovers MSVC (`cl.exe` via `vswhere.exe`) or `cc`/`clang`/`gcc` on Windows.
+pub fn link_native_executable(
+    obj_bytes: &[u8],
+    out_path: &std::path::Path,
+) -> Result<std::path::PathBuf, String> {
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp_dir = std::env::temp_dir();
+    let pid = std::process::id();
+
+    #[cfg(windows)]
+    {
+        let final_out = if out_path.extension().is_none() {
+            out_path.with_extension("exe")
+        } else {
+            out_path.to_path_buf()
+        };
+        let obj_path = tmp_dir.join(format!("ia_build_{pid}_{seq}.obj"));
+        let shim_path = tmp_dir.join(format!("ia_shim_{pid}_{seq}.c"));
+        let shim_obj = tmp_dir.join(format!("ia_shim_{pid}_{seq}.obj"));
+
+        std::fs::write(&obj_path, obj_bytes)
+            .map_err(|e| format!("error writing object file: {e}"))?;
+        std::fs::write(&shim_path, NATIVE_RUNTIME_SHIM_C)
+            .map_err(|e| format!("error writing runtime shim: {e}"))?;
+
+        let cleanup = || {
+            let _ = std::fs::remove_file(&obj_path);
+            let _ = std::fs::remove_file(&shim_path);
+            let _ = std::fs::remove_file(&shim_obj);
+        };
+
+        // 1. Try POSIX-style compilers if present in PATH (`cc`, `clang`, `gcc`)
+        for compiler in ["cc", "clang", "gcc"] {
+            if let Ok(status) = Command::new(compiler)
+                .arg(&obj_path)
+                .arg(&shim_path)
+                .arg("-lm")
+                .arg("-o")
+                .arg(&final_out)
+                .status()
+            {
+                cleanup();
+                if status.success() {
+                    return Ok(final_out);
+                }
+                return Err(format!("linker `{compiler}` exited with status {status}"));
+            }
+        }
+
+        // 2. Discover Visual Studio MSVC toolchain via `vswhere.exe`
+        let vswhere = std::path::Path::new(
+            r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe",
+        );
+        let vs_install = if vswhere.exists() {
+            Command::new(vswhere)
+                .args([
+                    "-latest",
+                    "-products",
+                    "*",
+                    "-requires",
+                    "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-property",
+                    "installationPath",
+                ])
+                .output()
+                .ok()
+                .and_then(|o| {
+                    if o.status.success() {
+                        let s = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        if s.is_empty() { None } else { Some(s) }
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+
+        let out_abs = if final_out.is_absolute() {
+            final_out.clone()
+        } else {
+            std::env::current_dir()
+                .map_err(|e| format!("cwd error: {e}"))?
+                .join(&final_out)
+        };
+
+        let bat_path = tmp_dir.join(format!("ia_link_{pid}_{seq}.bat"));
+        let status = if let Some(vs_root) = vs_install {
+            let vcvars = std::path::PathBuf::from(&vs_root)
+                .join("VC")
+                .join("Auxiliary")
+                .join("Build")
+                .join("vcvars64.bat");
+            let bat_content = format!(
+                "@echo off\r\ncall \"{}\" >NUL 2>&1\r\ncl /nologo /O2 /Fo:\"{}\" /Fe:\"{}\" \"{}\" \"{}\"\r\n",
+                vcvars.display(),
+                shim_obj.display(),
+                out_abs.display(),
+                obj_path.display(),
+                shim_path.display()
+            );
+            std::fs::write(&bat_path, bat_content)
+                .map_err(|e| format!("error writing linker script: {e}"))?;
+            Command::new("cmd").arg("/C").arg(&bat_path).output()
+        } else {
+            Command::new("cl")
+                .arg("/nologo")
+                .arg("/O2")
+                .arg(format!("/Fo:{}", shim_obj.display()))
+                .arg(format!("/Fe:{}", out_abs.display()))
+                .arg(&obj_path)
+                .arg(&shim_path)
+                .output()
+        };
+
+        let _ = std::fs::remove_file(&bat_path);
+        cleanup();
+
+        match status {
+            Ok(out) if out.status.success() => Ok(final_out),
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                Err(format!(
+                    "MSVC linker failed ({}):\n{stdout}\n{stderr}",
+                    out.status
+                ))
+            }
+            Err(e) => Err(format!(
+                "failed to invoke native linker (`cc`/`cl.exe`): {e}"
+            )),
+        }
+    }
+
+    #[cfg(not(windows))]
+    {
+        let obj_path = tmp_dir.join(format!("ia_build_{pid}_{seq}.o"));
+        let shim_path = tmp_dir.join(format!("ia_shim_{pid}_{seq}.c"));
+
+        std::fs::write(&obj_path, obj_bytes)
+            .map_err(|e| format!("error writing object file: {e}"))?;
+        std::fs::write(&shim_path, NATIVE_RUNTIME_SHIM_C)
+            .map_err(|e| format!("error writing runtime shim: {e}"))?;
+
+        let status = Command::new("cc")
+            .arg(&obj_path)
+            .arg(&shim_path)
+            .arg("-lm")
+            .arg("-o")
+            .arg(out_path)
+            .status();
+
+        let _ = std::fs::remove_file(&obj_path);
+        let _ = std::fs::remove_file(&shim_path);
+
+        match status {
+            Ok(s) if s.success() => Ok(out_path.to_path_buf()),
+            Ok(s) => Err(format!("linker exited with status {s}")),
+            Err(e) => Err(format!("failed to invoke system linker `cc`: {e}")),
+        }
+    }
+}
 
 struct RtFuncs {
     print_i64: FuncId,

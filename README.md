@@ -18,11 +18,12 @@
 <p align="center">
   <a href="#why-ia-ia">Why IA</a> &bull;
   <a href="#language-tour">Language Tour</a> &bull;
-  <a href="#ai-first-tooling-in-action">AI-First Tooling</a> &bull;
+  <a href="#web-elmmvu--20ms-wasm-hot-reload">Web MVU &amp; Hot Reload</a> &bull;
+  <a href="#ai-first-tooling-in-action">AI Tooling (MCP + LSP)</a> &bull;
+  <a href="#empirical-benchmarks">Benchmarks</a> &bull;
   <a href="#compiler-architecture">Architecture</a> &bull;
   <a href="#quick-start">Quick Start</a> &bull;
-  <a href="#roadmap">Roadmap</a> &bull;
-  <a href="SKILL.md">AI Agent Reference (SKILL.md)</a>
+  <a href="SKILL.md">SKILL.md</a>
 </p>
 
 ---
@@ -131,7 +132,87 @@ Trying to call `buf_ptr(b)` from a `[pure]` function is rejected at compile time
 
 ---
 
+## Web Elm/MVU & `<20ms` WASM Hot Reload
+
+From [`examples/counter_mvu.ia`](examples/counter_mvu.ia) — declare `@hot_reload` on `struct State`, write strictly `[pure]` `init`, `update`, and `view` functions with XSS-safe HTML builtins (`div`, `el`, `text`, `btn`, `on_click`, `attr`), and launch live Hot Reload:
+
+```rust
+@hot_reload
+pub struct State {
+    count: i64,
+    step: i64,
+    title: str,
+}
+
+pub enum Event { Inc, Dec, Reset, StepUp, StepDown }
+
+pub fn init() -> State [pure] {
+    State { count: 0, step: 1, title: "IA Counter — Hot Reload <20ms" }
+}
+
+pub fn update(state: State, event: Event) -> State [pure]
+    requires(state.step >= 1)
+    ensures(next => next.step >= 1)
+{
+    match event {
+        Event::Inc => State { count: state.count + state.step, step: state.step, title: state.title },
+        Event::Dec => State { count: state.count - state.step, step: state.step, title: state.title },
+        Event::Reset => State { count: 0, step: state.step, title: state.title },
+        Event::StepUp => State { count: state.count, step: state.step + 1, title: state.title },
+        Event::StepDown => State { count: state.count, step: max(1, state.step - 1), title: state.title },
+    }
+}
+
+pub fn view(state: State) -> Html [pure]
+    ensures(h => str_len(html_to_str(h)) > 0)
+{
+    div(attr("class", "ia-card"), [
+        h1(state.title),
+        div(attr("class", "ia-counter"), [
+            span(attr("class", "ia-count-value"), [text(i64_to_str(state.count))]),
+            span(attr("class", "ia-step-badge"), [text("Step: " + i64_to_str(state.step))]),
+        ]),
+        div(attr("class", "ia-actions"), [
+            btn("- Dec", "Dec"),
+            btn("Reset", "Reset"),
+            btn("+ Inc", "Inc"),
+        ]),
+    ])
+}
+```
+
+```bash
+# Launch live <20ms Hot Reload dev server (watches file, recompiles WASM in memory, preserves live State!)
+cargo run -p ia-cli -- dev examples/counter_mvu.ia
+```
+
+### Zero-Backend Browser Playground (`crates/ia-playground-wasm` + `web/playground/`)
+
+All 8 frontend + WASM crates have **zero OS dependencies** and compile directly to `wasm32-unknown-unknown` (~1.1 MB uncompressed, ~350 KB gzipped), powering a zero-server interactive Playground (auto-deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)):
+- Edit `.ia` code, click **Apply Patch** on live JSON diagnostics, run `main()` & inline tests in WASM, inspect `ia surface` & `TypedIR`, and **Hot Reload** Elm/MVU apps right inside the browser!
+
+---
+
 ## AI-First Tooling in Action
+
+### Native MCP Server (`ia mcp`) + LSP (`ia lsp`) + VS Code Extension (`editors/vscode/`)
+
+Connect **Claude Code**, **Cursor**, or **Antigravity** directly to the IA compiler over stdio MCP:
+
+```json
+{
+  "mcpServers": {
+    "ia-lang": {
+      "command": "ia",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+- **MCP tools exposed**: `ia_check`, `ia_surface`, `ia_test`, `ia_fuzz`, `ia_run` (accepting either `file` path or inline `source`).
+- **LSP (`ia lsp`)**: live diagnostics, one-click Quick Fix code actions from `suggested_patches`, hover signatures with effects & contracts, autocomplete, go-to-definition, document symbols, and canonical formatting (`ia fmt`).
+- **VS Code extension**: full TextMate grammar & LSP client in [`editors/vscode/`](editors/vscode/).
 
 ### Self-Healing JSON Diagnostics (`ia check --json`)
 
@@ -232,6 +313,26 @@ $ cargo run -q -p ia-cli -- test --target both --fuzz 64 examples/collections_an
 
 ---
 
+## Empirical Benchmarks
+
+Reproducible suite in [`benchmarks/`](benchmarks/README.md) (`python benchmarks/run_all.py`).
+
+### Execution Speed (Median ms, identical verified checksums across all runtimes)
+
+| Workload | IA Native (Cranelift) | IA WASM (Wasmtime) | Rust (`-O`) | Node.js (V8) | Python 3 | IA Native vs Python |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fib35` | **54.06 ms** | 73.47 ms | 49.94 ms | 125.86 ms | 779.70 ms | **14.4x faster** |
+| `loop_sum` (20M iters) | **106.27 ms** | 115.32 ms | 104.74 ms | 337.11 ms | 975.74 ms | **9.2x faster** |
+| `arena_buf` (50K frames) | **30.83 ms** | 57.88 ms | 39.78 ms | 87.59 ms | 162.19 ms | **5.3x faster** |
+
+### Token Efficiency, Context Compression & Self-Healing
+
+- **Code compactness** (`transfer` + `shapes_and_fib` + `counter_mvu`): **-14.0%** tokens vs Rust, **-28.0%** vs TypeScript, **-18.9%** vs Python.
+- **`ia surface` compression**: **-70.6% to -89.0%** context tokens across `examples/*.ia`.
+- **Self-healing verification (`bench_ai_accuracy.py`)**: **100% (9/9)** defect & contract-fuzzer detection, **100% (5/5)** zero-LLM auto-patch repair rate, **100% (10/10)** post-repair `WASM == Native` + fuzz pass rate.
+
+---
+
 ## Compiler Architecture
 
 ```mermaid
@@ -249,7 +350,7 @@ flowchart LR
     RT --> CLI["ia-cli (ia)"]
 ```
 
-### Workspace Crates (11 Pure-Rust Crates, Edition 2024)
+### Workspace Crates (12 Pure-Rust Crates, Edition 2024)
 
 | Crate | Responsibility |
 | :--- | :--- |
@@ -257,25 +358,29 @@ flowchart LR
 | [`ia-ast`](crates/ia-ast) | AST nodes, effect-set algebra, and precedence-preserving canonical formatter (`ia fmt`) |
 | [`ia-lexer`](crates/ia-lexer) | Zero-copy newline-aware tokenizer with nested block comments and numeric/string literals |
 | [`ia-parser`](crates/ia-parser) | Recursive-descent + Pratt parser with error recovery and AI syntax-fix patches (`function`→`fn`, `null`→`none`) |
-| [`ia-typeck`](crates/ia-typeck) | Bidirectional type checker, static effect verifier, exhaustive `match` checker, pure contract validator |
+| [`ia-typeck`](crates/ia-typeck) | Bidirectional type checker, static effect verifier, exhaustive `match` checker, pure contract & `@hot_reload` validator |
 | [`ia-surface`](crates/ia-surface) | Compact public API & contract outline extractor for LLM context efficiency |
-| [`ia-ir`](crates/ia-ir) | Backend-agnostic Structured `TypedIR` (uniform 64-bit value slots, `?`, `match`, collections, RC/Arena, contracts) |
+| [`ia-ir`](crates/ia-ir) | Backend-agnostic Structured `TypedIR` (uniform 64-bit slots, `?`, `match`, collections, RC/Arena, HTML DSL, MVU bridges) |
 | [`ia-codegen-wasm`](crates/ia-codegen-wasm) | Pure-Rust WebAssembly codegen (`wasm-encoder`) self-validated by `wasmparser::Validator` |
-| [`ia-codegen-cranelift`](crates/ia-codegen-cranelift) | Native x86_64/ARM64 codegen via Cranelift (UB-free JIT + AOT `.o` object emission) |
+| [`ia-codegen-cranelift`](crates/ia-codegen-cranelift) | Native x86_64/ARM64 codegen via Cranelift (UB-free JIT + cross-platform AOT linker for Linux/macOS/Windows) |
 | [`ia-runtime`](crates/ia-runtime) | Unified `wasmtime` + `cranelift-jit` runner, dual-backend parity verifier, and property-based contract fuzzer |
-| [`ia-cli`](crates/ia-cli) | `ia` CLI (`check`, `run`, `build`, `test`, `fuzz`, `fmt`, `surface`, `ir`) |
+| [`ia-playground-wasm`](crates/ia-playground-wasm) | Zero-OS-dependency `wasm32-unknown-unknown` compiler bundle for the zero-backend Browser Playground |
+| [`ia-cli`](crates/ia-cli) | `ia` CLI (`check`, `run`, `build`, `test`, `fuzz`, `dev`, `mcp`, `lsp`, `fmt`, `surface`, `ir`) |
 
 ---
 
 ## Quick Start
 
-Requires **Rust 1.85+** (Edition 2024) and a system C linker (`cc`) for native AOT builds.
+Requires **Rust 1.85+** (Edition 2024) and a system C linker (`cc` on Linux/macOS or Visual Studio Build Tools on Windows) for native AOT builds.
 
 ```bash
-# Clone & run the full workspace test suite (32 tests including WASM == Cranelift parity & SKILL.md verification)
+# Clone & run the full workspace test suite (41 tests: WASM == Cranelift parity, MCP, LSP, Hot Reload, SKILL.md)
 git clone https://github.com/feudracode/ia-lang.git
 cd ia-lang
 cargo test --workspace
+
+# Launch live <20ms WASM Hot Reload dev server on the Elm/MVU Counter example
+cargo run -p ia-cli -- dev examples/counter_mvu.ia
 
 # Type, effect, and contract check (human-readable or --json for AI agents)
 cargo run -p ia-cli -- check examples/transfer.ia
@@ -289,17 +394,18 @@ cargo run -p ia-cli -- run --target native examples/collections_and_memory.ia
 cargo run -p ia-cli -- test --target both --fuzz 64 examples/transfer.ia
 cargo run -p ia-cli -- test --target both --fuzz 64 examples/shapes_and_fib.ia
 cargo run -p ia-cli -- test --target both --fuzz 64 examples/collections_and_memory.ia
+cargo run -p ia-cli -- test --target both --fuzz 64 examples/counter_mvu.ia
 
-# Fuzz contracts directly with a reproducible seed
-cargo run -p ia-cli -- fuzz examples/transfer.ia --cases 100 --target both --seed 42
-
-# Emit a standalone .wasm binary or native ELF/Mach-O executable
+# Emit a standalone .wasm binary or native executable (Linux/macOS/Windows)
 cargo run -p ia-cli -- build --target wasm examples/transfer.ia -o transfer.wasm
 cargo run -p ia-cli -- build --target native examples/collections_and_memory.ia -o demo && ./demo
 
-# Extract compact LLM surface outline or inspect lowered TypedIR
-cargo run -p ia-cli -- surface examples/transfer.ia
-cargo run -p ia-cli -- ir examples/transfer.ia
+# Build the zero-backend Browser Playground compiler to wasm32-unknown-unknown
+rustup target add wasm32-unknown-unknown
+cargo build --profile playground --target wasm32-unknown-unknown -p ia-playground-wasm
+
+# Run reproducible benchmarks (Tokens + Execution Speed + AI Self-Healing)
+python benchmarks/run_all.py
 ```
 
 ---
@@ -308,9 +414,9 @@ cargo run -p ia-cli -- ir examples/transfer.ia
 
 - [x] **Milestone 1 — Core Compiler & Dual Backend**: Lexer, Pratt parser, static types/effects/contracts/exhaustiveness, Structured `TypedIR`, validated WebAssembly + Cranelift Native (JIT & AOT), `ia` CLI, `ia surface`, `ia fmt`, and dual-backend parity suite.
 - [x] **Milestone 2 — Hybrid Memory, Collections & Contract Fuzzing**: Generic `List<T>`, deterministic `Map<K, V>`, deterministic `Rc<T>`, zero-GC `Arena`, bounds-checked `Buffer`, isolated `[unsafe]` raw pointers/`mem_copy`, and built-in property-based contract fuzzer (`ia fuzz` / `ia test --fuzz`).
-- [ ] **Milestone 3 — Web Elm/MVU, <20ms WASM Hot Reload & Browser Playground**: Pure Elm/MVU UI (`@hot_reload`), built-in HTTP dev server (`ia dev`), and zero-backend GitHub Pages Playground (`ia-playground-wasm`).
-- [ ] **Milestone 4 — Native AI Ecosystem**: Built-in MCP server (`ia mcp`), LSP (`ia lsp`), and VS Code syntax extension.
-- [ ] **Milestone 5 — Empirical Benchmarks**: Reproducible BPE token efficiency, WASM/Cranelift runtime speed, and LLM coding accuracy benchmarks.
+- [x] **Milestone 3 — Web Elm/MVU, `<20ms` WASM Hot Reload & Browser Playground**: Pure strings/conversions, XSS-safe HTML DSL (`el`, `div`, `btn`, `text`, `on_click`), `@hot_reload` schema-preserving MVU runtime, built-in HTTP/SSE dev server (`ia dev`), and zero-backend GitHub Pages Playground (`crates/ia-playground-wasm` + `web/playground/`).
+- [x] **Milestone 4 — Native AI Ecosystem**: Built-in MCP server (`ia mcp`), LSP 3.17 server (`ia lsp`), and VS Code extension (`editors/vscode/`).
+- [x] **Milestone 5 — Empirical Benchmarks**: Reproducible BPE token efficiency, WASM/Cranelift vs. Rust/Node.js/Python speed benchmarks, and AI self-healing verification suite (`benchmarks/`).
 
 ---
 

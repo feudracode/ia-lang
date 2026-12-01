@@ -1,0 +1,240 @@
+{
+  "platform": "Windows-11-10.0.26300-SP0",
+  "machine": "AMD64",
+  "python_version": "3.14.7",
+  "workloads": [
+    {
+      "workload": "fib35",
+      "runtimes": {
+        "ia_native": {
+          "median_ms": 54.06,
+          "min_ms": 50.81,
+          "mean_ms": 59.66,
+          "samples_ms": [
+            50.81,
+            54.06,
+            76.35,
+            64.55,
+            52.53
+          ]
+        },
+        "ia_wasm_wasmtime": {
+          "median_ms": 73.47,
+          "min_ms": 64.76,
+          "mean_ms": 72.81,
+          "samples_ms": [
+            74.92,
+            73.47,
+            64.76,
+            71.03,
+            79.88
+          ]
+        },
+        "ia_wasm_v8": {
+          "median_ms": 117.99,
+          "min_ms": 114.18,
+          "mean_ms": 122.02,
+          "samples_ms": [
+            141.69,
+            117.99,
+            118.98,
+            117.26,
+            114.18
+          ]
+        },
+        "rust_opt": {
+          "median_ms": 49.94,
+          "min_ms": 37.39,
+          "mean_ms": 46.78,
+          "samples_ms": [
+            52.43,
+            37.39,
+            40.46,
+            53.67,
+            49.94
+          ]
+        },
+        "nodejs": {
+          "median_ms": 125.86,
+          "min_ms": 118.64,
+          "mean_ms": 124.85,
+          "samples_ms": [
+            121.76,
+            131.89,
+            125.86,
+            126.11,
+            118.64
+          ]
+        },
+        "python": {
+          "median_ms": 779.7,
+          "min_ms": 764.56,
+          "mean_ms": 779.22,
+          "samples_ms": [
+            764.56,
+            779.7,
+            793.39
+          ]
+        }
+      },
+      "checksum": "9227465",
+      "ia_native_vs_python_x": 14.4
+    },
+    {
+      "workload": "loop_sum",
+      "runtimes": {
+        "ia_native": {
+          "median_ms": 106.27,
+          "min_ms": 105.46,
+          "mean_ms": 108.68,
+          "samples_ms": [
+            116.42,
+            105.71,
+            109.55,
+            105.46,
+            106.27
+          ]
+        },
+        "ia_wasm_wasmtime": {
+          "median_ms": 115.32,
+          "min_ms": 109.64,
+          "mean_ms": 115.96,
+          "samples_ms": [
+            115.32,
+            121.8,
+            109.64,
+            111.47,
+            121.57
+          ]
+        },
+        "ia_wasm_v8": {
+          "median_ms": 189.66,
+          "min_ms": 176.11,
+          "mean_ms": 197.55,
+          "samples_ms": [
+            176.11,
+            216.31,
+            189.66,
+            219.22,
+            186.47
+          ]
+        },
+        "rust_opt": {
+          "median_ms": 104.74,
+          "min_ms": 100.34,
+          "mean_ms": 109.72,
+          "samples_ms": [
+            123.98,
+            114.93,
+            100.34,
+            104.62,
+            104.74
+          ]
+        },
+        "nodejs": {
+          "median_ms": 337.11,
+          "min_ms": 321.98,
+          "mean_ms": 333.46,
+          "samples_ms": [
+            339.8,
+            325.06,
+            343.36,
+            321.98,
+            337.11
+          ]
+        },
+        "python": {
+          "median_ms": 975.74,
+          "min_ms": 970.38,
+          "mean_ms": 983.85,
+          "samples_ms": [
+            970.38,
+            975.74,
+            1005.44
+          ]
+        }
+      },
+      "checksum": "370485429",
+      "ia_native_vs_python_x": 9.2
+    },
+    {
+      "workload": "arena_buf",
+      "runtimes": {
+        "ia_native": {
+          "median_ms": 30.83,
+          "min_ms": 29.56,
+          "mean_ms": 30.91,
+          "samples_ms": [
+            30.6,
+            30.83,
+            32.6,
+            29.56,
+            30.98
+          ]
+        },
+        "ia_wasm_wasmtime": {
+          "median_ms": 57.88,
+          "min_ms": 33.44,
+          "mean_ms": 55.96,
+          "samples_ms": [
+            33.44,
+            57.88,
+            65.03,
+            76.25,
+            47.22
+          ]
+        },
+        "ia_wasm_v8": {
+          "median_ms": 87.22,
+          "min_ms": 80.59,
+          "mean_ms": 98.88,
+          "samples_ms": [
+            118.28,
+            125.46,
+            80.59,
+            87.22,
+            82.84
+          ]
+        },
+        "rust_opt": {
+          "median_ms": 39.78,
+          "min_ms": 26.19,
+          "mean_ms": 37.92,
+          "samples_ms": [
+            37.71,
+            42.97,
+            26.19,
+            42.95,
+            39.78
+          ]
+        },
+        "nodejs": {
+          "median_ms": 87.59,
+          "min_ms": 75.01,
+          "mean_ms": 91.55,
+          "samples_ms": [
+            125.4,
+            91.44,
+            78.29,
+            87.59,
+            75.01
+          ]
+        },
+        "python": {
+          "median_ms": 162.19,
+          "min_ms": 151.33,
+          "mean_ms": 162.3,
+          "samples_ms": [
+            163.27,
+            151.33,
+            156.33,
+            162.19,
+            178.37
+          ]
+        }
+      },
+      "checksum": "39199020",
+      "ia_native_vs_python_x": 5.3
+    }
+  ]
+}

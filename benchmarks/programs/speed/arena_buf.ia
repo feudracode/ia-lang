@@ -1,0 +1,19 @@
+fn bench_arena(frames: i64) -> i64 [pure] {
+    let arena = arena_new(4096)
+    let mut checksum = 0
+    for f in 0..frames {
+        let buf = arena_alloc(arena, 128)
+        for j in 0..16 {
+            buf_set_i64(buf, j * 8, (f + j) * 7)
+        }
+        for j in 0..16 {
+            checksum = (checksum + buf_get_i64(buf, j * 8)) % 1000000007
+        }
+        arena_reset(arena)
+    }
+    checksum
+}
+
+pub fn main() [io] {
+    println(bench_arena(50000))
+}

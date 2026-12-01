@@ -1,0 +1,100 @@
+{
+  "mode": "self-heal",
+  "total_tasks": 10,
+  "bug_detection_rate_pct": 100.0,
+  "zero_llm_auto_patch_rate_pct": 100.0,
+  "final_repaired_pass_rate_pct": 100.0,
+  "oneshot_clean_tasks": 1,
+  "tasks": [
+    {
+      "id": "T01_forgotten_io_effect",
+      "category": "effects",
+      "expected_signal": "E0302",
+      "observed_signal": "E0302",
+      "patches_applied": 1,
+      "initial_ok": false,
+      "repaired_ok": true
+    },
+    {
+      "id": "T02_forgotten_unsafe_effect",
+      "category": "unsafe_isolation",
+      "expected_signal": "E0302",
+      "observed_signal": "E0302,E0302",
+      "patches_applied": 1,
+      "initial_ok": false,
+      "repaired_ok": true
+    },
+    {
+      "id": "T03_js_function_keyword",
+      "category": "syntax_hallucination",
+      "expected_signal": "E0101",
+      "observed_signal": "E0101",
+      "patches_applied": 1,
+      "initial_ok": false,
+      "repaired_ok": true
+    },
+    {
+      "id": "T04_null_instead_of_none",
+      "category": "null_safety",
+      "expected_signal": "E0102",
+      "observed_signal": "E0102",
+      "patches_applied": 1,
+      "initial_ok": false,
+      "repaired_ok": true
+    },
+    {
+      "id": "T05_immutable_reassignment",
+      "category": "immutability",
+      "expected_signal": "E0205",
+      "observed_signal": "E0205",
+      "patches_applied": 1,
+      "initial_ok": false,
+      "repaired_ok": true
+    },
+    {
+      "id": "T06_non_exhaustive_match",
+      "category": "exhaustiveness",
+      "expected_signal": "E0401",
+      "observed_signal": "E0401",
+      "patches_applied": 0,
+      "initial_ok": false,
+      "repaired_ok": true
+    },
+    {
+      "id": "T07_impure_contract",
+      "category": "contract_purity",
+      "expected_signal": "E0303",
+      "observed_signal": "E0303",
+      "patches_applied": 0,
+      "initial_ok": false,
+      "repaired_ok": true
+    },
+    {
+      "id": "T08_contract_fuzzer_catches_buggy_clamp",
+      "category": "contract_fuzzing",
+      "expected_signal": "FUZZ_COUNTEREXAMPLE",
+      "observed_signal": "FUZZ_COUNTEREXAMPLE",
+      "patches_applied": 0,
+      "initial_ok": false,
+      "repaired_ok": true
+    },
+    {
+      "id": "T09_hot_reload_serializable_state",
+      "category": "web_mvu_safety",
+      "expected_signal": "E0402",
+      "observed_signal": "E0402",
+      "patches_applied": 0,
+      "initial_ok": false,
+      "repaired_ok": true
+    },
+    {
+      "id": "T10_clean_oneshot_result_contracts",
+      "category": "one_shot_clean",
+      "expected_signal": "OK",
+      "observed_signal": "1-shot PASS",
+      "patches_applied": 0,
+      "initial_ok": true,
+      "repaired_ok": true
+    }
+  ]
+}

@@ -1,0 +1,26 @@
+pub struct Transfer {
+    from: u64,
+    to: u64,
+    amount: u64,
+}
+
+pub fn apply_transfer(balance: u64, tx: Transfer) -> Result<u64, str> [pure]
+    requires(tx.amount > 0)
+    ensures(res => match res {
+        ok(next) => next == balance - tx.amount,
+        err(_) => tx.amount > balance,
+    })
+{
+    if tx.amount > balance {
+        return err("insufficient_funds")
+    }
+    ok(balance - tx.amount)
+}
+
+pub fn batch_two(balance: u64, a: Transfer, b: Transfer) -> Result<u64, str> [pure]
+    requires(a.amount > 0 && b.amount > 0)
+{
+    let after_a = apply_transfer(balance, a)?
+    let after_b = apply_transfer(after_a, b)?
+    ok(after_b)
+}
