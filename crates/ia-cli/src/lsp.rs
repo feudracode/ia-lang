@@ -357,35 +357,35 @@ impl LspServer {
             }));
         }
 
-        if let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) {
-            if let Some(doc) = self.docs.get(uri) {
-                for item in &doc.program.items {
-                    match item {
-                        Item::Fn(f) => items.push(json!({
-                            "label": f.name,
-                            "kind": 3,
-                            "detail": format!("fn {} {}", f.name, f.effects)
-                        })),
-                        Item::Struct(s) => items.push(json!({
-                            "label": s.name,
-                            "kind": 22, // Struct
-                            "detail": format!("struct {}", s.name)
-                        })),
-                        Item::Enum(e) => {
+        if let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str)
+            && let Some(doc) = self.docs.get(uri)
+        {
+            for item in &doc.program.items {
+                match item {
+                    Item::Fn(f) => items.push(json!({
+                        "label": f.name,
+                        "kind": 3,
+                        "detail": format!("fn {} {}", f.name, f.effects)
+                    })),
+                    Item::Struct(s) => items.push(json!({
+                        "label": s.name,
+                        "kind": 22, // Struct
+                        "detail": format!("struct {}", s.name)
+                    })),
+                    Item::Enum(e) => {
+                        items.push(json!({
+                            "label": e.name,
+                            "kind": 13, // Enum
+                            "detail": format!("enum {}", e.name)
+                        }));
+                        for v in &e.variants {
                             items.push(json!({
-                                "label": e.name,
-                                "kind": 13, // Enum
-                                "detail": format!("enum {}", e.name)
+                                "label": format!("{}::{}", e.name, v.name),
+                                "kind": 20 // EnumMember
                             }));
-                            for v in &e.variants {
-                                items.push(json!({
-                                    "label": format!("{}::{}", e.name, v.name),
-                                    "kind": 20 // EnumMember
-                                }));
-                            }
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
         }
@@ -713,10 +713,10 @@ pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>>
             continue;
         }
         saw_header = true;
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().ok();
-            }
+        if let Some((k, v)) = line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse::<usize>().ok();
         }
     }
     let len = content_length.unwrap_or(0);

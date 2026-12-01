@@ -21,16 +21,9 @@ fn format_attr_prefix(attrs: &[Attr]) -> String {
     s
 }
 
+#[derive(Default)]
 pub struct SurfaceOptions {
     pub include_private: bool,
-}
-
-impl Default for SurfaceOptions {
-    fn default() -> Self {
-        Self {
-            include_private: false,
-        }
-    }
 }
 
 pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptions) -> String {

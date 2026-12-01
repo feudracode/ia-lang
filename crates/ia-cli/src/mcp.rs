@@ -29,10 +29,7 @@ pub fn run_mcp_stdio() -> Result<(), String> {
     let mut reader = BufReader::new(stdin.lock());
     let mut writer = stdout.lock();
 
-    loop {
-        let Some((msg_str, framing)) = read_message(&mut reader).map_err(|e| e.to_string())? else {
-            break;
-        };
+    while let Some((msg_str, framing)) = read_message(&mut reader).map_err(|e| e.to_string())? {
         if msg_str.trim().is_empty() {
             continue;
         }
@@ -73,10 +70,10 @@ fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, Framin
     let trimmed = first_line.trim_start();
     if !trimmed.starts_with('{') && !trimmed.starts_with('[') && trimmed.contains(':') {
         let mut content_length: Option<usize> = None;
-        if let Some((k, v)) = first_line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse::<usize>().ok();
-            }
+        if let Some((k, v)) = first_line.split_once(':')
+            && k.trim().eq_ignore_ascii_case("content-length")
+        {
+            content_length = v.trim().parse::<usize>().ok();
         }
         // Drain remaining headers until blank line
         loop {
@@ -85,10 +82,10 @@ fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, Framin
             if n == 0 || h == "\r\n" || h == "\n" {
                 break;
             }
-            if let Some((k, v)) = h.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    content_length = v.trim().parse::<usize>().ok();
-                }
+            if let Some((k, v)) = h.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                content_length = v.trim().parse::<usize>().ok();
             }
         }
         let len = content_length.unwrap_or(0);
@@ -123,9 +120,7 @@ pub fn handle_jsonrpc_request(req: &Value) -> Option<Value> {
     let id = req.get("id").cloned();
 
     // Per JSON-RPC 2.0, any request omitting `id` is a notification and must not receive a response.
-    let Some(id) = id else {
-        return None;
-    };
+    let id = id?;
 
     match method {
         "initialize" => {

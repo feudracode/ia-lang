@@ -915,15 +915,15 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                 }
             }
             IrStmt::Return(opt_val) => {
-                if let Some(v) = opt_val {
-                    if self.ret_ty != IrType::Void {
-                        let rv = self.compile_expr(v);
-                        if !self.terminated {
-                            self.builder.ins().return_(&[rv]);
-                            self.terminated = true;
-                        }
-                        return;
+                if let Some(v) = opt_val
+                    && self.ret_ty != IrType::Void
+                {
+                    let rv = self.compile_expr(v);
+                    if !self.terminated {
+                        self.builder.ins().return_(&[rv]);
+                        self.terminated = true;
                     }
+                    return;
                 }
                 self.builder.ins().return_(&[]);
                 self.terminated = true;

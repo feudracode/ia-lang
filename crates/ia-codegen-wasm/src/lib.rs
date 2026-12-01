@@ -39,7 +39,7 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
 
     for s in &module.strings {
         // Align to 8 bytes
-        while (base_offset as usize + data_bytes.len()) % 8 != 0 {
+        while !(base_offset as usize + data_bytes.len()).is_multiple_of(8) {
             data_bytes.push(0);
         }
         let addr = base_offset + data_bytes.len() as u32;
@@ -75,8 +75,6 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
         .ty()
         .function([ValType::I64, ValType::I64, ValType::I64], []);
 
-    let mut next_type_idx = 6u32;
-
     // Imports (indices 0..7)
     imports.import("env", "print_i64", EntityType::Function(0));
     imports.import("env", "print_u64", EntityType::Function(0));
@@ -95,7 +93,7 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
     functions.function(5); // __ia_memcpy: (i64, i64, i64) -> ()
 
     // User function types & declarations
-    for func in &module.functions {
+    for (next_type_idx, func) in (6u32..).zip(module.functions.iter()) {
         let params: Vec<ValType> = func.params.iter().map(|p| ir_to_val_ty(p.ty)).collect();
         let results: Vec<ValType> = match func.ret_ty {
             IrType::Void => vec![],
@@ -103,7 +101,6 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
         };
         types.ty().function(params, results);
         functions.function(next_type_idx);
-        next_type_idx += 1;
 
         if func.exported {
             exports.export(&func.name, ExportKind::Func, FIRST_USER_FN + func.id.0);
@@ -567,10 +564,10 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             IrStmt::Return(opt_val) => {
-                if let Some(v) = opt_val {
-                    if self.ret_ty != IrType::Void {
-                        self.emit_expr(v);
-                    }
+                if let Some(v) = opt_val
+                    && self.ret_ty != IrType::Void
+                {
+                    self.emit_expr(v);
                 }
                 self.wasm_fn.instruction(&W::Return);
             }

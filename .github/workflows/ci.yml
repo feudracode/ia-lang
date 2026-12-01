@@ -17,7 +17,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-unknown-unknown
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Run Clippy across entire workspace with zero warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy -p ia-playground-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
       - name: Run full workspace tests with zero warnings (including WASM == Cranelift parity, MCP, LSP, Dev Server)
         env:
           RUSTFLAGS: "-D warnings"

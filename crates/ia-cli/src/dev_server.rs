@@ -318,41 +318,41 @@ pub fn start_dev_server(file: PathBuf, host: &str, port: u16) -> Result<DevServe
         let path_str = watch_path.display().to_string();
         while !watch_shared.shutdown.load(Ordering::Relaxed) {
             thread::sleep(Duration::from_millis(25));
-            if let Ok(content) = fs::read_to_string(&watch_path) {
-                if content != last_content {
-                    last_content = content;
-                    let next_ver = {
-                        let guard = watch_shared.snapshot.lock().unwrap();
-                        guard.version + 1
-                    };
-                    let snap = compile_in_memory(&last_content, &path_str, next_ver);
-                    if snap.ok {
-                        eprintln!(
-                            "[ia dev] v{} compiled in {:.2} ms ({} bytes WASM)",
-                            snap.version, snap.compile_ms, snap.wasm_bytes_len
-                        );
-                    } else {
-                        eprintln!(
-                            "[ia dev] v{} compile error ({} diagnostic(s)) in {:.2} ms",
-                            snap.version,
-                            snap.diagnostics.len(),
-                            snap.compile_ms
-                        );
-                    }
-                    {
-                        let mut guard = watch_shared.snapshot.lock().unwrap();
-                        // Keep previous valid WASM bytes if the new edit has compile errors
-                        if !snap.ok && !guard.wasm_bytes.is_empty() {
-                            let prev_bytes = guard.wasm_bytes.clone();
-                            let mut err_snap = snap;
-                            err_snap.wasm_bytes = prev_bytes;
-                            *guard = err_snap;
-                        } else {
-                            *guard = snap;
-                        }
-                    }
-                    watch_shared.version_cv.notify_all();
+            if let Ok(content) = fs::read_to_string(&watch_path)
+                && content != last_content
+            {
+                last_content = content;
+                let next_ver = {
+                    let guard = watch_shared.snapshot.lock().unwrap();
+                    guard.version + 1
+                };
+                let snap = compile_in_memory(&last_content, &path_str, next_ver);
+                if snap.ok {
+                    eprintln!(
+                        "[ia dev] v{} compiled in {:.2} ms ({} bytes WASM)",
+                        snap.version, snap.compile_ms, snap.wasm_bytes_len
+                    );
+                } else {
+                    eprintln!(
+                        "[ia dev] v{} compile error ({} diagnostic(s)) in {:.2} ms",
+                        snap.version,
+                        snap.diagnostics.len(),
+                        snap.compile_ms
+                    );
                 }
+                {
+                    let mut guard = watch_shared.snapshot.lock().unwrap();
+                    // Keep previous valid WASM bytes if the new edit has compile errors
+                    if !snap.ok && !guard.wasm_bytes.is_empty() {
+                        let prev_bytes = guard.wasm_bytes.clone();
+                        let mut err_snap = snap;
+                        err_snap.wasm_bytes = prev_bytes;
+                        *guard = err_snap;
+                    } else {
+                        *guard = snap;
+                    }
+                }
+                watch_shared.version_cv.notify_all();
             }
         }
     });

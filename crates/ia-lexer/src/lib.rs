@@ -622,6 +622,7 @@ pub fn add(a: i64, b: i64) -> i64 [pure]
     }
 
     #[test]
+    #[allow(clippy::approx_constant)]
     fn distinguishes_range_from_float() {
         let res = lex("0..10 3.14", "range.ia");
         assert!(res.diagnostics.is_empty());

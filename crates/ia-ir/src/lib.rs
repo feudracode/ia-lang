@@ -911,21 +911,21 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     ExprKind::Field { target: obj, field } => {
                         let obj_ty = self.expr_ty(obj);
                         let ptr = self.lower_expr(obj, out);
-                        if let Ty::Struct(sname) = obj_ty {
-                            if let Some((offset, fty)) = self.struct_field_layout(&sname, field) {
-                                if IrType::slot_type(&fty) == IrType::F64 {
-                                    out.push(IrStmt::StoreF64 {
-                                        ptr,
-                                        offset,
-                                        value: val,
-                                    });
-                                } else {
-                                    out.push(IrStmt::StoreI64 {
-                                        ptr,
-                                        offset,
-                                        value: val,
-                                    });
-                                }
+                        if let Ty::Struct(sname) = obj_ty
+                            && let Some((offset, fty)) = self.struct_field_layout(&sname, field)
+                        {
+                            if IrType::slot_type(&fty) == IrType::F64 {
+                                out.push(IrStmt::StoreF64 {
+                                    ptr,
+                                    offset,
+                                    value: val,
+                                });
+                            } else {
+                                out.push(IrStmt::StoreI64 {
+                                    ptr,
+                                    offset,
+                                    value: val,
+                                });
                             }
                         }
                     }
@@ -1443,18 +1443,18 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::Field { target, field } => {
                 let target_ty = self.expr_ty(target);
                 let ptr = self.lower_expr(target, out);
-                if let Ty::Struct(sname) = target_ty {
-                    if let Some((offset, fty)) = self.struct_field_layout(&sname, field) {
-                        let op = if IrType::slot_type(&fty) == IrType::F64 {
-                            BuiltinOp::LoadF64(offset)
-                        } else {
-                            BuiltinOp::LoadI64(offset)
-                        };
-                        return IrExpr::Builtin {
-                            op,
-                            args: vec![ptr],
-                        };
-                    }
+                if let Ty::Struct(sname) = target_ty
+                    && let Some((offset, fty)) = self.struct_field_layout(&sname, field)
+                {
+                    let op = if IrType::slot_type(&fty) == IrType::F64 {
+                        BuiltinOp::LoadF64(offset)
+                    } else {
+                        BuiltinOp::LoadI64(offset)
+                    };
+                    return IrExpr::Builtin {
+                        op,
+                        args: vec![ptr],
+                    };
                 }
                 IrExpr::ConstI64(0)
             }
@@ -1580,13 +1580,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     None
                 };
                 let mut then_stmts = Vec::new();
-                if let Some(tv) = self.lower_block_stmts(then_branch, &mut then_stmts) {
-                    if let Some(rl) = res_loc {
-                        then_stmts.push(IrStmt::SetLocal {
-                            local: rl,
-                            value: tv,
-                        });
-                    }
+                if let Some(tv) = self.lower_block_stmts(then_branch, &mut then_stmts)
+                    && let Some(rl) = res_loc
+                {
+                    then_stmts.push(IrStmt::SetLocal {
+                        local: rl,
+                        value: tv,
+                    });
                 }
                 let mut else_stmts = Vec::new();
                 if let Some(el) = else_branch {
@@ -1842,8 +1842,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     .find(|(_, (v, _))| v == variant)
                     .map(|(i, (_, ft))| (i as i64, ft.clone()))
                     .unwrap_or((0, vec![]));
-                let pairs: Vec<(&Pattern, Ty)> =
-                    args.iter().zip(field_tys.into_iter()).collect();
+                let pairs: Vec<(&Pattern, Ty)> = args.iter().zip(field_tys).collect();
                 self.lower_tagged_pattern(val_loc, tag, &pairs, cond_stmts, bind_stmts)
             }
         }

@@ -3,7 +3,8 @@
 //! Every runtime test compiles the same IA source to BOTH:
 //!   1. WebAssembly (`wasm-encoder`, validated by `wasmparser`, executed via `wasmtime`)
 //!   2. Native x86_64/ARM64 machine code (`cranelift-jit`)
-//! and asserts bit-for-bit identical stdout and trap behavior.
+//!
+//! It then asserts bit-for-bit identical stdout and trap behavior.
 
 use ia_diagnostics::DiagnosticCategory;
 use ia_runtime::{run_parity, RunOutcome};

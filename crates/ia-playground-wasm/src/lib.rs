@@ -35,7 +35,10 @@ fn set_result(bytes: Vec<u8>) {
     });
 }
 
-fn read_utf8_slice(ptr: *const u8, len: usize) -> String {
+/// # Safety
+///
+/// If `ptr` is non-null and `len > 0`, `ptr` must be valid for reads of `len` bytes.
+unsafe fn read_utf8_slice(ptr: *const u8, len: usize) -> String {
     if ptr.is_null() || len == 0 {
         return String::new();
     }
@@ -214,8 +217,12 @@ pub extern "C" fn ia_alloc(len: usize) -> *mut u8 {
     unsafe { alloc(layout) }
 }
 
+/// # Safety
+///
+/// If `ptr` is non-null, it must have been allocated by [`ia_alloc`] with the same `len`
+/// and not yet deallocated.
 #[unsafe(no_mangle)]
-pub extern "C" fn ia_dealloc(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn ia_dealloc(ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;
     }
@@ -234,17 +241,23 @@ pub extern "C" fn ia_result_len() -> usize {
     RESULT_BUF.with(|b| b.borrow().len())
 }
 
+/// # Safety
+///
+/// If `src_ptr` is non-null and `src_len > 0`, `src_ptr` must be valid for reads of `src_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn ia_check_json(src_ptr: *const u8, src_len: usize) -> i32 {
-    let src = read_utf8_slice(src_ptr, src_len);
+pub unsafe extern "C" fn ia_check_json(src_ptr: *const u8, src_len: usize) -> i32 {
+    let src = unsafe { read_utf8_slice(src_ptr, src_len) };
     let (ok, json) = check_source_json(&src);
     set_result(json.into_bytes());
     i32::from(ok)
 }
 
+/// # Safety
+///
+/// If `src_ptr` is non-null and `src_len > 0`, `src_ptr` must be valid for reads of `src_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn ia_compile_wasm(src_ptr: *const u8, src_len: usize) -> i32 {
-    let src = read_utf8_slice(src_ptr, src_len);
+pub unsafe extern "C" fn ia_compile_wasm(src_ptr: *const u8, src_len: usize) -> i32 {
+    let src = unsafe { read_utf8_slice(src_ptr, src_len) };
     match compile_source_wasm(&src) {
         Ok(wasm_bytes) => {
             set_result(wasm_bytes);
@@ -257,25 +270,38 @@ pub extern "C" fn ia_compile_wasm(src_ptr: *const u8, src_len: usize) -> i32 {
     }
 }
 
+/// # Safety
+///
+/// If `src_ptr` is non-null and `src_len > 0`, `src_ptr` must be valid for reads of `src_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn ia_compile_info_json(src_ptr: *const u8, src_len: usize) -> i32 {
-    let src = read_utf8_slice(src_ptr, src_len);
+pub unsafe extern "C" fn ia_compile_info_json(src_ptr: *const u8, src_len: usize) -> i32 {
+    let src = unsafe { read_utf8_slice(src_ptr, src_len) };
     let (ok, json) = compile_info_json(&src);
     set_result(json.into_bytes());
     i32::from(ok)
 }
 
+/// # Safety
+///
+/// If `src_ptr` is non-null and `src_len > 0`, `src_ptr` must be valid for reads of `src_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn ia_surface(src_ptr: *const u8, src_len: usize, include_private: i32) -> i32 {
-    let src = read_utf8_slice(src_ptr, src_len);
+pub unsafe extern "C" fn ia_surface(
+    src_ptr: *const u8,
+    src_len: usize,
+    include_private: i32,
+) -> i32 {
+    let src = unsafe { read_utf8_slice(src_ptr, src_len) };
     let json = surface_json(&src, include_private != 0);
     set_result(json.into_bytes());
     1
 }
 
+/// # Safety
+///
+/// If `src_ptr` is non-null and `src_len > 0`, `src_ptr` must be valid for reads of `src_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn ia_ir(src_ptr: *const u8, src_len: usize) -> i32 {
-    let src = read_utf8_slice(src_ptr, src_len);
+pub unsafe extern "C" fn ia_ir(src_ptr: *const u8, src_len: usize) -> i32 {
+    let src = unsafe { read_utf8_slice(src_ptr, src_len) };
     match lower_ir_text(&src) {
         Ok(ir_text) => {
             set_result(ir_text.into_bytes());
@@ -288,9 +314,12 @@ pub extern "C" fn ia_ir(src_ptr: *const u8, src_len: usize) -> i32 {
     }
 }
 
+/// # Safety
+///
+/// If `src_ptr` is non-null and `src_len > 0`, `src_ptr` must be valid for reads of `src_len` bytes.
 #[unsafe(no_mangle)]
-pub extern "C" fn ia_fmt(src_ptr: *const u8, src_len: usize) -> i32 {
-    let src = read_utf8_slice(src_ptr, src_len);
+pub unsafe extern "C" fn ia_fmt(src_ptr: *const u8, src_len: usize) -> i32 {
+    let src = unsafe { read_utf8_slice(src_ptr, src_len) };
     match format_source(&src) {
         Ok(formatted) => {
             set_result(formatted.into_bytes());
@@ -347,5 +376,39 @@ pub fn main() [io] {
         assert!(json.contains("E0302"));
         assert!(json.contains("suggested_patches"));
         assert!(compile_source_wasm(bad).is_err());
+    }
+
+    #[test]
+    fn playground_ffi_roundtrip_and_null_edge_cases() {
+        let src = b"pub fn main() [io] { println(42) }";
+        let ptr = ia_alloc(src.len());
+        assert!(!ptr.is_null());
+        unsafe {
+            std::ptr::copy_nonoverlapping(src.as_ptr(), ptr, src.len());
+            assert_eq!(ia_check_json(ptr, src.len()), 1);
+            let chk = std::slice::from_raw_parts(ia_result_ptr(), ia_result_len());
+            let chk_str = std::str::from_utf8(chk).unwrap();
+            assert!(chk_str.contains("\"ok\": true"));
+
+            assert_eq!(ia_compile_wasm(ptr, src.len()), 1);
+            let wasm = std::slice::from_raw_parts(ia_result_ptr(), ia_result_len());
+            assert!(wasm.starts_with(b"\0asm"));
+
+            assert_eq!(ia_compile_info_json(ptr, src.len()), 1);
+            assert_eq!(ia_surface(ptr, src.len(), 0), 1);
+            assert_eq!(ia_ir(ptr, src.len()), 1);
+            assert_eq!(ia_fmt(ptr, src.len()), 1);
+
+            ia_dealloc(ptr, src.len());
+
+            // Edge cases: null pointer and zero-length buffers should never UB or crash
+            ia_dealloc(std::ptr::null_mut(), 0);
+            assert_eq!(ia_check_json(std::ptr::null(), 0), 1);
+            assert_eq!(ia_check_json(std::ptr::null(), 16), 1);
+            let zero_ptr = ia_alloc(0);
+            assert!(!zero_ptr.is_null());
+            assert_eq!(ia_fmt(zero_ptr, 0), 1);
+            ia_dealloc(zero_ptr, 0);
+        }
     }
 }

@@ -63,9 +63,13 @@ Measured on Windows 11 x86_64 (MSVC + Cranelift 0.138 + Wasmtime 51 + Rust 1.100
      - Static & fuzzer defect detection rate: **100.0% (9/9)**
      - Zero-LLM automatic `suggested_patches` repair rate: **100.0% (5/5)**
      - Post-repair dual-backend (`WASM == Cranelift Native`) + 64-case fuzz pass rate: **100.0% (10/10)**
-2. **Live LLM Evaluation Harness** (reproducible with any OpenAI-compatible model):
+2. **Live LLM Evaluation Harness** (reproducible with OpenAI or Anthropic models):
    ```bash
+   # OpenAI
    OPENAI_API_KEY=... python benchmarks/bench_ai_accuracy.py --mode llm --provider openai --model gpt-4o-mini --max-turns 3
+
+   # Anthropic
+   ANTHROPIC_API_KEY=... python benchmarks/bench_ai_accuracy.py --mode llm --provider anthropic --model claude-sonnet-4-20250514 --max-turns 3
    ```
 
 Raw machine-readable JSON reports are written to `results_tokens.json`, `results_speed.json`, and `results_ai.json`.

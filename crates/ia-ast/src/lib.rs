@@ -16,7 +16,7 @@ pub struct Program {
 /// Top-level declaration in a `.ia` file.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Item {
-    Fn(FnDecl),
+    Fn(Box<FnDecl>),
     Struct(StructDecl),
     Enum(EnumDecl),
     TypeAlias(TypeAlias),

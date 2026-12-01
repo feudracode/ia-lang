@@ -812,23 +812,23 @@ impl<'a> Checker<'a> {
                         }
                     }
                 }
-                Item::Fn(f) if f.attrs.iter().any(|a| a.name == "hot_reload") => {
-                    if !f.effects.is_pure() {
-                        self.diagnostics.push(
-                            Diagnostic::error(
-                                "E0304",
-                                DiagnosticCategory::EffectViolation,
-                                &self.file,
-                                f.sig_span,
-                                format!(
-                                    "`@hot_reload` function `{}` must be `[pure]`, found {}",
-                                    f.name, f.effects
-                                ),
-                            )
-                            .with_expected_found("[pure]", f.effects.to_string())
-                            .with_spec_ref("SKILL.md#web-mvu"),
-                        );
-                    }
+                Item::Fn(f)
+                    if f.attrs.iter().any(|a| a.name == "hot_reload") && !f.effects.is_pure() =>
+                {
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E0304",
+                            DiagnosticCategory::EffectViolation,
+                            &self.file,
+                            f.sig_span,
+                            format!(
+                                "`@hot_reload` function `{}` must be `[pure]`, found {}",
+                                f.name, f.effects
+                            ),
+                        )
+                        .with_expected_found("[pure]", f.effects.to_string())
+                        .with_spec_ref("SKILL.md#web-mvu"),
+                    );
                 }
                 _ => {}
             }
@@ -1937,19 +1937,19 @@ impl<'a> Checker<'a> {
                 variant,
                 args,
             } => {
-                if let Ty::Enum(expected_enum) = ty {
-                    if expected_enum != enum_name {
-                        self.diagnostics.push(Diagnostic::error(
-                            "E0204",
-                            DiagnosticCategory::TypeError,
-                            &self.file,
-                            pat.span,
-                            format!(
-                                "pattern enum `{enum_name}` does not match scrutinee enum `{expected_enum}`"
-                            ),
-                        ));
-                        return;
-                    }
+                if let Ty::Enum(expected_enum) = ty
+                    && expected_enum != enum_name
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0204",
+                        DiagnosticCategory::TypeError,
+                        &self.file,
+                        pat.span,
+                        format!(
+                            "pattern enum `{enum_name}` does not match scrutinee enum `{expected_enum}`"
+                        ),
+                    ));
+                    return;
                 }
                 if let Some(def) = self.enums.get(enum_name).cloned() {
                     if let Some((_, field_tys)) = def.variants.iter().find(|(v, _)| v == variant) {

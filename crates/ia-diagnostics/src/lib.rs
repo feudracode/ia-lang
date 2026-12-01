@@ -163,27 +163,27 @@ impl Diagnostic {
             self.file, self.span.line, self.span.col
         ));
 
-        if self.span.line >= 1 {
-            if let Some(line_str) = source.lines().nth(self.span.line - 1) {
-                let line_num = self.span.line.to_string();
-                let pad = " ".repeat(line_num.len());
-                out.push_str(&format!(" {} |\n", pad));
-                out.push_str(&format!(" {} | {}\n", line_num, line_str));
-                let col_offset = self.span.col.saturating_sub(1);
-                let caret_len = if self.span.end_line == self.span.line
-                    && self.span.end_col > self.span.col
-                {
-                    self.span.end_col - self.span.col
-                } else {
-                    1
-                };
-                out.push_str(&format!(
-                    " {} | {}{}\n",
-                    pad,
-                    " ".repeat(col_offset),
-                    "^".repeat(caret_len.max(1))
-                ));
-            }
+        if self.span.line >= 1
+            && let Some(line_str) = source.lines().nth(self.span.line - 1)
+        {
+            let line_num = self.span.line.to_string();
+            let pad = " ".repeat(line_num.len());
+            out.push_str(&format!(" {} |\n", pad));
+            out.push_str(&format!(" {} | {}\n", line_num, line_str));
+            let col_offset = self.span.col.saturating_sub(1);
+            let caret_len = if self.span.end_line == self.span.line
+                && self.span.end_col > self.span.col
+            {
+                self.span.end_col - self.span.col
+            } else {
+                1
+            };
+            out.push_str(&format!(
+                " {} | {}{}\n",
+                pad,
+                " ".repeat(col_offset),
+                "^".repeat(caret_len.max(1))
+            ));
         }
 
         if let (Some(exp), Some(fnd)) = (&self.expected, &self.found) {

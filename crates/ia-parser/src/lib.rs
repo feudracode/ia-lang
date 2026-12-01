@@ -191,36 +191,40 @@ impl<'a> Parser<'a> {
         let is_pub = self.eat(&TokenKind::Pub);
 
         // AI-First helpful error for `function` or `def`
-        if let TokenKind::Ident(word) = &self.cur().kind {
-            if matches!(word.as_str(), "function" | "func" | "def") {
-                let tok = self.cur().clone();
-                let line = self.line_text(tok.span.line);
-                self.diagnostics.push(
-                    Diagnostic::error(
-                        "E0101",
-                        DiagnosticCategory::Syntax,
-                        &self.file,
-                        tok.span,
-                        format!("IA uses `fn` to declare functions, not `{word}`"),
-                    )
-                    .with_expected_found("fn", word.clone())
-                    .with_patch(SuggestedPatch {
-                        description: format!("Replace `{word}` with `fn`"),
-                        line: tok.span.line,
-                        replace: line.clone(),
-                        with: line.replacen(word, "fn", 1),
-                    })
-                    .with_spec_ref("SKILL.md#functions"),
-                );
-                self.advance();
-                return self.parse_fn_after_kw(attrs, is_pub, tok.span).map(Item::Fn);
-            }
+        if let TokenKind::Ident(word) = &self.cur().kind
+            && matches!(word.as_str(), "function" | "func" | "def")
+        {
+            let tok = self.cur().clone();
+            let line = self.line_text(tok.span.line);
+            self.diagnostics.push(
+                Diagnostic::error(
+                    "E0101",
+                    DiagnosticCategory::Syntax,
+                    &self.file,
+                    tok.span,
+                    format!("IA uses `fn` to declare functions, not `{word}`"),
+                )
+                .with_expected_found("fn", word.clone())
+                .with_patch(SuggestedPatch {
+                    description: format!("Replace `{word}` with `fn`"),
+                    line: tok.span.line,
+                    replace: line.clone(),
+                    with: line.replacen(word, "fn", 1),
+                })
+                .with_spec_ref("SKILL.md#functions"),
+            );
+            self.advance();
+            return self
+                .parse_fn_after_kw(attrs, is_pub, tok.span)
+                .map(|f| Item::Fn(Box::new(f)));
         }
 
         match &self.cur().kind {
             TokenKind::Fn => {
                 let start = self.advance().span;
-                Ok(Item::Fn(self.parse_fn_after_kw(attrs, is_pub, start)?))
+                Ok(Item::Fn(Box::new(
+                    self.parse_fn_after_kw(attrs, is_pub, start)?,
+                )))
             }
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct(attrs, is_pub)?)),
             TokenKind::Enum => Ok(Item::Enum(self.parse_enum(attrs, is_pub)?)),
