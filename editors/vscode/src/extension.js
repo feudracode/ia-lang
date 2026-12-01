@@ -15,9 +15,8 @@ function activate(context) {
   }
 
   let LanguageClient;
-  let TransportKind;
   try {
-    ({ LanguageClient, TransportKind } = require("vscode-languageclient/node"));
+    ({ LanguageClient } = require("vscode-languageclient/node"));
   } catch (_err) {
     // Syntax highlighting still works even without npm dependencies installed.
     return;
@@ -25,8 +24,8 @@ function activate(context) {
 
   const serverCommand = config.get("server.path", "ia");
   const serverOptions = {
-    run: { command: serverCommand, args: ["lsp"], transport: TransportKind.stdio },
-    debug: { command: serverCommand, args: ["lsp"], transport: TransportKind.stdio },
+    run: { command: serverCommand, args: ["lsp"] },
+    debug: { command: serverCommand, args: ["lsp"] },
   };
 
   const clientOptions = {
@@ -40,7 +39,18 @@ function activate(context) {
     clientOptions
   );
 
-  context.subscriptions.push(client.start());
+  // vscode-languageclient v9: start() returns Promise<void>, not a Disposable.
+  client.start().catch((err) => {
+    vscode.window.showErrorMessage(`IA Language Server failed to start: ${err.message || err}`);
+  });
+  context.subscriptions.push({
+    dispose: () => {
+      if (client) {
+        return client.stop();
+      }
+      return undefined;
+    },
+  });
 }
 
 function deactivate() {

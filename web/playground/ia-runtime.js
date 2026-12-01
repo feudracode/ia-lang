@@ -3,6 +3,58 @@
 
 const textDecoder = new TextDecoder("utf-8");
 const textEncoder = new TextEncoder();
+const f64ConvBuf = new ArrayBuffer(8);
+const f64ConvView = new DataView(f64ConvBuf);
+
+function f64ToI64Bits(num) {
+  f64ConvView.setFloat64(0, num, true);
+  return f64ConvView.getBigInt64(0, true);
+}
+
+function encodeEventArg(inst, rawArg, fieldTy) {
+  if (typeof fieldTy !== "string") return 0n;
+  const trimmed = rawArg.trim();
+  switch (fieldTy) {
+    case "i64":
+      return /^-?\d+$/.test(trimmed) ? BigInt.asIntN(64, BigInt(trimmed)) : 0n;
+    case "u64":
+      return /^\d+$/.test(trimmed) ? BigInt.asIntN(64, BigInt(trimmed)) : 0n;
+    case "f64": {
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? f64ToI64Bits(n) : 0n;
+    }
+    case "bool": {
+      const lower = trimmed.toLowerCase();
+      return lower === "true" || lower === "1" ? 1n : 0n;
+    }
+    case "str":
+    case "Html":
+      return writeIaStr(inst, rawArg);
+    default:
+      return 0n;
+  }
+}
+
+function splitEventArgs(rawArg, count) {
+  if (count <= 1) return [rawArg];
+  const parts = [];
+  let start = 0;
+  for (let i = 0; i < count - 1; i++) {
+    const idx = rawArg.indexOf(",", start);
+    if (idx === -1) {
+      parts.push(rawArg.slice(start));
+      start = rawArg.length;
+      break;
+    }
+    parts.push(rawArg.slice(start, idx));
+    start = idx + 1;
+  }
+  if (parts.length < count) {
+    parts.push(rawArg.slice(start));
+  }
+  while (parts.length < count) parts.push("");
+  return parts;
+}
 
 export function formatF64Canonical(v) {
   if (Number.isFinite(v) && Math.trunc(v) === v) {
@@ -178,7 +230,7 @@ function readStruct(memory, structPtr, structName, meta) {
   return out;
 }
 
-function writeTypedValue(instance, slotAddr, snap, ty, meta) {
+function writeTypedValue(instance, slotAddr, snap, ty, meta, existingSlotValid = false) {
   if (!snap) return false;
   const alloc = instance.exports.__ia_mvu_alloc;
   if (typeof ty === "string") {
@@ -209,10 +261,35 @@ function writeTypedValue(instance, slotAddr, snap, ty, meta) {
 
   if (ty && ty.struct && snap.kind === "struct") {
     const fieldsMeta = (meta.structs && meta.structs[ty.struct]) || [];
+    if (existingSlotValid) {
+      const existingPtr = Number(
+        new DataView(instance.exports.memory.buffer).getBigInt64(slotAddr, true)
+      );
+      if (existingPtr > 0) {
+        let anyHydrated = fieldsMeta.length === 0;
+        for (const f of fieldsMeta) {
+          if (snap.fields && Object.prototype.hasOwnProperty.call(snap.fields, f.name)) {
+            if (
+              writeTypedValue(instance, existingPtr + f.offset, snap.fields[f.name], f.type, meta, true)
+            ) {
+              anyHydrated = true;
+            }
+          }
+        }
+        return anyHydrated;
+      }
+    }
+    // Allocating a brand-new struct (no fresh init() defaults): require ALL fields to hydrate cleanly
+    // so we never commit uninitialized null pointers for newly added/changed fields.
+    for (const f of fieldsMeta) {
+      if (!snap.fields || !Object.prototype.hasOwnProperty.call(snap.fields, f.name)) {
+        return false;
+      }
+    }
     const ptr = Number(alloc(BigInt(Math.max(1, fieldsMeta.length) * 8)));
     for (const f of fieldsMeta) {
-      if (snap.fields && Object.prototype.hasOwnProperty.call(snap.fields, f.name)) {
-        writeTypedValue(instance, ptr + f.offset, snap.fields[f.name], f.type, meta);
+      if (!writeTypedValue(instance, ptr + f.offset, snap.fields[f.name], f.type, meta, false)) {
+        return false;
       }
     }
     new DataView(instance.exports.memory.buffer).setBigInt64(slotAddr, BigInt(ptr), true);
@@ -222,11 +299,15 @@ function writeTypedValue(instance, slotAddr, snap, ty, meta) {
   if (ty && ty.enum && snap.kind === "enum") {
     const variants = (meta.enums && meta.enums[ty.enum]) || [];
     const variant = variants.find((v) => v.name === snap.variant);
-    if (!variant || variant.fields.length !== snap.args.length) return false;
+    if (!variant || !Array.isArray(snap.args) || variant.fields.length !== snap.args.length) {
+      return false;
+    }
     const ptr = Number(alloc(BigInt((variant.fields.length + 1) * 8)));
     new DataView(instance.exports.memory.buffer).setBigInt64(ptr, BigInt(variant.tag), true);
     for (let i = 0; i < variant.fields.length; i++) {
-      writeTypedValue(instance, ptr + (i + 1) * 8, snap.args[i], variant.fields[i], meta);
+      if (!writeTypedValue(instance, ptr + (i + 1) * 8, snap.args[i], variant.fields[i], meta, false)) {
+        return false;
+      }
     }
     new DataView(instance.exports.memory.buffer).setBigInt64(slotAddr, BigInt(ptr), true);
     return true;
@@ -236,7 +317,9 @@ function writeTypedValue(instance, slotAddr, snap, ty, meta) {
     const ptr = Number(alloc(snap.some ? 16n : 8n));
     new DataView(instance.exports.memory.buffer).setBigInt64(ptr, snap.some ? 0n : 1n, true);
     if (snap.some) {
-      writeTypedValue(instance, ptr + 8, snap.value, ty.option, meta);
+      if (!writeTypedValue(instance, ptr + 8, snap.value, ty.option, meta, false)) {
+        return false;
+      }
     }
     new DataView(instance.exports.memory.buffer).setBigInt64(slotAddr, BigInt(ptr), true);
     return true;
@@ -245,7 +328,18 @@ function writeTypedValue(instance, slotAddr, snap, ty, meta) {
   if (ty && ty.result && snap.kind === "result") {
     const ptr = Number(alloc(16n));
     new DataView(instance.exports.memory.buffer).setBigInt64(ptr, snap.ok ? 0n : 1n, true);
-    writeTypedValue(instance, ptr + 8, snap.value, snap.ok ? ty.result[0] : ty.result[1], meta);
+    if (
+      !writeTypedValue(
+        instance,
+        ptr + 8,
+        snap.value,
+        snap.ok ? ty.result[0] : ty.result[1],
+        meta,
+        false
+      )
+    ) {
+      return false;
+    }
     new DataView(instance.exports.memory.buffer).setBigInt64(slotAddr, BigInt(ptr), true);
     return true;
   }
@@ -260,7 +354,9 @@ function writeTypedValue(instance, slotAddr, snap, ty, meta) {
     view.setBigInt64(hdr + 8, BigInt(cap), true);
     view.setBigInt64(hdr + 16, BigInt(data), true);
     for (let i = 0; i < len; i++) {
-      writeTypedValue(instance, data + i * 8, snap.items[i], ty.list, meta);
+      if (!writeTypedValue(instance, data + i * 8, snap.items[i], ty.list, meta, false)) {
+        return false;
+      }
     }
     new DataView(instance.exports.memory.buffer).setBigInt64(slotAddr, BigInt(hdr), true);
     return true;
@@ -344,7 +440,8 @@ export function hydrateMvuState(instance, freshStatePtr, snapshot, meta) {
           Number(freshStatePtr) + f.offset,
           snapshot.fields[f.name],
           f.type,
-          meta
+          meta,
+          true
         )
       ) {
         hydrated++;
@@ -358,16 +455,17 @@ export function hydrateMvuState(instance, freshStatePtr, snapshot, meta) {
  * High-level interactive MVU controller supporting <20ms hot reload with state preservation.
  */
 export class MvuHost {
-  constructor(mountEl, onStateChange) {
+  constructor(mountEl, onStateChange, onError) {
     this.mountEl = mountEl;
     this.onStateChange = onStateChange || (() => {});
+    this.onError = onError || (() => {});
     this.runtime = null;
     this.meta = null;
     this.statePtr = 0n;
     this.lastSnapshot = null;
 
     this.mountEl.addEventListener("click", (ev) => {
-      const target = ev.target.closest("[data-ia-click]");
+      const target = ev.target && ev.target.closest ? ev.target.closest("[data-ia-click]") : null;
       if (!target || !this.runtime) return;
       const action = target.getAttribute("data-ia-click");
       if (!action) return;
@@ -383,6 +481,8 @@ export class MvuHost {
         this.statePtr,
         this.meta
       );
+    } else if (!preserveState) {
+      this.lastSnapshot = null;
     }
 
     const rt = await instantiateIaWasm(wasmBytes);
@@ -393,7 +493,15 @@ export class MvuHost {
 
     const metaPtr = exports.__ia_mvu_meta();
     const meta = JSON.parse(readIaStr(exports.memory, metaPtr));
-    const statePtr = exports.__ia_mvu_init();
+
+    let statePtr;
+    rt.resetOutput();
+    try {
+      statePtr = exports.__ia_mvu_init();
+    } catch (err) {
+      const trapMsg = rt.getOutput().trap || (err && err.message) || String(err);
+      throw new Error(`init() trapped: ${trapMsg}`);
+    }
 
     let preservedFields = 0;
     if (preserveState && this.lastSnapshot && meta.hot_reload) {
@@ -411,27 +519,81 @@ export class MvuHost {
   dispatch(actionStr) {
     if (!this.runtime) return;
     const inst = this.runtime.instance;
-    const colonIdx = actionStr.indexOf(":");
-    let actionName = actionStr;
-    let argVal = 0n;
-    if (colonIdx !== -1) {
-      actionName = actionStr.slice(0, colonIdx);
-      const rawArg = actionStr.slice(colonIdx + 1);
-      if (/^-?\d+$/.test(rawArg)) {
-        argVal = BigInt(rawArg);
+    const exports = inst.exports;
+    const evTy = this.meta && this.meta.event_type;
+    this.runtime.resetOutput();
+
+    let nextState = this.statePtr;
+    try {
+      if (evTy === "str" || evTy === "Html") {
+        // String events receive the complete action string untouched (colons preserved!).
+        const actPtr = writeIaStr(inst, actionStr);
+        nextState = exports.__ia_mvu_dispatch(this.statePtr, actPtr, 0n);
+      } else if (evTy && evTy.enum) {
+        const colonIdx = actionStr.indexOf(":");
+        const variantName = colonIdx === -1 ? actionStr : actionStr.slice(0, colonIdx);
+        const rawArg = colonIdx === -1 ? "" : actionStr.slice(colonIdx + 1);
+        const variants = (this.meta.enums && this.meta.enums[evTy.enum]) || [];
+        const variant = variants.find((v) => v.name === variantName);
+
+        if (!variant) {
+          return;
+        }
+        if (variant.fields.length === 0) {
+          const actPtr = writeIaStr(inst, variantName);
+          nextState = exports.__ia_mvu_dispatch(this.statePtr, actPtr, 0n);
+        } else if (variant.fields.length === 1) {
+          const argVal = encodeEventArg(inst, rawArg, variant.fields[0]);
+          const actPtr = writeIaStr(inst, variantName);
+          nextState = exports.__ia_mvu_dispatch(this.statePtr, actPtr, argVal);
+        } else if (typeof exports.__ia_mvu_update === "function") {
+          const parts = splitEventArgs(rawArg, variant.fields.length);
+          const evPtr = Number(exports.__ia_mvu_alloc(BigInt((variant.fields.length + 1) * 8)));
+          new DataView(exports.memory.buffer).setBigInt64(evPtr, BigInt(variant.tag), true);
+          for (let i = 0; i < variant.fields.length; i++) {
+            const encoded = encodeEventArg(inst, parts[i], variant.fields[i]);
+            new DataView(exports.memory.buffer).setBigInt64(evPtr + (i + 1) * 8, encoded, true);
+          }
+          nextState = exports.__ia_mvu_update(this.statePtr, BigInt(evPtr));
+        } else {
+          const argVal = encodeEventArg(inst, rawArg, variant.fields[0]);
+          const actPtr = writeIaStr(inst, variantName);
+          nextState = exports.__ia_mvu_dispatch(this.statePtr, actPtr, argVal);
+        }
+      } else if (typeof exports.__ia_mvu_update === "function" && typeof evTy === "string") {
+        if (evTy === "f64") {
+          const n = Number(actionStr.trim());
+          nextState = exports.__ia_mvu_update(this.statePtr, Number.isFinite(n) ? n : 0.0);
+        } else {
+          const argVal = encodeEventArg(inst, actionStr, evTy);
+          nextState = exports.__ia_mvu_update(this.statePtr, argVal);
+        }
       } else {
-        argVal = writeIaStr(inst, rawArg);
+        const actPtr = writeIaStr(inst, actionStr);
+        nextState = exports.__ia_mvu_dispatch(this.statePtr, actPtr, 0n);
       }
+    } catch (err) {
+      const trapMsg = this.runtime.getOutput().trap || (err && err.message) || String(err);
+      this.onError(`update() trapped: ${trapMsg}`);
+      return;
     }
-    const actPtr = writeIaStr(inst, actionName);
-    this.statePtr = inst.exports.__ia_mvu_dispatch(this.statePtr, actPtr, argVal);
+
+    this.statePtr = nextState;
     this.render();
   }
 
   render() {
     if (!this.runtime) return;
     const inst = this.runtime.instance;
-    const htmlPtr = inst.exports.__ia_mvu_view(this.statePtr);
+    this.runtime.resetOutput();
+    let htmlPtr;
+    try {
+      htmlPtr = inst.exports.__ia_mvu_view(this.statePtr);
+    } catch (err) {
+      const trapMsg = this.runtime.getOutput().trap || (err && err.message) || String(err);
+      this.onError(`view() trapped: ${trapMsg}`);
+      return;
+    }
     const html = readIaStr(inst.exports.memory, htmlPtr);
     this.mountEl.innerHTML = html;
 

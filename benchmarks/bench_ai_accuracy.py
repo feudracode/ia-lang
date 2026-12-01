@@ -454,6 +454,34 @@ def call_llm_openai(model: str, system_prompt: str, messages: list[dict]) -> str
     return data["choices"][0]["message"]["content"]
 
 
+def call_llm_anthropic(model: str, system_prompt: str, messages: list[dict]) -> str:
+    api_key = os.environ.get("ANTHROPIC_API_KEY")
+    if not api_key:
+        raise RuntimeError("ANTHROPIC_API_KEY environment variable is required for --provider anthropic")
+    body = json.dumps(
+        {
+            "model": model,
+            "max_tokens": 2048,
+            "temperature": 0.0,
+            "system": system_prompt,
+            "messages": messages,
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=body,
+        headers={
+            "x-api-key": api_key,
+            "anthropic-version": "2023-06-01",
+            "Content-Type": "application/json",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    parts = [b["text"] for b in data.get("content", []) if b.get("type") == "text"]
+    return "\n".join(parts)
+
+
 def extract_code_block(text: str) -> str:
     lines = text.splitlines()
     in_block = False
@@ -490,8 +518,10 @@ def run_llm_mode(ia_cmd: list[str], provider: str, model: str, max_turns: int) -
                 turns_used = turn
                 if provider == "openai":
                     reply = call_llm_openai(model, system_prompt, messages)
+                elif provider == "anthropic":
+                    reply = call_llm_anthropic(model, system_prompt, messages)
                 else:
-                    raise RuntimeError(f"unsupported provider `{provider}` (supported: openai)")
+                    raise RuntimeError(f"unsupported provider `{provider}` (supported: openai, anthropic)")
                 code = extract_code_block(reply)
                 f = tmp / f"{task['id']}.ia"
                 f.write_text(code, encoding="utf-8")
@@ -517,7 +547,7 @@ def run_llm_mode(ia_cmd: list[str], provider: str, model: str, max_turns: int) -
                     oneshot += 1
             rows.append({"id": task["id"], "passed": passed, "turns": turns_used})
 
-    return {
+    report = {
         "mode": "llm",
         "provider": provider,
         "model": model,
@@ -526,6 +556,11 @@ def run_llm_mode(ia_cmd: list[str], provider: str, model: str, max_turns: int) -
         "repaired_rate_pct": round(100.0 * repaired / len(TASKS), 1),
         "tasks": rows,
     }
+    print(
+        f"LLM Eval ({provider}/{model}): 1-shot = {report['oneshot_rate_pct']}% ({oneshot}/{len(TASKS)}), "
+        f"after <= {max_turns} self-repair turns = {report['repaired_rate_pct']}% ({repaired}/{len(TASKS)})"
+    )
+    return report
 
 
 def main() -> int:

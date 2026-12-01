@@ -7,6 +7,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   instantiateIaWasm,
+  MvuHost,
   readIaStr,
   writeIaStr,
   snapshotMvuState,
@@ -132,6 +133,116 @@ const reloadMs = performance.now() - tReload;
 assert.equal(hydrated, 3, "count, step, title should hydrate while badge keeps init() default");
 const htmlV2 = readIaStr(rtV2.instance.exports.memory, rtV2.instance.exports.__ia_mvu_view(freshV2));
 assert.equal(htmlV2, "<div>HOT-RELOADED:4/2</div>");
+
+// 5. Nested struct schema evolution (v2 adds new str field inside nested struct — must preserve init() default, never NULL!)
+const nestedV1 = `
+@hot_reload
+pub struct State { cfg: Cfg }
+pub struct Cfg { n: i64 }
+pub fn init() -> State [pure] { State { cfg: Cfg { n: 7 } } }
+pub fn update(s: State, e: str) -> State [pure] { s }
+pub fn view(s: State) -> Html [pure] { text(i64_to_str(s.cfg.n)) }
+`;
+const nestedV2 = `
+@hot_reload
+pub struct State { cfg: Cfg }
+pub struct Cfg { n: i64, label: str }
+pub fn init() -> State [pure] { State { cfg: Cfg { n: 0, label: "DEFAULT" } } }
+pub fn update(s: State, e: str) -> State [pure] { s }
+pub fn view(s: State) -> Html [pure] { text(s.cfg.label + ":" + i64_to_str(s.cfg.n)) }
+`;
+const rn1 = await instantiateIaWasm(callCompiler("ia_compile_wasm", nestedV1).bytes);
+const mn1 = JSON.parse(readIaStr(rn1.instance.exports.memory, rn1.instance.exports.__ia_mvu_meta()));
+const snapN1 = snapshotMvuState(rn1.instance, rn1.instance.exports.__ia_mvu_init(), mn1);
+const rn2 = await instantiateIaWasm(callCompiler("ia_compile_wasm", nestedV2).bytes);
+const mn2 = JSON.parse(readIaStr(rn2.instance.exports.memory, rn2.instance.exports.__ia_mvu_meta()));
+const sn2 = rn2.instance.exports.__ia_mvu_init();
+hydrateMvuState(rn2.instance, sn2, snapN1, mn2);
+assert.equal(readIaStr(rn2.instance.exports.memory, rn2.instance.exports.__ia_mvu_view(sn2)), "DEFAULT:7");
+
+// 6. Incompatible compound field type change (`List<i64>` -> `List<str>`) must NOT commit NULL pointers
+const listV1 = `
+@hot_reload
+pub struct State { xs: List<i64> }
+pub fn init() -> State [pure] { State { xs: [1, 2] } }
+pub fn update(s: State, e: str) -> State [pure] { s }
+pub fn view(s: State) -> Html [pure] { text(i64_to_str(list_len(s.xs))) }
+`;
+const listV2 = `
+@hot_reload
+pub struct State { xs: List<str> }
+pub fn init() -> State [pure] { State { xs: ["ok"] } }
+pub fn update(s: State, e: str) -> State [pure] { s }
+pub fn view(s: State) -> Html [pure] { match list_get(s.xs, 0) { some(v) => text(v), none => text("empty") } }
+`;
+const rl1 = await instantiateIaWasm(callCompiler("ia_compile_wasm", listV1).bytes);
+const ml1 = JSON.parse(readIaStr(rl1.instance.exports.memory, rl1.instance.exports.__ia_mvu_meta()));
+const snapL1 = snapshotMvuState(rl1.instance, rl1.instance.exports.__ia_mvu_init(), ml1);
+const rl2 = await instantiateIaWasm(callCompiler("ia_compile_wasm", listV2).bytes);
+const ml2 = JSON.parse(readIaStr(rl2.instance.exports.memory, rl2.instance.exports.__ia_mvu_meta()));
+const sl2 = rl2.instance.exports.__ia_mvu_init();
+const hList = hydrateMvuState(rl2.instance, sl2, snapL1, ml2);
+assert.equal(hList.hydrated, 0, "type-changed List<i64>->List<str> must keep init() default");
+assert.equal(readIaStr(rl2.instance.exports.memory, rl2.instance.exports.__ia_mvu_view(sl2)), "ok");
+
+// 7. Schema-aware MvuHost.dispatch (bool, numeric str, missing arg str, f64, multi-arg enum, str with colons, contract trap)
+const richEvSrc = `
+@hot_reload
+pub struct State { out: str, total: i64 }
+pub enum Event {
+    SetName(str),
+    Toggle(bool),
+    SetRate(f64),
+    Move(i64, i64),
+    FailContract,
+}
+pub fn init() -> State [pure] { State { out: "init", total: 0 } }
+pub fn update(s: State, e: Event) -> State [pure]
+    ensures(next => next.total >= 0)
+{
+    match e {
+        Event::SetName(n) => State { out: n, total: s.total },
+        Event::Toggle(b) => State { out: bool_to_str(b), total: s.total },
+        Event::SetRate(r) => State { out: if r == 3.5 { "3.5" } else { "other" }, total: s.total },
+        Event::Move(dx, dy) => State { out: i64_to_str(dx + dy), total: s.total + dx + dy },
+        Event::FailContract => State { out: "bad", total: -1 },
+    }
+}
+pub fn view(s: State) -> Html [pure] { text(s.out) }
+`;
+let rendered = "";
+let trappedErr = null;
+const fakeMount = { addEventListener() {}, set innerHTML(v) { rendered = v; } };
+const host = new MvuHost(fakeMount, () => {}, (e) => { trappedErr = e; });
+await host.load(callCompiler("ia_compile_wasm", richEvSrc).bytes, false);
+host.dispatch("Toggle:false");
+assert.equal(rendered, "false");
+host.dispatch("Toggle:true");
+assert.equal(rendered, "true");
+host.dispatch("SetName:42");
+assert.equal(rendered, "42");
+host.dispatch("SetName");
+assert.equal(rendered, "");
+host.dispatch("SetRate:3.5");
+assert.equal(rendered, "3.5");
+host.dispatch("Move:10,25");
+assert.equal(rendered, "35");
+host.dispatch("FailContract");
+assert.ok(trappedErr && trappedErr.includes("postcondition"), `expected contract trap error, got: ${trappedErr}`);
+assert.equal(rendered, "35", "previous live UI/state must remain intact after contract trap");
+
+// String event with colons must not be split
+const strEvSrc = `
+@hot_reload
+pub struct State { last: str }
+pub fn init() -> State [pure] { State { last: "" } }
+pub fn update(s: State, e: str) -> State [pure] { State { last: e } }
+pub fn view(s: State) -> Html [pure] { text(s.last) }
+`;
+const hostStr = new MvuHost(fakeMount);
+await hostStr.load(callCompiler("ia_compile_wasm", strEvSrc).bytes, false);
+hostStr.dispatch("url:https://feudracode.github.io/ia-lang/");
+assert.equal(rendered, "url:https://feudracode.github.io/ia-lang/");
 
 console.log(
   `PASS: Browser Playground WASM (${(compilerBytes.length / 1024).toFixed(1)} KiB) verified end-to-end! ` +

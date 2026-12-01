@@ -36,7 +36,10 @@ impl LspServer {
         let checked = ia_typeck::check(&parsed.program, &text, uri);
         diags.extend(checked.diagnostics);
 
-        let lsp_diags: Vec<Value> = diags.iter().map(diagnostic_to_lsp).collect();
+        let lsp_diags: Vec<Value> = diags
+            .iter()
+            .map(|d| diagnostic_to_lsp(d, &text))
+            .collect();
         self.docs.insert(
             uri.to_string(),
             DocState {
@@ -69,7 +72,11 @@ impl LspServer {
                     "id": id.unwrap_or(Value::Null),
                     "result": {
                         "capabilities": {
-                            "textDocumentSync": 1,
+                            "textDocumentSync": {
+                                "openClose": true,
+                                "change": 1,
+                                "save": { "includeText": true }
+                            },
                             "hoverProvider": true,
                             "completionProvider": {
                                 "triggerCharacters": [".", ":", "@"]
@@ -401,20 +408,20 @@ impl LspServer {
             .and_then(Value::as_u64)
             .unwrap_or(usize::MAX as u64) as usize;
 
-        let lines: Vec<&str> = doc.text.lines().collect();
         let mut actions = Vec::new();
         for d in &doc.diagnostics {
-            let d_line = d.span.line.saturating_sub(1);
-            if d_line < req_start_line || d_line > req_end_line {
+            let d_start = d.span.line.saturating_sub(1);
+            let d_end = d.span.end_line.saturating_sub(1).max(d_start);
+            if d_end < req_start_line || d_start > req_end_line {
                 continue;
             }
             for patch in &d.suggested_patches {
                 let p_line = patch.line.saturating_sub(1);
-                let line_len = lines.get(p_line).map(|l| l.len()).unwrap_or(0);
+                let line_len = line_utf16_len(&doc.text, p_line);
                 actions.push(json!({
                     "title": format!("IA Quick Fix [{}]: {}", d.code, patch.description),
                     "kind": "quickfix",
-                    "diagnostics": [diagnostic_to_lsp(d)],
+                    "diagnostics": [diagnostic_to_lsp(d, &doc.text)],
                     "isPreferred": true,
                     "edit": {
                         "changes": {
@@ -450,12 +457,11 @@ impl LspServer {
             return vec![];
         }
         let formatted = format_program(&doc.program);
-        let line_count = doc.text.lines().count();
-        let last_col = doc.text.lines().last().map(|l| l.len()).unwrap_or(0);
+        let (end_line, end_col) = doc_end_position(&doc.text);
         vec![json!({
             "range": {
                 "start": { "line": 0, "character": 0 },
-                "end": { "line": line_count, "character": last_col }
+                "end": { "line": end_line, "character": end_col }
             },
             "newText": formatted
         })]
@@ -475,32 +481,32 @@ impl LspServer {
                     "name": f.name,
                     "detail": f.effects.to_string(),
                     "kind": 12, // Function
-                    "range": span_to_lsp_range(f.span),
-                    "selectionRange": span_to_lsp_range(f.sig_span),
+                    "range": span_to_lsp_range(f.span, &doc.text),
+                    "selectionRange": span_to_lsp_range(f.sig_span, &doc.text),
                 })),
                 Item::Struct(s) => syms.push(json!({
                     "name": s.name,
                     "kind": 23, // Struct
-                    "range": span_to_lsp_range(s.span),
-                    "selectionRange": span_to_lsp_range(s.span),
+                    "range": span_to_lsp_range(s.span, &doc.text),
+                    "selectionRange": span_to_lsp_range(s.span, &doc.text),
                 })),
                 Item::Enum(e) => syms.push(json!({
                     "name": e.name,
                     "kind": 10, // Enum
-                    "range": span_to_lsp_range(e.span),
-                    "selectionRange": span_to_lsp_range(e.span),
+                    "range": span_to_lsp_range(e.span, &doc.text),
+                    "selectionRange": span_to_lsp_range(e.span, &doc.text),
                 })),
                 Item::TypeAlias(t) => syms.push(json!({
                     "name": t.name,
                     "kind": 26, // TypeParameter
-                    "range": span_to_lsp_range(t.span),
-                    "selectionRange": span_to_lsp_range(t.span),
+                    "range": span_to_lsp_range(t.span, &doc.text),
+                    "selectionRange": span_to_lsp_range(t.span, &doc.text),
                 })),
                 Item::Test(t) => syms.push(json!({
                     "name": format!("test \"{}\"", t.name),
                     "kind": 12,
-                    "range": span_to_lsp_range(t.span),
-                    "selectionRange": span_to_lsp_range(t.span),
+                    "range": span_to_lsp_range(t.span, &doc.text),
+                    "selectionRange": span_to_lsp_range(t.span, &doc.text),
                 })),
                 Item::Use(_) => {}
             }
@@ -526,7 +532,7 @@ impl LspServer {
             if let Some(sp) = span {
                 return Some(json!({
                     "uri": uri,
-                    "range": span_to_lsp_range(sp)
+                    "range": span_to_lsp_range(sp, &doc.text)
                 }));
             }
         }
@@ -534,14 +540,48 @@ impl LspServer {
     }
 }
 
-fn span_to_lsp_range(span: Span) -> Value {
+fn char_col_to_utf16(text: &str, line_0: usize, col_1: usize) -> usize {
+    let Some(line_str) = text.split('\n').nth(line_0) else {
+        return col_1.saturating_sub(1);
+    };
+    let line_str = line_str.strip_suffix('\r').unwrap_or(line_str);
+    line_str
+        .chars()
+        .take(col_1.saturating_sub(1))
+        .map(char::len_utf16)
+        .sum()
+}
+
+fn line_utf16_len(text: &str, line_0: usize) -> usize {
+    text.split('\n')
+        .nth(line_0)
+        .map(|l| l.strip_suffix('\r').unwrap_or(l).encode_utf16().count())
+        .unwrap_or(0)
+}
+
+fn doc_end_position(text: &str) -> (usize, usize) {
+    let mut line = 0usize;
+    let mut col_utf16 = 0usize;
+    for ch in text.chars() {
+        if ch == '\n' {
+            line += 1;
+            col_utf16 = 0;
+        } else if ch != '\r' {
+            col_utf16 += ch.len_utf16();
+        }
+    }
+    (line, col_utf16)
+}
+
+fn span_to_lsp_range(span: Span, text: &str) -> Value {
     let start_line = span.line.saturating_sub(1);
-    let start_col = span.col.saturating_sub(1);
+    let start_col = char_col_to_utf16(text, start_line, span.col);
     let end_line = span.end_line.saturating_sub(1).max(start_line);
-    let end_col = if span.end_line == span.line {
-        span.end_col.saturating_sub(1).max(start_col + 1)
+    let raw_end_col = char_col_to_utf16(text, end_line, span.end_col);
+    let end_col = if end_line == start_line {
+        raw_end_col.max(start_col + 1)
     } else {
-        span.end_col.saturating_sub(1)
+        raw_end_col
     };
     json!({
         "start": { "line": start_line, "character": start_col },
@@ -549,13 +589,13 @@ fn span_to_lsp_range(span: Span) -> Value {
     })
 }
 
-fn diagnostic_to_lsp(d: &Diagnostic) -> Value {
+fn diagnostic_to_lsp(d: &Diagnostic, text: &str) -> Value {
     let sev = match d.severity {
         Severity::Error => 1,
         Severity::Warning => 2,
     };
     json!({
-        "range": span_to_lsp_range(d.span),
+        "range": span_to_lsp_range(d.span, text),
         "severity": sev,
         "code": d.code,
         "source": "ia",
@@ -563,16 +603,29 @@ fn diagnostic_to_lsp(d: &Diagnostic) -> Value {
     })
 }
 
-fn word_at_position(text: &str, line: usize, character: usize) -> Option<String> {
-    let line_str = text.lines().nth(line)?;
+fn word_at_position(text: &str, line: usize, character_utf16: usize) -> Option<String> {
+    let raw_line = text.split('\n').nth(line)?;
+    let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
     let chars: Vec<char> = line_str.chars().collect();
     if chars.is_empty() {
         return None;
     }
-    let idx = character.min(chars.len().saturating_sub(1));
+    let mut utf16 = 0usize;
+    let mut idx = chars.len();
+    for (i, &c) in chars.iter().enumerate() {
+        if utf16 >= character_utf16 {
+            idx = i;
+            break;
+        }
+        utf16 += c.len_utf16();
+    }
     let is_ident = |c: char| c.is_ascii_alphanumeric() || c == '_';
-    if !is_ident(chars[idx]) {
-        return None;
+    if idx == chars.len() || !is_ident(chars[idx]) {
+        if idx > 0 && is_ident(chars[idx - 1]) {
+            idx -= 1;
+        } else {
+            return None;
+        }
     }
     let mut start = idx;
     while start > 0 && is_ident(chars[start - 1]) {
@@ -646,6 +699,7 @@ const BUILTIN_DOCS: &[(&str, &str, &str)] = &[
 
 pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {
     let mut content_length: Option<usize> = None;
+    let mut saw_header = false;
     loop {
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
@@ -653,8 +707,12 @@ pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>>
             return Ok(None);
         }
         if line == "\r\n" || line == "\n" {
-            break;
+            if saw_header {
+                break;
+            }
+            continue;
         }
+        saw_header = true;
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("content-length") {
                 content_length = v.trim().parse::<usize>().ok();
@@ -786,12 +844,70 @@ mod tests {
         }));
         assert!(!fmt[0]["result"].as_array().unwrap().is_empty());
 
-        // 6. Content-Length framing round-trip test
-        let mut wire = Vec::new();
+        // 6. Content-Length framing round-trip test (including leading blank lines)
+        let mut wire = b"\r\n\r\n".to_vec();
         let req = json!({"jsonrpc": "2.0", "id": 9, "method": "shutdown"});
         write_lsp_message(&mut wire, &req).unwrap();
         let mut cursor = BufReader::new(wire.as_slice());
         let decoded = read_lsp_message(&mut cursor).unwrap().unwrap();
         assert_eq!(decoded, req);
+    }
+
+    #[test]
+    fn lsp_handles_unicode_utf16_offsets_and_exact_formatting_eof_range() {
+        let mut srv = LspServer::new();
+        let uri = "file:///unicode.ia";
+        // No trailing newline; contains em-dash (3 UTF-8 bytes, 1 UTF-16 unit) and rocket emoji (4 UTF-8 bytes, 2 UTF-16 units)
+        let src = "fn greet(x: str) -> str [pure] {\n    let s = \"🚀 — \" + x\n    println(s)\n    s\n}";
+        let (diags, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": { "uri": uri, "languageId": "ia", "version": 1, "text": src }
+            }
+        }));
+        assert_eq!(diags[0]["params"]["diagnostics"][0]["code"], "E0302");
+
+        // Formatting range end MUST be exact (line 4, character 1), NOT past EOF (line 5)
+        let (fmt, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 10, "method": "textDocument/formatting",
+            "params": { "textDocument": { "uri": uri } }
+        }));
+        let end = &fmt[0]["result"][0]["range"]["end"];
+        assert_eq!(end["line"], 4);
+        assert_eq!(end["character"], 1);
+
+        // Hover at end of identifier `greet` (right before `(`) and after emoji on line 1
+        let (hv_end, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 11, "method": "textDocument/hover",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 8 } }
+        }));
+        assert!(hv_end[0]["result"]["contents"]["value"]
+            .as_str()
+            .unwrap()
+            .contains("fn greet"));
+
+        // CodeAction UTF-16 line length on line containing non-ASCII characters (`—`)
+        let src_non_ascii_patch = "fn f() [pure] { // —\n    println(1)\n}";
+        let _ = srv.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didChange",
+            "params": {
+                "textDocument": { "uri": uri, "version": 2 },
+                "contentChanges": [{ "text": src_non_ascii_patch }]
+            }
+        }));
+        let (ca, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 12, "method": "textDocument/codeAction",
+            "params": {
+                "textDocument": { "uri": uri },
+                "range": { "start": { "line": 1, "character": 4 }, "end": { "line": 1, "character": 10 } }
+            }
+        }));
+        let edit_end_col = ca[0]["result"][0]["edit"]["changes"][uri][0]["range"]["end"]["character"]
+            .as_u64()
+            .unwrap();
+        // "fn f() [pure] { // —" is 20 UTF-16 units (22 UTF-8 bytes)
+        assert_eq!(edit_end_col, 20);
     }
 }

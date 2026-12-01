@@ -74,7 +74,7 @@
               "match": "\\b(io|fs|net)\\b"
             },
             {
-              "name": "invalid.illegal.effect.unsafe.ia",
+              "name": "storage.modifier.effect.unsafe.ia",
               "match": "\\bunsafe\\b"
             }
           ]

@@ -109,9 +109,19 @@ const DEV_INDEX_HTML: &str = r#"<!DOCTYPE html>
     const reloadLog = document.getElementById("reload-log");
     const appEl = document.getElementById("app");
 
-    const host = new MvuHost(appEl, (plainState) => {
-      stateInspector.textContent = JSON.stringify(plainState, null, 2);
-    });
+    const host = new MvuHost(
+      appEl,
+      (plainState) => {
+        stateInspector.textContent = JSON.stringify(plainState, null, 2);
+      },
+      (errMsg) => {
+        errorOverlay.style.display = "block";
+        errorJson.textContent = errMsg;
+        latencyPill.textContent = "Runtime trap";
+        latencyPill.className = "pill err";
+        logLine(`runtime trap: ${errMsg}`);
+      }
+    );
 
     function logLine(msg) {
       const ts = new Date().toLocaleTimeString();
@@ -119,28 +129,48 @@ const DEV_INDEX_HTML: &str = r#"<!DOCTYPE html>
     }
 
     async function fetchAndReload(info, preserve) {
-      const t0 = performance.now();
-      const resp = await fetch(`/app.wasm?v=${info.version}`, { cache: "no-store" });
-      if (!resp.ok) return;
-      const bytes = new Uint8Array(await resp.arrayBuffer());
-      errorOverlay.style.display = "none";
+      try {
+        const t0 = performance.now();
+        const resp = await fetch(`/app.wasm?v=${info.version}`, { cache: "no-store" });
+        if (!resp.ok) return;
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        errorOverlay.style.display = "none";
 
-      if (info.has_mvu) {
-        const { preservedFields } = await host.load(bytes, preserve);
-        const swapMs = (performance.now() - t0).toFixed(2);
-        latencyPill.textContent = `v${info.version} · compile ${info.compile_ms.toFixed(2)} ms · swap ${swapMs} ms`;
-        latencyPill.className = "pill ok";
-        statePill.textContent = preservedFields > 0
-          ? `@hot_reload preserved ${preservedFields} field(s)`
-          : `@hot_reload active`;
-        logLine(`v${info.version} loaded (${bytes.length} B, compile ${info.compile_ms.toFixed(2)} ms, preserved ${preservedFields} field(s))`);
-      } else {
-        const rt = await instantiateIaWasm(bytes);
-        const out = rt.callEntry("main");
-        appEl.innerHTML = `<pre>${out.stdout || "(no stdout)"}</pre>`;
-        latencyPill.textContent = `v${info.version} · compile ${info.compile_ms.toFixed(2)} ms`;
-        latencyPill.className = "pill ok";
-        logLine(`v${info.version} ran main() (${bytes.length} B)`);
+        if (info.has_mvu) {
+          const { preservedFields } = await host.load(bytes, preserve);
+          const swapMs = (performance.now() - t0).toFixed(2);
+          latencyPill.textContent = `v${info.version} · compile ${info.compile_ms.toFixed(2)} ms · swap ${swapMs} ms`;
+          latencyPill.className = "pill ok";
+          statePill.textContent = preservedFields > 0
+            ? `@hot_reload preserved ${preservedFields} field(s)`
+            : `@hot_reload active`;
+          logLine(`v${info.version} loaded (${bytes.length} B, compile ${info.compile_ms.toFixed(2)} ms, preserved ${preservedFields} field(s))`);
+        } else {
+          const rt = await instantiateIaWasm(bytes);
+          const out = rt.callEntry("main");
+          appEl.textContent = "";
+          const pre = document.createElement("pre");
+          pre.textContent = out.stdout || "(no stdout)";
+          appEl.appendChild(pre);
+          if (out.trap) {
+            errorOverlay.style.display = "block";
+            errorJson.textContent = `main() trapped: ${out.trap}`;
+            latencyPill.textContent = `v${info.version} · runtime trap`;
+            latencyPill.className = "pill err";
+            logLine(`v${info.version} main() trapped: ${out.trap}`);
+          } else {
+            latencyPill.textContent = `v${info.version} · compile ${info.compile_ms.toFixed(2)} ms`;
+            latencyPill.className = "pill ok";
+            logLine(`v${info.version} ran main() (${bytes.length} B)`);
+          }
+        }
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        errorOverlay.style.display = "block";
+        errorJson.textContent = msg;
+        latencyPill.textContent = "Reload error";
+        latencyPill.className = "pill err";
+        logLine(`reload error: ${msg}`);
       }
     }
 
@@ -155,7 +185,7 @@ const DEV_INDEX_HTML: &str = r#"<!DOCTYPE html>
         latencyPill.className = "pill err";
       }
 
-      const es = new EventSource("/events");
+      const es = new EventSource(`/events?since=${st.version}`);
       es.addEventListener("reload", async (ev) => {
         const info = JSON.parse(ev.data);
         await fetchAndReload(info, true);
@@ -396,7 +426,7 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<SharedDevState>) -> std:
         .split_whitespace()
         .nth(1)
         .unwrap_or("/");
-    let path = raw_path.split('?').next().unwrap_or("/");
+    let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
 
     match path {
         "/" | "/index.html" => {
@@ -451,20 +481,30 @@ fn handle_connection(mut stream: TcpStream, shared: Arc<SharedDevState>) -> std:
             )?;
             stream.flush()?;
 
-            let mut last_seen = shared.snapshot.lock().unwrap().version;
+            let since_param: Option<u64> = query.split('&').find_map(|pair| {
+                let (k, v) = pair.split_once('=')?;
+                (k == "since").then(|| v.parse::<u64>().ok()).flatten()
+            });
+            let mut last_seen =
+                since_param.unwrap_or_else(|| shared.snapshot.lock().unwrap().version);
             while !shared.shutdown.load(Ordering::Relaxed) {
                 let snap = {
                     let mut guard = shared.snapshot.lock().unwrap();
-                    let res = shared
-                        .version_cv
-                        .wait_timeout(guard, Duration::from_secs(15))
-                        .unwrap();
-                    guard = res.0;
-                    if guard.version == last_seen {
-                        None
-                    } else {
+                    if guard.version != last_seen {
                         last_seen = guard.version;
                         Some(guard.clone())
+                    } else {
+                        let res = shared
+                            .version_cv
+                            .wait_timeout(guard, Duration::from_secs(15))
+                            .unwrap();
+                        guard = res.0;
+                        if guard.version == last_seen {
+                            None
+                        } else {
+                            last_seen = guard.version;
+                            Some(guard.clone())
+                        }
                     }
                 };
 
@@ -616,6 +656,33 @@ pub fn view(s: State) -> Html [pure] { div("", [text("v1:" + i64_to_str(s.count)
         let (_, wasm2) = http_get(handle.addr, "/app.wasm");
         assert!(wasm2.starts_with(b"\0asm"));
         assert_ne!(wasm1, wasm2, "reloaded WASM binary should reflect v2 edit");
+
+        // 3. Verify `/events?since=1` immediately delivers v2 even if client connects after the edit
+        let mut late_sse = TcpStream::connect(handle.addr).unwrap();
+        late_sse
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        write!(
+            late_sse,
+            "GET /events?since=1 HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        )
+        .unwrap();
+        let mut late_reader = BufReader::new(late_sse);
+        let mut saw_catchup = false;
+        for _ in 0..20 {
+            let mut line = String::new();
+            if late_reader.read_line(&mut line).unwrap_or(0) == 0 {
+                break;
+            }
+            if line.starts_with("data: ") && line.contains("\"version\":2") {
+                saw_catchup = true;
+                break;
+            }
+        }
+        assert!(
+            saw_catchup,
+            "expected `/events?since=1` to immediately push missed v2 reload"
+        );
 
         handle.stop();
         let _ = fs::remove_file(&tmp);

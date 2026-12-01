@@ -838,7 +838,10 @@ impl<'a> Checker<'a> {
         if !self.hot_reload_structs.is_empty() {
             for item in &program.items {
                 if let Item::Fn(f) = item {
-                    if matches!(f.name.as_str(), "init" | "update" | "view") && !f.effects.is_pure()
+                    let already_flagged = f.attrs.iter().any(|a| a.name == "hot_reload");
+                    if !already_flagged
+                        && matches!(f.name.as_str(), "init" | "update" | "view")
+                        && !f.effects.is_pure()
                     {
                         self.diagnostics.push(
                             Diagnostic::error(

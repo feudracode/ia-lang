@@ -1004,4 +1004,128 @@ fn update(s: State, ev: str) -> State [io] {
         diags2.iter().any(|d| d.code == "E0304"),
         "expected E0304 for impure MVU update, got {diags2:#?}"
     );
+
+    // 3. No duplicate E0304 when @hot_reload appears on BOTH struct and MVU function
+    let dup_mvu = r#"
+@hot_reload
+struct State { count: i64 }
+
+@hot_reload
+fn update(s: State, ev: str) -> State [io] {
+    println(ev)
+    s
+}
+"#;
+    let (_, _, diags3) = check_source(dup_mvu);
+    let e0304_count = diags3.iter().filter(|d| d.code == "E0304").count();
+    assert_eq!(
+        e0304_count, 1,
+        "expected exactly one E0304 diagnostic, got {diags3:#?}"
+    );
+}
+
+#[test]
+fn parity_mvu_f64_multi_arg_events_and_html_fuzzer() {
+    let src = r#"
+@hot_reload
+pub struct State {
+    score: i64,
+    rate: f64,
+}
+
+pub enum Event {
+    SetRate(f64),
+    Move(i64, i64),
+}
+
+pub fn init() -> State [pure] {
+    State { score: 0, rate: 1.0 }
+}
+
+pub fn update(s: State, ev: Event) -> State [pure] {
+    match ev {
+        Event::SetRate(r) => State { score: s.score, rate: r },
+        Event::Move(dx, dy) => State { score: s.score + dx + dy, rate: s.rate },
+    }
+}
+
+pub fn view(s: State) -> Html [pure] {
+    text(i64_to_str(s.score))
+}
+
+pub fn wrap_html(content: Html) -> Html [pure]
+    ensures(out => str_len(html_to_str(out)) >= str_len(html_to_str(content)) + 11)
+{
+    div("", [content])
+}
+"#;
+    let (prog, checked, diags) = check_source(src);
+    assert!(diags.is_empty(), "diags: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+
+    // 1. Contract fuzzer exercises `wrap_html(content: Html)` on BOTH backends
+    let frep = ia_runtime::fuzz::fuzz_contracts(
+        &prog,
+        &checked,
+        &ir,
+        &ia_runtime::fuzz::FuzzConfig {
+            cases_per_fn: 16,
+            seed: 7,
+            target: ia_runtime::fuzz::FuzzTarget::Both,
+        },
+    )
+    .expect("fuzz Html parameter");
+    assert!(frep.ok, "Html fuzz failed: {frep:#?}");
+    assert_eq!(frep.functions_fuzzed, 1);
+
+    // 2. Verify WASM __ia_mvu_dispatch preserves f64 IEEE-754 bits and __ia_mvu_update handles multi-arg Event::Move
+    let wasm_bytes = ia_codegen_wasm::compile_wasm(&ir).expect("compile wasm");
+    let engine = wasmtime::Engine::default();
+    let module = wasmtime::Module::new(&engine, &wasm_bytes).expect("module");
+    let mut linker = wasmtime::Linker::<()>::new(&engine);
+    linker.func_wrap("env", "print_i64", |_: i64| {}).unwrap();
+    linker.func_wrap("env", "print_u64", |_: i64| {}).unwrap();
+    linker.func_wrap("env", "print_f64", |_: f64| {}).unwrap();
+    linker.func_wrap("env", "print_bool", |_: i64| {}).unwrap();
+    linker.func_wrap("env", "print_str", |_: i64| {}).unwrap();
+    linker.func_wrap("env", "print_newline", || {}).unwrap();
+    linker.func_wrap("env", "trap", |_: i64| {}).unwrap();
+
+    let mut store = wasmtime::Store::new(&engine, ());
+    let inst = linker.instantiate(&mut store, &module).unwrap();
+    let mem = inst.get_memory(&mut store, "memory").unwrap();
+    let f_init = inst.get_typed_func::<(), i64>(&mut store, "__ia_mvu_init").unwrap();
+    let f_disp = inst.get_typed_func::<(i64, i64, i64), i64>(&mut store, "__ia_mvu_dispatch").unwrap();
+    let f_upd = inst.get_typed_func::<(i64, i64), i64>(&mut store, "__ia_mvu_update").unwrap();
+    let f_alloc = inst.get_typed_func::<i64, i64>(&mut store, "__ia_mvu_alloc").unwrap();
+    let f_alloc_str = inst.get_typed_func::<i64, i64>(&mut store, "__ia_mvu_alloc_str").unwrap();
+
+    let s0 = f_init.call(&mut store, ()).unwrap();
+    let act_name = "SetRate";
+    let act_ptr = f_alloc_str.call(&mut store, act_name.len() as i64).unwrap();
+    mem.data_mut(&mut store)[act_ptr as usize + 8..act_ptr as usize + 8 + act_name.len()]
+        .copy_from_slice(act_name.as_bytes());
+    let s1 = f_disp
+        .call(&mut store, (s0, act_ptr, 3.5_f64.to_bits() as i64))
+        .unwrap();
+    let rate_bits = u64::from_le_bytes(
+        mem.data(&store)[s1 as usize + 8..s1 as usize + 16]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(f64::from_bits(rate_bits), 3.5);
+
+    // Construct Event::Move(10, 25) -> tag=1, field0=10, field1=25
+    let ev_ptr = f_alloc.call(&mut store, 24).unwrap();
+    let base = ev_ptr as usize;
+    mem.data_mut(&mut store)[base..base + 8].copy_from_slice(&1_i64.to_le_bytes());
+    mem.data_mut(&mut store)[base + 8..base + 16].copy_from_slice(&10_i64.to_le_bytes());
+    mem.data_mut(&mut store)[base + 16..base + 24].copy_from_slice(&25_i64.to_le_bytes());
+    let s2 = f_upd.call(&mut store, (s1, ev_ptr)).unwrap();
+    let score = i64::from_le_bytes(
+        mem.data(&store)[s2 as usize..s2 as usize + 8]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(score, 35);
 }

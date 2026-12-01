@@ -69,16 +69,15 @@ fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, Framin
         }
     }
 
-    // Support both LSP-style `Content-Length:` headers and standard MCP newline-delimited JSON
-    if first_line
-        .to_ascii_lowercase()
-        .starts_with("content-length:")
-    {
-        let len_str = first_line
-            .split_once(':')
-            .map(|(_, v)| v.trim())
-            .unwrap_or("0");
-        let len: usize = len_str.parse().unwrap_or(0);
+    // Support both LSP-style HTTP headers (`Content-Length:` / `Content-Type:`) and standard MCP newline-delimited JSON
+    let trimmed = first_line.trim_start();
+    if !trimmed.starts_with('{') && !trimmed.starts_with('[') && trimmed.contains(':') {
+        let mut content_length: Option<usize> = None;
+        if let Some((k, v)) = first_line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse::<usize>().ok();
+            }
+        }
         // Drain remaining headers until blank line
         loop {
             let mut h = String::new();
@@ -86,6 +85,15 @@ fn read_message<R: BufRead>(reader: &mut R) -> io::Result<Option<(String, Framin
             if n == 0 || h == "\r\n" || h == "\n" {
                 break;
             }
+            if let Some((k, v)) = h.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = v.trim().parse::<usize>().ok();
+                }
+            }
+        }
+        let len = content_length.unwrap_or(0);
+        if len == 0 {
+            return Ok(None);
         }
         let mut buf = vec![0u8; len];
         reader.read_exact(&mut buf)?;
@@ -114,11 +122,10 @@ pub fn handle_jsonrpc_request(req: &Value) -> Option<Value> {
     let method = req.get("method").and_then(Value::as_str).unwrap_or("");
     let id = req.get("id").cloned();
 
-    // JSON-RPC notifications have no `id` and must not emit a response
-    if id.is_none() && method.starts_with("notifications/") {
+    // Per JSON-RPC 2.0, any request omitting `id` is a notification and must not receive a response.
+    let Some(id) = id else {
         return None;
-    }
-    let id = id.unwrap_or(Value::Null);
+    };
 
     match method {
         "initialize" => {
@@ -241,13 +248,13 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "ia_run",
-            "description": "Compile and execute `main()` of an IA (.ia) program on WebAssembly (wasmtime) or Cranelift Native JIT, returning captured stdout and any runtime trap.",
+            "description": "Compile and execute `main()` of an IA (.ia) program on WebAssembly (wasmtime), Cranelift Native JIT, or both (parity check), returning captured stdout and any runtime trap.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "file": { "type": "string", "description": "Path to a .ia source file" },
                     "source": { "type": "string", "description": "Inline IA source code (alternative to file)" },
-                    "target": { "type": "string", "enum": ["wasm", "native"], "default": "wasm" }
+                    "target": { "type": "string", "enum": ["wasm", "native", "both"], "default": "wasm" }
                 }
             }
         }
@@ -280,6 +287,16 @@ fn parse_fuzz_target(s: &str) -> FuzzTarget {
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
+    if !matches!(
+        name,
+        "ia_check" | "ia_surface" | "ia_test" | "ia_fuzz" | "ia_run"
+    ) {
+        return (
+            true,
+            json!({ "ok": false, "error": format!("unknown tool `{name}`") }),
+        );
+    }
+
     let (file_name, source) = match load_source(args) {
         Ok(v) => v,
         Err(e) => return (true, json!({ "ok": false, "error": e })),
@@ -448,11 +465,19 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                     json!({ "ok": false, "error": format!("`{file_name}` defines no `main` function") }),
                 );
             }
-            let target = match args.get("target").and_then(Value::as_str).unwrap_or("wasm") {
-                "native" => Target::Native,
-                _ => Target::Wasm,
+            let target_str = args.get("target").and_then(Value::as_str).unwrap_or("wasm");
+            let run_res = match target_str {
+                "wasm" => run_module(&ir, "main", Target::Wasm),
+                "native" => run_module(&ir, "main", Target::Native),
+                "both" => run_parity(&ir, "main"),
+                other => {
+                    return (
+                        true,
+                        json!({ "ok": false, "error": format!("invalid target `{other}` (expected `wasm`, `native`, or `both`)") }),
+                    );
+                }
             };
-            match run_module(&ir, "main", target) {
+            match run_res {
                 Ok(out) => {
                     let ok = out.trap.is_none();
                     (
@@ -486,12 +511,41 @@ mod tests {
         .unwrap();
         assert_eq!(init["result"]["serverInfo"]["name"], "ia-mcp");
 
-        // Notification returns None
+        // Notification returns None (both `notifications/*` and arbitrary id-less notifications like `initialized`)
         assert!(handle_jsonrpc_request(&json!({
             "jsonrpc": "2.0",
             "method": "notifications/initialized"
         }))
         .is_none());
+        assert!(handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "method": "initialized"
+        }))
+        .is_none());
+
+        // Unknown tool with empty arguments reports `unknown tool`, not missing `file`/`source`
+        let unk = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "tools/call",
+            "params": { "name": "nonexistent_tool", "arguments": {} }
+        }))
+        .unwrap();
+        assert_eq!(unk["result"]["isError"], true);
+        assert!(unk["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown tool `nonexistent_tool`"));
+
+        // Content-Type header preceding Content-Length header parses cleanly
+        let body = r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#;
+        let framed = format!(
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let mut cursor = BufReader::new(framed.as_bytes());
+        let (msg, _) = read_message(&mut cursor).unwrap().unwrap();
+        assert_eq!(msg, body);
 
         let list = handle_jsonrpc_request(&json!({
             "jsonrpc": "2.0",
@@ -592,15 +646,26 @@ pub fn bad_abs(x: i64) -> i64 [pure]
         assert_eq!(fz_payload["ok"], false);
         assert!(fz_payload["functions"][0]["counterexample"].is_object());
 
-        // 5. ia_run
+        // 5. ia_run (native + parity `both` + invalid target rejection)
         let run = handle_jsonrpc_request(&json!({
             "jsonrpc": "2.0", "id": 6, "method": "tools/call",
-            "params": { "name": "ia_run", "arguments": { "source": src, "target": "native" } }
+            "params": { "name": "ia_run", "arguments": { "source": src, "target": "both" } }
         }))
         .unwrap();
         assert_eq!(run["result"]["isError"], false);
         let run_payload: Value =
             serde_json::from_str(run["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(run_payload["stdout"], "42\n");
+
+        let bad_target = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 7, "method": "tools/call",
+            "params": { "name": "ia_run", "arguments": { "source": src, "target": "bogus" } }
+        }))
+        .unwrap();
+        assert_eq!(bad_target["result"]["isError"], true);
+        assert!(bad_target["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid target"));
     }
 }

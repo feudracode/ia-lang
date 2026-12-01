@@ -4,6 +4,7 @@
 
 <p align="center">
   <a href="https://github.com/feudracode/ia-lang/actions/workflows/ci.yml"><img src="https://github.com/feudracode/ia-lang/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
+  <a href="https://feudracode.github.io/ia-lang/"><img src="https://img.shields.io/badge/playground-live%20WASM-7c5cff?logo=webassembly" alt="Live Browser Playground" /></a>
   <img src="https://img.shields.io/badge/host-Rust%202024-orange?logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/backends-WASM%20%2B%20Cranelift%20Native-6e56cf?logo=webassembly" alt="Dual Backend: WASM + Cranelift Native" />
   <img src="https://img.shields.io/badge/memory-Rc%20%7C%20Arena%20%7C%20%5Bunsafe%5D-0ea5e9" alt="Hybrid Memory" />
@@ -186,7 +187,7 @@ pub fn view(state: State) -> Html [pure]
 cargo run -p ia-cli -- dev examples/counter_mvu.ia
 ```
 
-### Zero-Backend Browser Playground (`crates/ia-playground-wasm` + `web/playground/`)
+### Zero-Backend Browser Playground ([Live Demo](https://feudracode.github.io/ia-lang/) · `crates/ia-playground-wasm` + `web/playground/`)
 
 All 8 frontend + WASM crates have **zero OS dependencies** and compile directly to `wasm32-unknown-unknown` (~1.1 MB uncompressed, ~350 KB gzipped), powering a zero-server interactive Playground (auto-deployed via [`.github/workflows/pages.yml`](.github/workflows/pages.yml)):
 - Edit `.ia` code, click **Apply Patch** on live JSON diagnostics, run `main()` & inline tests in WASM, inspect `ia surface` & `TypedIR`, and **Hot Reload** Elm/MVU apps right inside the browser!
@@ -374,7 +375,7 @@ flowchart LR
 Requires **Rust 1.85+** (Edition 2024) and a system C linker (`cc` on Linux/macOS or Visual Studio Build Tools on Windows) for native AOT builds.
 
 ```bash
-# Clone & run the full workspace test suite (41 tests: WASM == Cranelift parity, MCP, LSP, Hot Reload, SKILL.md)
+# Clone & run the full workspace test suite (43 tests: WASM == Cranelift parity, MCP, LSP, Hot Reload, SKILL.md)
 git clone https://github.com/feudracode/ia-lang.git
 cd ia-lang
 cargo test --workspace

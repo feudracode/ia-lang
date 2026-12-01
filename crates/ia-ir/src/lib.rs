@@ -447,20 +447,13 @@ impl<'a> Lowerer<'a> {
                                 value: IrExpr::ConstI64(vidx as i64),
                             },
                         ];
-                        if let Some(first_fty) = ftys.first() {
-                            if IrType::slot_type(first_fty) == IrType::F64 {
-                                then_body.push(IrStmt::StoreF64 {
-                                    ptr: IrExpr::LocalGet(ev_loc),
-                                    offset: 8,
-                                    value: IrExpr::ConstF64(0.0),
-                                });
-                            } else {
-                                then_body.push(IrStmt::StoreI64 {
-                                    ptr: IrExpr::LocalGet(ev_loc),
-                                    offset: 8,
-                                    value: IrExpr::LocalGet(LocalId(2)),
-                                });
-                            }
+                        if !ftys.is_empty() {
+                            // Store raw 64-bit payload slot (i64/u64/bool/ptr, or IEEE-754 bits for f64).
+                            then_body.push(IrStmt::StoreI64 {
+                                ptr: IrExpr::LocalGet(ev_loc),
+                                offset: 8,
+                                value: IrExpr::LocalGet(LocalId(2)),
+                            });
                         }
                         then_body.push(IrStmt::Return(Some(IrExpr::Call {
                             fn_id: update_id,
@@ -585,6 +578,36 @@ impl<'a> Lowerer<'a> {
             locals: vec![],
             ret_ty: IrType::I64,
             body: vec![IrStmt::Return(Some(IrExpr::StrConst(meta_sid)))],
+        });
+
+        // 7. __ia_mvu_update(state: i64, event: slot) -> i64 (direct bridge for multi-arg / structured events)
+        let f_update_id = FnId(self.functions.len() as u32);
+        self.functions.push(IrFunction {
+            id: f_update_id,
+            name: "__ia_mvu_update".to_string(),
+            exported: true,
+            params: vec![
+                IrLocal {
+                    id: LocalId(0),
+                    name: "state".to_string(),
+                    ty: IrType::I64,
+                },
+                IrLocal {
+                    id: LocalId(1),
+                    name: "event".to_string(),
+                    ty: IrType::slot_type(&event_ty),
+                },
+            ],
+            locals: vec![],
+            ret_ty: IrType::I64,
+            body: vec![IrStmt::Return(Some(IrExpr::Call {
+                fn_id: update_id,
+                args: vec![
+                    IrExpr::LocalGet(LocalId(0)),
+                    IrExpr::LocalGet(LocalId(1)),
+                ],
+                ret_ty: IrType::I64,
+            }))],
         });
     }
 

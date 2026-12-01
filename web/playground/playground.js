@@ -320,13 +320,20 @@ async function runAll(preserveMvuState = true) {
   if (info.has_mvu) {
     mvuWrap.style.display = "block";
     if (!mvuHost) {
-      mvuHost = new MvuHost(document.getElementById("mvu-mount"), (stateJson) => {
-        document.getElementById("mvu-state-json").textContent = JSON.stringify(
-          stateJson,
-          null,
-          2
-        );
-      });
+      mvuHost = new MvuHost(
+        document.getElementById("mvu-mount"),
+        (stateJson) => {
+          document.getElementById("mvu-state-json").textContent = JSON.stringify(
+            stateJson,
+            null,
+            2
+          );
+        },
+        (errMsg) => {
+          document.getElementById("mvu-reload-info").textContent = `Runtime trap: ${errMsg}`;
+          stdoutEl.textContent = `[runtime trap]: ${errMsg}`;
+        }
+      );
     }
     try {
       const { preservedFields } = await mvuHost.load(lastWasmBytes, preserveMvuState);
@@ -361,9 +368,15 @@ async function runAll(preserveMvuState = true) {
       const res = rt.callEntry(t.export_name);
       const row = document.createElement("div");
       row.className = "test-row";
-      row.innerHTML = res.trap
-        ? `<span class="test-fail">FAIL</span> ${t.display_name} — ${res.trap}`
-        : `<span class="test-pass">PASS</span> ${t.display_name}`;
+      const badge = document.createElement("span");
+      badge.className = res.trap ? "test-fail" : "test-pass";
+      badge.textContent = res.trap ? "FAIL" : "PASS";
+      row.appendChild(badge);
+      row.appendChild(
+        document.createTextNode(
+          res.trap ? ` ${t.display_name} — ${res.trap}` : ` ${t.display_name}`
+        )
+      );
       testsEl.appendChild(row);
     }
   } else {
@@ -429,7 +442,7 @@ async function init() {
   } catch (err) {
     setStatus("Compiler load failed", "err");
     document.getElementById("stdout-out").textContent =
-      `Failed to load ia_playground_wasm.wasm: ${err.message}\n\nBuild it locally with:\n  cargo build --release --target wasm32-unknown-unknown -p ia-playground-wasm\n  cp target/wasm32-unknown-unknown/release/ia_playground_wasm.wasm web/playground/`;
+      `Failed to load ia_playground_wasm.wasm: ${err.message}\n\nBuild it locally with:\n  cargo build --profile playground --target wasm32-unknown-unknown -p ia-playground-wasm\n  cp target/wasm32-unknown-unknown/playground/ia_playground_wasm.wasm web/playground/`;
   }
 }
 

@@ -11,6 +11,22 @@ use std::cell::RefCell;
 
 thread_local! {
     static RESULT_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static LAST_WASM_CACHE: RefCell<Option<(String, Vec<u8>)>> = const { RefCell::new(None) };
+}
+
+fn cache_wasm(source: &str, bytes: &[u8]) {
+    LAST_WASM_CACHE.with(|c| {
+        *c.borrow_mut() = Some((source.to_string(), bytes.to_vec()));
+    });
+}
+
+fn get_cached_wasm(source: &str) -> Option<Vec<u8>> {
+    LAST_WASM_CACHE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .filter(|(s, _)| s == source)
+            .map(|(_, b)| b.clone())
+    })
 }
 
 fn set_result(bytes: Vec<u8>) {
@@ -59,6 +75,9 @@ pub struct PlaygroundCompileInfo {
 
 /// Compile `.ia` source into validated WASM bytes (or return structured diagnostics JSON).
 pub fn compile_source_wasm(source: &str) -> Result<Vec<u8>, String> {
+    if let Some(cached) = get_cached_wasm(source) {
+        return Ok(cached);
+    }
     let parsed = ia_parser::parse(source, "playground.ia");
     let mut diags = parsed.diagnostics;
     let checked = ia_typeck::check(&parsed.program, source, "playground.ia");
@@ -67,7 +86,7 @@ pub fn compile_source_wasm(source: &str) -> Result<Vec<u8>, String> {
         return Err(DiagnosticReport::from_diagnostics(diags).to_json_pretty());
     }
     let ir = ia_ir::lower(&parsed.program, &checked);
-    ia_codegen_wasm::compile_wasm(&ir).map_err(|e| {
+    let wasm = ia_codegen_wasm::compile_wasm(&ir).map_err(|e| {
         serde_json::json!({
             "ok": false,
             "diagnostics": [{
@@ -80,7 +99,9 @@ pub fn compile_source_wasm(source: &str) -> Result<Vec<u8>, String> {
             }]
         })
         .to_string()
-    })
+    })?;
+    cache_wasm(source, &wasm);
+    Ok(wasm)
 }
 
 /// Compile `.ia` source and return metadata JSON (`has_main`, `has_mvu`, `tests`, `diagnostics`).
@@ -101,9 +122,14 @@ pub fn compile_info_json(source: &str) -> (bool, String) {
         return (false, serde_json::to_string_pretty(&info).unwrap());
     }
     let ir = ia_ir::lower(&parsed.program, &checked);
-    let wasm_len = ia_codegen_wasm::compile_wasm(&ir)
-        .map(|b| b.len())
-        .unwrap_or(0);
+    let wasm_len = match ia_codegen_wasm::compile_wasm(&ir) {
+        Ok(b) => {
+            let len = b.len();
+            cache_wasm(source, &b);
+            len
+        }
+        Err(_) => 0,
+    };
     let info = PlaygroundCompileInfo {
         ok: true,
         has_main: ir.main_fn.is_some(),

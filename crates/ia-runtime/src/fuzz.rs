@@ -178,7 +178,7 @@ fn is_fuzzable(ty: &Ty, checked: &CheckedProgram, depth: usize) -> bool {
         return false;
     }
     match ty {
-        Ty::I64 | Ty::U64 | Ty::F64 | Ty::Bool | Ty::Str => true,
+        Ty::I64 | Ty::U64 | Ty::F64 | Ty::Bool | Ty::Str | Ty::Html => true,
         Ty::Struct(name) => checked
             .structs
             .get(name)
@@ -234,6 +234,10 @@ fn gen_value(ty: &Ty, checked: &CheckedProgram, rng: &mut Rng, case_idx: usize, 
         }
         Ty::Bool => GenVal::Bool((rng.next_u64() & 1) == 1),
         Ty::Str => GenVal::Str(STR_SAMPLES[rng.range_usize(STR_SAMPLES.len())].to_string()),
+        Ty::Html => {
+            const HTML_SAMPLES: &[&str] = &["", "hello", "<span>ok</span>", "<div>ia</div>"];
+            GenVal::Str(HTML_SAMPLES[rng.range_usize(HTML_SAMPLES.len())].to_string())
+        }
         Ty::Struct(name) => {
             let def = &checked.structs[name];
             let fields = def
