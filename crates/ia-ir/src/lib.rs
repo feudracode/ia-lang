@@ -416,6 +416,8 @@ struct Lowerer<'a> {
     /// Per plain user fn: which params are only read (never stored, returned or reassigned),
     /// so a caller may free a fresh temporary it passes there once the call returns.
     borrowed_params: HashMap<String, Vec<bool>>,
+    /// Plain user fns returning `str` whose every result is a fresh allocation (callers own it).
+    fresh_ret_fns: std::collections::HashSet<String>,
     strings: Vec<String>,
     string_map: HashMap<String, StrId>,
     fn_ids: HashMap<String, FnId>,
@@ -451,6 +453,7 @@ impl<'a> Lowerer<'a> {
         Self {
             checked,
             borrowed_params: HashMap::new(),
+            fresh_ret_fns: std::collections::HashSet::new(),
             strings: Vec::new(),
             string_map: HashMap::new(),
             fn_ids: HashMap::new(),
@@ -517,6 +520,59 @@ impl<'a> Lowerer<'a> {
         }
     }
 
+    /// `value` always evaluates to a newly allocated string (or a static one, which `Free`
+    /// ignores) that nothing else references, so its owner may free it.
+    fn fresh_str_expr(&self, cx: &EscCx, value: &Expr) -> bool {
+        match &value.kind {
+            ExprKind::FormatStr(parts) => {
+                // Mirrors the FormatStr lowering: 2+ segments means at least one fresh concat.
+                let mut segs = 0;
+                let mut first_owned = false;
+                for p in parts {
+                    match p {
+                        FormatPart::Literal(s) if s.is_empty() && segs > 0 => continue,
+                        FormatPart::Literal(_) => {}
+                        FormatPart::Expr(e) => {
+                            first_owned |= segs == 0 && !matches!(cx.ty(e), Some(Ty::Str | Ty::Html));
+                        }
+                    }
+                    segs += 1;
+                }
+                segs >= 2 || first_owned
+            }
+            ExprKind::Binary { op: BinOp::Add, .. } => true,
+            ExprKind::Call { callee, .. } => match &callee.kind {
+                ExprKind::Ident(n) => {
+                    self.fresh_ret_fns.contains(n)
+                        || (matches!(n.as_str(), "i64_to_str" | "u64_to_str" | "f64_to_str" | "str_concat")
+                            && !self.fn_ids.contains_key(n))
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    /// The body's tail is a fresh string, directly or through an immutable local bound to one.
+    fn tail_is_fresh(&self, f: &FnDecl) -> bool {
+        let cx = EscCx {
+            fn_types: self.checked.fn_expr_types.get(&f.name),
+            global_types: &self.checked.expr_types,
+        };
+        let Some(tail) = f.body.tail_expr.as_deref() else {
+            return false;
+        };
+        if let ExprKind::Ident(x) = &tail.kind {
+            return f.body.stmts.iter().rev().find_map(|st| match &st.kind {
+                StmtKind::Let { is_mut, name, value, .. } if name == x => {
+                    Some(!is_mut && self.fresh_str_expr(&cx, value))
+                }
+                _ => None,
+            }) == Some(true);
+        }
+        self.fresh_str_expr(&cx, tail)
+    }
+
     fn lower_program(&mut self, program: &Program) {
         let checked = self.checked;
         for item in &program.items {
@@ -535,6 +591,25 @@ impl<'a> Lowerer<'a> {
                     .map(|p| !local_escapes_block(&cx, &p.name, &f.body))
                     .collect();
                 self.borrowed_params.insert(f.name.clone(), borrowed);
+            }
+        }
+        // Fixpoint: `fn a() -> str { b() }` is fresh once `b` is.
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for item in &program.items {
+                if let Item::Fn(f) = item
+                    && f.type_params.is_empty()
+                    && !f.is_async
+                    && !self.fresh_ret_fns.contains(&f.name)
+                    && checked.functions.get(&f.name).is_some_and(|sig| sig.ret == Ty::Str)
+                    // shortcut: Debug-text scan for early `return`s (conservative); use an AST visitor if more passes need one.
+                    && !format!("{:?}", f.body).contains("Return(")
+                    && self.tail_is_fresh(f)
+                {
+                    self.fresh_ret_fns.insert(f.name.clone());
+                    changed = true;
+                }
             }
         }
 
@@ -1438,31 +1513,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     /// True when `value` always evaluates to a newly allocated string (or a static one, which
     /// `Free` ignores) that nothing else references, so its owner may free it.
     fn is_fresh_str_init(&self, value: &Expr) -> bool {
-        match &value.kind {
-            ExprKind::FormatStr(parts) => {
-                // Mirrors the FormatStr lowering: 2+ segments means at least one fresh concat.
-                let mut segs = 0;
-                let mut first_owned = false;
-                for p in parts {
-                    match p {
-                        FormatPart::Literal(s) if s.is_empty() && segs > 0 => continue,
-                        FormatPart::Literal(_) => {}
-                        FormatPart::Expr(e) => {
-                            first_owned |= segs == 0 && !matches!(self.expr_ty(e), Ty::Str | Ty::Html);
-                        }
-                    }
-                    segs += 1;
-                }
-                segs >= 2 || first_owned
-            }
-            ExprKind::Binary { op: BinOp::Add, .. } => true,
-            ExprKind::Call { callee, .. } => matches!(
-                &callee.kind,
-                ExprKind::Ident(n) if matches!(n.as_str(), "i64_to_str" | "u64_to_str" | "f64_to_str" | "str_concat")
-                    && !self.lowerer.fn_ids.contains_key(n)
-            ),
-            _ => false,
-        }
+        self.lowerer.fresh_str_expr(&self.esc_cx(), value)
     }
 
     fn esc_cx(&self) -> EscCx<'_> {
@@ -2859,6 +2910,36 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let lt = self.expr_ty(left);
                 let lv = self.lower_expr(left, out);
                 let rv = self.lower_expr(right, out);
+
+                // `label(i) + "!"`, `f"{x}" == s`: fresh string operands are temporaries.
+                if lt == Ty::Str
+                    && matches!(op, BinOp::Add | BinOp::Eq | BinOp::Ne)
+                    && (self.is_fresh_str_init(left) || self.is_fresh_str_init(right))
+                {
+                    let hold = |fb: &mut Self, v: IrExpr, e: &Expr, out: &mut Vec<IrStmt>| {
+                        if fb.is_fresh_str_init(e) {
+                            let l = fb.alloc_local("__bin_tmp", IrType::I64);
+                            out.push(IrStmt::SetLocal { local: l, value: v });
+                            (IrExpr::LocalGet(l), Some(l))
+                        } else {
+                            (v, None)
+                        }
+                    };
+                    let (lv, lt_tmp) = hold(self, lv, left, out);
+                    let (rv, rt_tmp) = hold(self, rv, right, out);
+                    let res = self.alloc_local("__bin_res", IrType::I64);
+                    let v = if *op == BinOp::Add {
+                        self.emit_str_concat(lv, rv, out)
+                    } else {
+                        let eq = self.lower_structural_eq(&lt, lv, rv, out);
+                        if *op == BinOp::Eq { eq } else { IrExpr::BoolNot(Box::new(eq)) }
+                    };
+                    out.push(IrStmt::SetLocal { local: res, value: v });
+                    for l in [lt_tmp, rt_tmp].into_iter().flatten() {
+                        emit_free(IrExpr::LocalGet(l), out);
+                    }
+                    return IrExpr::LocalGet(res);
+                }
 
                 if matches!(op, BinOp::Eq | BinOp::Ne) {
                     let eq_expr = self.lower_structural_eq(&lt, lv, rv, out);
@@ -10373,6 +10454,11 @@ struct EscCx<'a> {
 }
 
 impl EscCx<'_> {
+    fn ty(&self, e: &Expr) -> Option<&Ty> {
+        let key = (e.span.start, e.span.end);
+        self.fn_types.and_then(|m| m.get(&key)).or_else(|| self.global_types.get(&key))
+    }
+
     fn is_scalar(&self, e: &Expr) -> bool {
         let key = (e.span.start, e.span.end);
         // U64 is excluded: raw pointers (`buf_ptr`) are U64.

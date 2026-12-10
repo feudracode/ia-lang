@@ -2126,3 +2126,39 @@ pub fn main() [io] {
     assert!(out.trap.is_none(), "{out:?}");
     assert_eq!(out.stdout, "true\ntrue\n0\n");
 }
+
+#[test]
+fn parity_v4_fresh_fn_results_and_binary_temporaries_freed() {
+    let out = eval_parity(
+        r##"
+fn label(i: i64) -> str { f"#{i}" }
+fn label2(i: i64) -> str {
+    let s = "L" + label(i)
+    s
+}
+fn pick(a: str, b: str, c: bool) -> str { if c { a } else { b } }
+fn early(i: i64) -> str {
+    if i > 100 { return "big" }
+    f"n{i}"
+}
+pub fn main() [io] {
+    let base = heap_live_allocs()
+    for i in 0..20 {
+        let a = label(i)
+        let b = label2(i)
+        println(label(i))
+        let n = a.len() + b.len()
+    }
+    let leaked = heap_live_allocs() - base
+    println(f"leaked={leaked}")
+    let keep = label2(7)
+    let xs: List<str> = []
+    xs.push(label(8))
+    let p = pick(keep, "x", true)
+    println(f"{keep}|{xs.get(0).unwrap_or("?")}|{p}|{early(3)}")
+}
+"##,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert!(out.stdout.ends_with("leaked=0\nL#7|#8|L#7|n3\n"), "{out:?}");
+}
