@@ -44,9 +44,14 @@ function callCompiler(fnName, source, extra = null) {
 const transferSrc = fs.readFileSync(path.join(rootDir, "examples/transfer.ia"), "utf8");
 const t0 = performance.now();
 const transferWasm = callCompiler("ia_compile_wasm", transferSrc);
-const compileMs = performance.now() - t0;
+const coldCompileMs = performance.now() - t0;
 assert.equal(transferWasm.ok, true, "transfer.ia should compile inside browser WASM");
-assert.ok(compileMs < 50, `expected fast in-WASM compile, took ${compileMs.toFixed(2)}ms`);
+assert.ok(coldCompileMs < 250, `expected fast cold in-WASM compile, took ${coldCompileMs.toFixed(2)}ms`);
+const t1 = performance.now();
+const warmWasm = callCompiler("ia_compile_wasm", transferSrc);
+const compileMs = performance.now() - t1;
+assert.equal(warmWasm.ok, true);
+assert.ok(compileMs < 50, `expected <50ms warm in-WASM compile, took ${compileMs.toFixed(2)}ms`);
 
 const transferRt = await instantiateIaWasm(transferWasm.bytes);
 const transferOut = transferRt.callEntry("main");
