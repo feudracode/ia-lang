@@ -9,7 +9,7 @@ use ia_codegen_cranelift::{compile_object_for_target, link_native_executable, NA
 use ia_ir::IrModule;
 use std::fs;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::Command;
 
@@ -80,6 +80,34 @@ pub fn build_package(ir: &IrModule, opts: &PackageOptions) -> Result<PackageArti
 /// (binary bytes, cross-compiled object when not linkable here, note for the user)
 type TargetPayload = (Vec<u8>, Option<Vec<u8>>, Option<String>);
 
+fn resolve_output_base(out_path: &Path, bin_name: &str) -> PathBuf {
+    if out_path.is_dir() {
+        out_path.join(bin_name)
+    } else {
+        out_path.to_path_buf()
+    }
+}
+
+fn is_host_triple(triple: &str) -> bool {
+    let arch_ok = if cfg!(target_arch = "x86_64") {
+        triple.starts_with("x86_64-")
+    } else if cfg!(target_arch = "aarch64") {
+        triple.starts_with("aarch64-") || triple.starts_with("arm64-")
+    } else {
+        false
+    };
+    let os_ok = if cfg!(target_os = "windows") {
+        triple.contains("windows")
+    } else if cfg!(target_os = "macos") {
+        triple.contains("apple-darwin")
+    } else if cfg!(target_os = "linux") {
+        triple.contains("linux")
+    } else {
+        false
+    };
+    arch_ok && os_ok
+}
+
 fn compile_target_payload(
     ir: &IrModule,
     opts: &PackageOptions,
@@ -91,7 +119,11 @@ fn compile_target_payload(
         .target_triple
         .as_deref()
         .unwrap_or(default_triple);
-    if native_os_matches && opts.target_triple.is_none() {
+    let can_link_natively = match opts.target_triple.as_deref() {
+        None => native_os_matches,
+        Some(t) => native_os_matches && is_host_triple(t),
+    };
+    if can_link_natively {
         let obj = compile_object_for_target(ir, None, &opts.source_file, opts.debug_info)?;
         let tmp_bin = std::env::temp_dir().join(format!(
             "ia_pkg_{}_{}",
@@ -105,9 +137,15 @@ fn compile_target_payload(
     } else {
         // Cross-compile a real Cranelift target object file for the destination architecture/OS!
         let obj = compile_object_for_target(ir, Some(triple), &opts.source_file, opts.debug_info)?;
-        let launcher = format!(
-            "#!/bin/sh\n# Portable IA launcher (cross-packaged on host for target `{triple}`)\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nif command -v ia >/dev/null 2>&1; then\n  exec ia --launch \"$DIR/../Resources/{bin_name}.ia\" \"$@\"\nfi\nif [ -f \"$DIR/{bin_name}.o\" ] && [ -f \"$DIR/ia_runtime_shim.c\" ] && command -v cc >/dev/null 2>&1; then\n  TMPBIN=\"${{TMPDIR:-/tmp}}/{bin_name}.bin\"\n  cc \"$DIR/{bin_name}.o\" \"$DIR/ia_runtime_shim.c\" -lm -lpthread -o \"$TMPBIN\" && exec \"$TMPBIN\" \"$@\"\nfi\necho \"Install `ia` or `cc` on target `{triple}` to run {bin_name}.\" >&2\nexit 1\n"
-        );
+        let launcher = if opts.format == PackageFormat::WindowsZip {
+            format!(
+                "@echo off\r\nREM Portable IA launcher (cross-packaged for target `{triple}`)\r\nsetlocal\r\nset \"DIR=%~dp0\"\r\nwhere ia >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  ia --launch \"%DIR%{bin_name}.ia\" %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\necho Install `ia` on Windows to run {bin_name} (or link {bin_name}.obj + ia_runtime_shim.c). 1>&2\r\nexit /b 1\r\n"
+            )
+        } else {
+            format!(
+                "#!/bin/sh\n# Portable IA launcher (cross-packaged on host for target `{triple}`)\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nSRC=\"$DIR/../Resources/{bin_name}.ia\"\nif [ ! -f \"$SRC\" ]; then SRC=\"$DIR/../share/{bin_name}/{bin_name}.ia\"; fi\nif command -v ia >/dev/null 2>&1 && [ -f \"$SRC\" ]; then\n  exec ia --launch \"$SRC\" \"$@\"\nfi\nOBJ=\"$DIR/{bin_name}.o\"\nSHIM=\"$DIR/ia_runtime_shim.c\"\nif [ ! -f \"$OBJ\" ]; then OBJ=\"$DIR/../share/{bin_name}/{bin_name}.o\"; SHIM=\"$DIR/../share/{bin_name}/ia_runtime_shim.c\"; fi\nif [ -f \"$OBJ\" ] && [ -f \"$SHIM\" ] && command -v cc >/dev/null 2>&1; then\n  TMPBIN=\"${{TMPDIR:-/tmp}}/{bin_name}.bin\"\n  cc \"$OBJ\" \"$SHIM\" -lm -lpthread -o \"$TMPBIN\" && exec \"$TMPBIN\" \"$@\"\nfi\necho \"Install `ia` or `cc` on target `{triple}` to run {bin_name}.\" >&2\nexit 1\n"
+            )
+        };
         let note = format!(
             "cross-compiled Cranelift `{triple}` object ({} bytes) + portable launcher (link natively on target OS for zero-dependency binary)",
             obj.len()
@@ -158,10 +196,11 @@ fn build_macos_app(
     opts: &PackageOptions,
     bin_name: &str,
 ) -> Result<PackageArtifact, String> {
-    let app_dir = if opts.out_path.extension().and_then(|s| s.to_str()) == Some("app") {
-        opts.out_path.clone()
+    let base = resolve_output_base(&opts.out_path, bin_name);
+    let app_dir = if base.extension().and_then(|s| s.to_str()) == Some("app") {
+        base
     } else {
-        opts.out_path.with_extension("app")
+        base.with_extension("app")
     };
     let contents = app_dir.join("Contents");
     let macos_dir = contents.join("MacOS");
@@ -211,10 +250,11 @@ fn build_macos_dmg(
     opts: &PackageOptions,
     bin_name: &str,
 ) -> Result<PackageArtifact, String> {
-    let dmg_path = if opts.out_path.extension().and_then(|s| s.to_str()) == Some("dmg") {
-        opts.out_path.clone()
+    let base = resolve_output_base(&opts.out_path, bin_name);
+    let dmg_path = if base.extension().and_then(|s| s.to_str()) == Some("dmg") {
+        base
     } else {
-        opts.out_path.with_extension("dmg")
+        base.with_extension("dmg")
     };
 
     let (bin_bytes, cross_obj, mut note) = compile_target_payload(
@@ -345,10 +385,11 @@ fn build_linux_deb(
     opts: &PackageOptions,
     bin_name: &str,
 ) -> Result<PackageArtifact, String> {
-    let deb_path = if opts.out_path.extension().and_then(|s| s.to_str()) == Some("deb") {
-        opts.out_path.clone()
+    let base = resolve_output_base(&opts.out_path, bin_name);
+    let deb_path = if base.extension().and_then(|s| s.to_str()) == Some("deb") {
+        base
     } else {
-        opts.out_path.with_extension("deb")
+        base.with_extension("deb")
     };
 
     let (bin_bytes, cross_obj, note) = compile_target_payload(
@@ -417,10 +458,11 @@ fn build_linux_tar(
     opts: &PackageOptions,
     bin_name: &str,
 ) -> Result<PackageArtifact, String> {
-    let tar_path = if opts.out_path.to_string_lossy().ends_with(".tar.gz") {
-        opts.out_path.clone()
+    let base = resolve_output_base(&opts.out_path, bin_name);
+    let tar_path = if base.to_string_lossy().ends_with(".tar.gz") {
+        base
     } else {
-        PathBuf::from(format!("{}.tar.gz", opts.out_path.display()))
+        PathBuf::from(format!("{}.tar.gz", base.display()))
     };
     let (bin_bytes, cross_obj, note) = compile_target_payload(
         ir,
@@ -466,10 +508,11 @@ fn build_linux_appimage(
     opts: &PackageOptions,
     bin_name: &str,
 ) -> Result<PackageArtifact, String> {
-    let img_path = if opts.out_path.extension().and_then(|s| s.to_str()) == Some("AppImage") {
-        opts.out_path.clone()
+    let base = resolve_output_base(&opts.out_path, bin_name);
+    let img_path = if base.extension().and_then(|s| s.to_str()) == Some("AppImage") {
+        base
     } else {
-        opts.out_path.with_extension("AppImage")
+        base.with_extension("AppImage")
     };
     let (bin_bytes, cross_obj, note) = compile_target_payload(
         ir,
@@ -565,10 +608,11 @@ fn build_windows_zip(
     opts: &PackageOptions,
     bin_name: &str,
 ) -> Result<PackageArtifact, String> {
-    let zip_path = if opts.out_path.extension().and_then(|s| s.to_str()) == Some("zip") {
-        opts.out_path.clone()
+    let base = resolve_output_base(&opts.out_path, bin_name);
+    let zip_path = if base.extension().and_then(|s| s.to_str()) == Some("zip") {
+        base
     } else {
-        opts.out_path.with_extension("zip")
+        base.with_extension("zip")
     };
     let (bin_bytes, cross_obj, note) = compile_target_payload(
         ir,
@@ -829,4 +873,156 @@ pub fn build_iso9660_image(volume_name: &str, files: &[(String, Vec<u8>)]) -> Ve
         img[start..start + data.len()].copy_from_slice(data);
     }
     img
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_ir() -> (IrModule, String) {
+        let src = "pub fn main() [io] {\n    println(42)\n}\n".to_string();
+        let parsed = ia_parser::parse(&src, "hello.ia");
+        assert!(parsed.diagnostics.is_empty());
+        let checked = ia_typeck::check(&parsed.program, &src, "hello.ia");
+        assert!(checked.diagnostics.is_empty());
+        (ia_ir::lower(&parsed.program, &checked), src)
+    }
+
+    #[test]
+    fn packages_all_six_formats_with_valid_headers_and_cross_targets() {
+        let (ir, src) = sample_ir();
+        let dir = std::env::temp_dir().join(format!("ia_pkg_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 1. macOS .app (explicit x86_64-apple-darwin cross-target + DWARF debug)
+        let app = build_package(
+            &ir,
+            &PackageOptions {
+                format: PackageFormat::MacosApp,
+                app_name: "DemoApp".into(),
+                version: "0.4.0".into(),
+                target_triple: Some("x86_64-apple-darwin".into()),
+                out_path: dir.join("demo_app"),
+                source_file: "hello.ia".into(),
+                source_text: src.clone(),
+                debug_info: true,
+            },
+        )
+        .unwrap();
+        assert!(app.output_path.join("Contents/Info.plist").is_file());
+        assert!(app.output_path.join("Contents/MacOS/demoapp").is_file());
+        assert!(app.output_path.join("Contents/Resources/demoapp.ia").is_file());
+        if !cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+            let obj = fs::read(app.output_path.join("Contents/MacOS/demoapp.o")).unwrap();
+            assert!(!obj.is_empty());
+            // Mach-O 64-bit little-endian magic (0xfeedfacf)
+            assert_eq!(&obj[0..4], &[0xcf, 0xfa, 0xed, 0xfe]);
+        }
+
+        // 2. macOS .dmg (default aarch64-apple-darwin)
+        let dmg = build_package(
+            &ir,
+            &PackageOptions {
+                format: PackageFormat::MacosDmg,
+                app_name: "DemoApp".into(),
+                version: "0.4.0".into(),
+                target_triple: Some("aarch64-apple-darwin".into()),
+                out_path: dir.join("demo_dmg"),
+                source_file: "hello.ia".into(),
+                source_text: src.clone(),
+                debug_info: false,
+            },
+        )
+        .unwrap();
+        let dmg_bytes = fs::read(&dmg.output_path).unwrap();
+        assert!(dmg_bytes.len() > 2048);
+        #[cfg(not(target_os = "macos"))]
+        {
+            // ISO-9660 Primary Volume Descriptor magic at sector 16 offset 1
+            assert_eq!(&dmg_bytes[16 * 2048 + 1..16 * 2048 + 6], b"CD001");
+        }
+
+        // 3. Linux .deb (explicit aarch64-unknown-linux-gnu)
+        let deb = build_package(
+            &ir,
+            &PackageOptions {
+                format: PackageFormat::LinuxDeb,
+                app_name: "DemoApp".into(),
+                version: "0.4.0".into(),
+                target_triple: Some("aarch64-unknown-linux-gnu".into()),
+                out_path: dir.join("demo_deb"),
+                source_file: "hello.ia".into(),
+                source_text: src.clone(),
+                debug_info: true,
+            },
+        )
+        .unwrap();
+        let deb_bytes = fs::read(&deb.output_path).unwrap();
+        assert!(deb_bytes.starts_with(b"!<arch>\n"));
+        assert!(deb_bytes.windows(13).any(|w| w == b"debian-binary"));
+
+        // 4. Linux .tar.gz
+        let tar = build_package(
+            &ir,
+            &PackageOptions {
+                format: PackageFormat::LinuxTar,
+                app_name: "DemoApp".into(),
+                version: "0.4.0".into(),
+                target_triple: Some("x86_64-unknown-linux-gnu".into()),
+                out_path: dir.join("demo_tar"),
+                source_file: "hello.ia".into(),
+                source_text: src.clone(),
+                debug_info: false,
+            },
+        )
+        .unwrap();
+        let tar_bytes = fs::read(&tar.output_path).unwrap();
+        assert_eq!(&tar_bytes[0..2], &[0x1f, 0x8b]); // gzip header
+
+        // 5. Linux .AppImage
+        let appimg = build_package(
+            &ir,
+            &PackageOptions {
+                format: PackageFormat::LinuxAppImage,
+                app_name: "DemoApp".into(),
+                version: "0.4.0".into(),
+                target_triple: Some("x86_64-unknown-linux-gnu".into()),
+                out_path: dir.join("demo_img"),
+                source_file: "hello.ia".into(),
+                source_text: src.clone(),
+                debug_info: false,
+            },
+        )
+        .unwrap();
+        let appimg_bytes = fs::read(&appimg.output_path).unwrap();
+        assert!(!appimg_bytes.is_empty());
+        if appimg.format_label.contains("self-extracting") {
+            assert!(appimg_bytes.starts_with(b"#!/bin/sh\n"));
+            assert!(appimg_bytes
+                .windows(b"__IA_APPIMAGE_PAYLOAD__".len())
+                .any(|w| w == b"__IA_APPIMAGE_PAYLOAD__"));
+        }
+
+        // 6. Windows .zip (when passing existing directory as out_path -> creates demoapp.zip inside dir!)
+        let zip = build_package(
+            &ir,
+            &PackageOptions {
+                format: PackageFormat::WindowsZip,
+                app_name: "DemoApp".into(),
+                version: "0.4.0".into(),
+                target_triple: None,
+                out_path: dir.clone(),
+                source_file: "hello.ia".into(),
+                source_text: src,
+                debug_info: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(zip.output_path, dir.join("demoapp.zip"));
+        let zip_bytes = fs::read(&zip.output_path).unwrap();
+        assert_eq!(&zip_bytes[0..4], b"PK\x03\x04");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

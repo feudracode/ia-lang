@@ -20,11 +20,11 @@
   <a href="#why-ia-ia">Why IA</a> &bull;
   <a href="#language-tour">Language Tour</a> &bull;
   <a href="#web-elmmvu--20ms-wasm-hot-reload">Web MVU &amp; Hot Reload</a> &bull;
+  <a href="#double-click-execution--cross-platform-packaging">Double-Click &amp; Packaging</a> &bull;
+  <a href="#ai-coding-manuals-doc_ia">AI Manuals (<code>doc_ia/</code>)</a> &bull;
   <a href="#ai-first-tooling-in-action">AI Tooling (MCP + LSP)</a> &bull;
   <a href="#empirical-benchmarks">Benchmarks</a> &bull;
-  <a href="#compiler-architecture">Architecture</a> &bull;
-  <a href="#quick-start">Quick Start</a> &bull;
-  <a href="SKILL.md">SKILL.md</a>
+  <a href="#quick-start">Quick Start</a>
 </p>
 
 ---
@@ -43,10 +43,10 @@ Modern AI coding agents rarely fail on basic syntax. They fail on **hidden side 
 | **Painful error-fix loops** | `ia check --json` emits machine-readable diagnostics with Levenshtein `in_scope_alternatives`, exact `suggested_patches`, and `SKILL.md` references. |
 | **Context window bloat** | `ia surface` strips function bodies and outputs only public types, signatures, effects, and contracts (**-73.5%** smaller on `transfer.ia`). |
 | **Token waste vs. readability** | Familiar Rust/TypeScript syntax with `{ ... }` blocks (safe for AI diffs), 1-token BPE keywords, tuples + destructuring, `if let`, local type inference, and zero mandatory `;`. |
-| **High-level vs. low-level split** | Safe `List<T>` / `Map<K, V>` / deterministic `Rc<T>` / `Drop` RAII / zero-GC `Arena` / free-list zero-leak `Buffer` — plus raw pointers, `mem_copy`, and `extern "C"` FFI isolated inside `[unsafe]`. |
-| **Vibe-coding battery** | `@derive(Show, Json)`, built-in JSON/SHA-256/f64 stdlib, `Channel<T>` + `spawn`/`join`, HTTP/1.1 TCP server, host `storage_*`, plus `ia fix`, `ia watch`, `ia add`, `ia new --template`, and `ia mcp init`. |
-| **Expressive abstraction** | Monomorphized generics + trait bounds, `trait` / `impl` blocks & default methods, capturing closures (`list_map`/`filter`/`fold`/`find`/`any`/`all`), `f"..."` strings, match guards & struct/tuple patterns, and multi-file `ia.toml` + `ia.lock` projects. |
-| **Platform lock-in** | Single `TypedIR` compiles to both **WebAssembly** (`wasm-encoder` + `wasmparser` + `wasmtime`) and **native binaries** (`cranelift-jit` / `cranelift-object`). |
+| **High-level vs. low-level split** | Automatic scope-exit auto-free for strings/structs/collections + `Rc<T>` / `Drop` RAII / zero-GC `Arena` / `Buffer` — plus `@repr(C)`/`@repr(packed)`, `size_of::<T>()`, raw pointers, and `extern "C"` FFI isolated inside `[unsafe]`. |
+| **Batteries included (v0.4)** | Chainable receiver methods (`s.trim().split(",")`, `xs.map(f)`), `dyn Trait` & associated types, `async`/`await`/`Future<T>`, static QF_LIA contract verifier (`ia verify`), embedded SQLite, HTTPS/TLS + WebSockets, pure UTF-8/regex/dates stdlib, interactive `ia repl`, and real Git + SemVer package manager (`ia add --version` / `ia install`). |
+| **Zero-friction execution & shipping** | Double-click `.ia` files like `.exe`/`.py` (`ia install-assoc` on Windows, macOS & Linux) + one-command packaging into **`.dmg`**, **`.app`**, **`.AppImage`**, **`.deb`**, **`.tar.gz`**, and **`.zip`** (`ia package`). |
+| **Platform lock-in** | Single `TypedIR` compiles to both **WebAssembly** (`wasm-encoder` + `wasmparser` + `wasmtime`) and **native binaries** (`cranelift-jit` / `cranelift-object` x86_64 & ARM64 with DWARF v4 debug info). |
 
 ---
 
@@ -196,6 +196,59 @@ All 8 frontend + WASM crates have **zero OS dependencies** and compile directly 
 
 ---
 
+## Double-Click Execution & Cross-Platform Packaging
+
+### Double-Click `.ia` Files (Windows, macOS & Linux)
+
+Register `.ia` files once (user-level — **no administrator/sudo required**):
+
+```bash
+ia install-assoc
+```
+
+After running `ia install-assoc`:
+- **Double-clicking any `.ia` program** compiles and runs it natively (pausing at exit so terminal output stays readable).
+- **Double-clicking an Elm/MVU web app** (like `examples/calculator_ui.ia` or `examples/todo_ui.ia`) automatically starts the `<20ms` Hot Reload dev server and opens it in your default browser!
+- You can also run `ia my_app.ia` directly or drag-and-drop a `.ia` file onto `ia.exe`.
+- On Windows, right-clicking a `.ia` file also adds **"Run IA Tests (WASM + Native)"** and **"Build Native Executable (.exe)"**.
+- Run `ia uninstall-assoc` at any time to remove the file association.
+
+### Package Distributable Apps for macOS, Linux & Windows (`ia package`)
+
+Build ready-to-distribute desktop/CLI packages from any `.ia` program or `ia.toml` project:
+
+```bash
+# macOS disk image (.dmg) & app bundle (.app)
+ia package examples/shapes_and_fib.ia --format macos-dmg --name Shapes --version 1.0.0
+ia package examples/shapes_and_fib.ia --format macos-app --name Shapes --target aarch64-apple-darwin
+
+# Linux Debian package (.deb), portable .AppImage, & .tar.gz
+ia package examples/shapes_and_fib.ia --format linux-deb --name shapes --version 1.0.0
+ia package examples/shapes_and_fib.ia --format linux-app-image --name shapes
+ia package examples/shapes_and_fib.ia --format linux-tar --name shapes
+
+# Windows standalone .zip bundle (with native .exe on Windows)
+ia package examples/shapes_and_fib.ia --format windows-zip --name Shapes
+
+# Native AOT binary with DWARF v4 debug info
+ia build --target native --debug examples/shapes_and_fib.ia -o shapes
+```
+
+Cross-packaging works from **any host OS** (e.g. building `.dmg`, `.deb`, `.AppImage`, or `.tar.gz` right from Windows using Cranelift x86_64/ARM64 cross-compilation and pure-Rust ISO-9660/ar/USTAR/PKZip builders; building natively on macOS/Linux/Windows links zero-dependency native executables and uses Apple's native UDZO `hdiutil` on macOS).
+
+---
+
+## AI Coding Manuals (`doc_ia/`)
+
+Want any LLM (Claude, ChatGPT, Gemini, Cursor, Windsurf, local models) to code fluently in IA? Feed it from [`doc_ia/`](doc_ia/):
+
+| Folder | Entry File | Best For |
+| :--- | :--- | :--- |
+| **[`doc_ia/full/`](doc_ia/full/)** | [`IA_FULL_MANUAL.md`](doc_ia/full/IA_FULL_MANUAL.md) *(or modular chapters `01`–`06`)* | **Complete mastery** — exhaustive reference of every syntax rule, type, receiver method, stdlib API (SQLite, HTTPS/TLS, WebSockets, Regex, Dates, UTF-8, MVU), error code (`E0001–E0504`), CLI/packaging command, and edge case. |
+| **[`doc_ia/lite/`](doc_ia/lite/)** | [`IA_LITE_MANUAL.md`](doc_ia/lite/IA_LITE_MANUAL.md) | **Minimal token cost** — tightly condensed ~1.5k–2.5k token manual for system prompts, tight context windows, and low-cost agent loops. |
+
+---
+
 ## AI-First Tooling in Action
 
 ### Native MCP Server (`ia mcp`) + LSP (`ia lsp`) + VS Code Extension (`editors/vscode/`)
@@ -213,9 +266,11 @@ Connect **Claude Code**, **Cursor**, or **Antigravity** directly to the IA compi
 }
 ```
 
-- **MCP tools exposed**: `ia_check`, `ia_surface`, `ia_test`, `ia_fuzz`, `ia_run` (accepting either `file` path or inline `source`).
+- **MCP tools exposed**: `ia_check`, `ia_surface`, `ia_test`, `ia_fuzz`, `ia_run`, `ia_fix`, `ia_verify` (accepting either `file` path or inline `source`).
+- **Static Contract Prover (`ia verify`)**: path-sensitive QF_LIA symbolic verification of `ensures`, division-by-zero safety, and fixed-array bounds (`PROVED`/`REFUTED` with counterexamples, plus `--smt2`, `--json`, and optional `--z3`).
+- **Interactive REPL (`ia repl`)**: Cranelift Native JIT or WASM interactive evaluation with `:type`, `:env`, `:load`, `:target`, `:clear`.
 - **LSP (`ia lsp`)**: live diagnostics, one-click Quick Fix code actions from `suggested_patches`, hover signatures with effects & contracts, autocomplete, go-to-definition, document symbols, and canonical formatting (`ia fmt`).
-- **VS Code extension**: full TextMate grammar & LSP client in [`editors/vscode/`](editors/vscode/).
+- **VS Code extension**: full v0.4 TextMate grammar & LSP client in [`editors/vscode/`](editors/vscode/).
 
 ### Self-Healing JSON Diagnostics (`ia check --json`)
 
@@ -395,7 +450,7 @@ flowchart LR
 | [`ia-codegen-cranelift`](crates/ia-codegen-cranelift) | Native x86_64/ARM64 codegen via Cranelift (JIT + AOT linker with C shim, `[fs]`/`[net]` HTTP, C FFI) |
 | [`ia-runtime`](crates/ia-runtime) | Unified `wasmtime` + `cranelift-jit` runner, dual-backend parity verifier, and property-based contract fuzzer |
 | [`ia-playground-wasm`](crates/ia-playground-wasm) | Zero-OS-dependency `wasm32-unknown-unknown` compiler bundle for the zero-backend Browser Playground |
-| [`ia-cli`](crates/ia-cli) | `ia` CLI (`new`, `add`, `fix`, `watch`, `check`, `run`, `build`, `test`, `fuzz`, `dev`, `mcp`, `lsp`, `fmt`, `surface`, `ir`) |
+| [`ia-cli`](crates/ia-cli) | `ia` CLI (`new`, `add`, `install`, `fix`, `watch`, `check`, `verify`, `run`, `build`, `test`, `fuzz`, `dev`, `repl`, `package`, `install-assoc`, `mcp`, `lsp`, `fmt`, `surface`, `ir`) |
 
 ---
 
@@ -437,9 +492,16 @@ cargo run -p ia-cli -- test --target both examples/multi_file_app
 # Scaffold a new multi-file IA project (`ia.toml` + `src/`)
 cargo run -p ia-cli -- new my_ia_app
 
-# Emit a standalone .wasm binary or native executable (Linux/macOS/Windows)
+# Static contract proof, interactive REPL, Git/SemVer deps, double-click assoc & packaging
+cargo run -p ia-cli -- verify examples/transfer.ia
+cargo run -p ia-cli -- repl
+cargo run -p ia-cli -- install
+cargo run -p ia-cli -- install-assoc
+cargo run -p ia-cli -- package examples/shapes_and_fib.ia --format macos-dmg
+
+# Emit a standalone .wasm binary or native executable (Linux/macOS/Windows, with optional --debug DWARF)
 cargo run -p ia-cli -- build --target wasm examples/transfer.ia -o transfer.wasm
-cargo run -p ia-cli -- build --target native examples/collections_and_memory.ia -o demo && ./demo
+cargo run -p ia-cli -- build --target native --debug examples/collections_and_memory.ia -o demo && ./demo
 
 # Build the zero-backend Browser Playground compiler to wasm32-unknown-unknown
 rustup target add wasm32-unknown-unknown
@@ -460,13 +522,16 @@ python benchmarks/run_all.py
 - [x] **Milestone 5 — Empirical Benchmarks**: Reproducible BPE token efficiency, WASM/Cranelift vs. Rust/Node.js/Python speed benchmarks, and AI self-healing verification suite (`benchmarks/`).
 - [x] **v0.2 — Systems Language Upgrade**: Multi-file `use` + `ia.toml` + `ia new`, generics & trait bounds (monomorphization), `trait`/`impl`/default methods/`Drop` RAII, capturing closures & `list_map`/`filter`/`fold`, match guards & struct patterns, `f"..."` strings + pure string/`[fs]`/`[net]`/`[io]` stdlib, `extern "C"` FFI, free-list zero-leak reclamation (`heap_live_allocs()`), and IR optimization passes (`ia-ir/src/opt.rs`).
 - [x] **v0.3 — Vibe Coding Edition**: First-class tuples & destructuring, `if let`, closure inference + `list_find`/`any`/`all`, `@derive(Show, Json)` + JSON/SHA-256/PRNG/`f64` stdlib, `Channel<T>` + `spawn`/`join`, built-in HTTP/1.1 server (`http_listen`/`accept`/`respond`), `storage_*` & `fs_list_dir`, rich MVU inputs (`input`/`on_submit`/`btn_attrs`), `E0401` auto-patches, `ia fix`/`watch`/`add`/`mcp init` + `ia_fix` MCP tool, upgraded Browser Playground, and **17 verified examples** (including interactive Calculator, Todo, Tic-Tac-Toe & Expense Tracker UIs).
+- [x] **v0.4 — Production & Distribution Edition**: Chainable receiver methods across `str`/`List`/`Map`/`Option`/`Result`/`[T; N]`/`[T]`/`Channel`/`Task`, `async`/`await`/`Future<T>`/`block_on`/`async_join`/`yield_now`, `dyn Trait` fat-pointer dispatch + associated types, `while let`, or-patterns, range patterns, `0..=`, `for _`, `@repr(C)`/`@repr(packed)` + `size_of`/`align_of`, automatic scope-exit string/struct/collection reclamation, pure UTF-8/grapheme/regex/date/URL stdlib, embedded SQLite (`db_*`), native HTTPS/TLS + WebSockets (`ws_*`), static QF_LIA contract verifier (`ia verify` + MCP `ia_verify`), real Git + SemVer package manager (`ia add --version` / `ia install`), interactive REPL (`ia repl`), DWARF v4 debug info (`--debug`), double-click `.ia` execution (`ia install-assoc`), cross-platform packaging (`.dmg`, `.app`, `.AppImage`, `.deb`, `.tar.gz`, `.zip`), multi-OS GitHub Release workflow, and full/lite AI coding manuals ([`doc_ia/`](doc_ia/)).
 
 ---
 
 ## Documentation & Contributing
 
-- [`SKILL.md`](SKILL.md) — Complete 1-page AI agent language reference (every code block is compiled and parity-tested in CI)
-- [`SPEC.md`](SPEC.md) — Formal v0.1 language specification, runtime ABI layouts, and diagnostic code ranges
+- [`doc_ia/full/`](doc_ia/full/) — Exhaustive AI coding manual ([`IA_FULL_MANUAL.md`](doc_ia/full/IA_FULL_MANUAL.md) + modular chapters `01`–`06`)
+- [`doc_ia/lite/`](doc_ia/lite/) — Condensed low-token AI coding manual ([`IA_LITE_MANUAL.md`](doc_ia/lite/IA_LITE_MANUAL.md))
+- [`SKILL.md`](SKILL.md) — Self-contained 1-page AI agent language reference (every code block is compiled and parity-tested in CI)
+- [`SPEC.md`](SPEC.md) — Formal v0.4 language specification, runtime ABI layouts, and diagnostic code ranges
 - [`DESIGN.md`](DESIGN.md) — Compiler engineering decisions and architectural trade-offs
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Development setup, testing workflow, and how to extend the compiler
 - [`LICENSE`](LICENSE) — MIT License

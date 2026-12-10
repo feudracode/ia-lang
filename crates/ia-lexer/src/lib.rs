@@ -235,8 +235,12 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_all(&mut self) {
+        // Skip optional UTF-8 BOM (common on Windows editors/PowerShell)
+        if self.src.starts_with('\u{feff}') {
+            self.pos += 3;
+        }
         // Skip optional Unix shebang line (`#!/usr/bin/env ia`) at start of file
-        if self.pos == 0 && self.peek() == Some(b'#') && self.peek_next() == Some(b'!') {
+        if self.peek() == Some(b'#') && self.peek_next() == Some(b'!') {
             while let Some(c) = self.peek() {
                 if c == b'\n' {
                     self.saw_newline = true;
@@ -762,5 +766,13 @@ pub fn add(a: i64, b: i64) -> i64 [pure]
             res.tokens[3].kind,
             TokenKind::FStrLit("hi {name} {{ok}}".to_string())
         );
+    }
+
+    #[test]
+    fn skips_utf8_bom_and_shebang() {
+        let res = lex("\u{feff}#!/usr/bin/env ia\npub fn main() [io] {}\n", "win.ia");
+        assert!(res.diagnostics.is_empty(), "diags: {:?}", res.diagnostics);
+        assert_eq!(res.tokens[0].kind, TokenKind::Pub);
+        assert_eq!(res.tokens[1].kind, TokenKind::Fn);
     }
 }

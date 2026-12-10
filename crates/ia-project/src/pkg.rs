@@ -343,7 +343,7 @@ pub fn parse_dependency_specs(manifest_src: &str) -> Result<BTreeMap<String, Dep
     Ok(specs)
 }
 
-fn split_inline_table_pairs(inner: &str) -> Vec<&str> {
+pub(crate) fn split_inline_table_pairs(inner: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0usize;
     let mut in_str = false;
@@ -423,4 +423,125 @@ pub fn install_dependencies(project_root: &Path) -> Result<Vec<String>, String> 
     }
     fs::write(&lock_path, lock_out).map_err(|e| e.to_string())?;
     Ok(summary)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn semver_parsing_and_constraint_matching() {
+        let tags = vec![
+            "v0.9.0".to_string(),
+            "v1.0.0".to_string(),
+            "v1.2.0".to_string(),
+            "v1.2.5".to_string(),
+            "v1.4.1".to_string(),
+            "v2.0.0".to_string(),
+        ];
+        assert_eq!(
+            select_best_semver_tag(&tags, "^1.2.0").map(|(t, _)| t),
+            Some("v1.4.1")
+        );
+        assert_eq!(
+            select_best_semver_tag(&tags, "~1.2.0").map(|(t, _)| t),
+            Some("v1.2.5")
+        );
+        assert_eq!(
+            select_best_semver_tag(&tags, ">=1.0.0, <1.3.0").map(|(t, _)| t),
+            Some("v1.2.5")
+        );
+        assert_eq!(
+            select_best_semver_tag(&tags, "=1.0.0").map(|(t, _)| t),
+            Some("v1.0.0")
+        );
+        assert_eq!(
+            select_best_semver_tag(&tags, "*").map(|(t, _)| t),
+            Some("v2.0.0")
+        );
+        assert!(is_semver_constraint("^1.2.0"));
+        assert!(is_semver_constraint(">=1.0.0, <2.0.0"));
+        assert!(!is_semver_constraint("main"));
+    }
+
+    #[test]
+    fn git_dependency_add_with_semver_and_install_roundtrip() {
+        let base = std::env::temp_dir().join(format!("ia_pkg_git_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let remote_repo = base.join("remote_math");
+        let app_dir = base.join("app");
+        fs::create_dir_all(remote_repo.join("src")).unwrap();
+
+        // Initialize a real local git repository with two SemVer tags: v1.0.0 and v1.2.3
+        run_git(&["init", "--quiet"], Some(&remote_repo)).unwrap();
+        run_git(&["config", "user.email", "test@ia-lang.org"], Some(&remote_repo)).unwrap();
+        run_git(&["config", "user.name", "IA Test"], Some(&remote_repo)).unwrap();
+        fs::write(
+            remote_repo.join("ia.toml"),
+            "[package]\nname = \"remote_math\"\nversion = \"1.0.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            remote_repo.join("src/lib.ia"),
+            "pub fn factor() -> i64 [pure] { 10 }\n",
+        )
+        .unwrap();
+        run_git(&["add", "."], Some(&remote_repo)).unwrap();
+        run_git(&["commit", "--quiet", "-m", "v1.0.0"], Some(&remote_repo)).unwrap();
+        run_git(&["tag", "v1.0.0"], Some(&remote_repo)).unwrap();
+
+        fs::write(
+            remote_repo.join("src/lib.ia"),
+            "pub fn factor() -> i64 [pure] { 42 }\n",
+        )
+        .unwrap();
+        run_git(&["add", "."], Some(&remote_repo)).unwrap();
+        run_git(&["commit", "--quiet", "-m", "v1.2.3"], Some(&remote_repo)).unwrap();
+        run_git(&["tag", "v1.2.3"], Some(&remote_repo)).unwrap();
+
+        fs::write(
+            remote_repo.join("src/lib.ia"),
+            "pub fn factor() -> i64 [pure] { 99 }\n",
+        )
+        .unwrap();
+        run_git(&["add", "."], Some(&remote_repo)).unwrap();
+        run_git(&["commit", "--quiet", "-m", "v2.0.0"], Some(&remote_repo)).unwrap();
+        run_git(&["tag", "v2.0.0"], Some(&remote_repo)).unwrap();
+
+        crate::scaffold_new_project_with_template(&app_dir, crate::ProjectTemplate::Cli).unwrap();
+        let remote_url = remote_repo.to_string_lossy().replace('\\', "/");
+        let lock = crate::add_dependency_with_version(
+            &app_dir,
+            "remote_math",
+            None,
+            Some(&remote_url),
+            None,
+            Some(">=1.0.0, <2.0.0"),
+        )
+        .unwrap();
+        assert!(lock.is_file());
+        let lock_text = fs::read_to_string(&lock).unwrap();
+        assert!(lock_text.contains("v1.2.3"), "expected v1.2.3 in lock: {lock_text}");
+        assert!(lock_text.contains("commit = \""), "expected commit sha in lock: {lock_text}");
+
+        // Delete checkout and verify `install_dependencies` restores exact v1.2.3 tag cleanly
+        fs::remove_dir_all(app_dir.join(".ia")).unwrap();
+        let installed = install_dependencies(&app_dir).unwrap();
+        assert_eq!(installed.len(), 1);
+        assert!(installed[0].contains("v1.2.3"), "got: {:?}", installed);
+
+        let checked_out_lib = fs::read_to_string(app_dir.join(".ia/deps/remote_math/src/lib.ia")).unwrap();
+        assert!(checked_out_lib.contains("42"));
+
+        // Verify `load_from_path` resolves the git dependency with compound SemVer in ia.toml
+        fs::write(
+            app_dir.join("src/main.ia"),
+            "use remote_math::factor\npub fn main() [io] { println(factor()) }\n",
+        )
+        .unwrap();
+        let loaded = crate::load_from_path(&app_dir).unwrap();
+        assert!(loaded.diagnostics.is_empty(), "diags: {:?}", loaded.diagnostics);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

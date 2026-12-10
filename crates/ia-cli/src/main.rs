@@ -8,15 +8,18 @@ mod package;
 mod repl;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use ia_codegen_cranelift::{compile_object, link_native_executable};
+use ia_codegen_cranelift::{compile_object_for_target, link_native_executable};
 use ia_codegen_wasm::compile_wasm;
 use ia_diagnostics::{Diagnostic, DiagnosticReport, Severity};
+use ia_ir::verify::{ProofStatus, VerifyReport};
 use ia_runtime::fuzz::{fuzz_contracts, FuzzConfig, FuzzSuiteReport, FuzzTarget};
 use ia_runtime::{run_module, run_parity, Target};
 use serde::Serialize;
+use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as IoWrite;
 use std::path::{Path, PathBuf};
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 
 #[derive(Parser)]
 #[command(
@@ -87,6 +90,9 @@ enum Cmd {
         target: TargetArg,
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Emit DWARF v4 debug info sections in the native binary
+        #[arg(long)]
+        debug: bool,
     },
     /// Run all `test "..."` blocks (defaults to verifying parity across BOTH WASM and Native!)
     Test {
@@ -143,7 +149,21 @@ enum Cmd {
         #[arg(long, value_enum, default_value = "cli")]
         template: TemplateArg,
     },
-    /// Add a local path or git dependency to `ia.toml` and update `ia.lock`
+    /// Statically verify contracts (`requires`/`ensures`), division safety, and fixed-array bounds (QF_LIA)
+    Verify {
+        /// Path to `.ia` file, `ia.toml`, or project directory (defaults to `.`)
+        file: Option<PathBuf>,
+        /// Emit structured JSON verification report
+        #[arg(long)]
+        json: bool,
+        /// Print generated SMT-LIB2 (QF_LIA) scripts for each proof obligation
+        #[arg(long)]
+        smt2: bool,
+        /// Invoke external `z3` SMT solver on unresolved obligations
+        #[arg(long)]
+        z3: bool,
+    },
+    /// Add a local path or Git/SemVer dependency to `ia.toml` and update `ia.lock`
     Add {
         name: String,
         #[arg(long)]
@@ -152,7 +172,18 @@ enum Cmd {
         git: Option<String>,
         #[arg(long)]
         rev: Option<String>,
+        /// SemVer version constraint (e.g. `^1.2.0`, `~0.4.0`, `>=1.0.0, <2.0.0`) for `--git` deps
+        #[arg(long)]
+        version: Option<String>,
         /// Project directory containing `ia.toml` (defaults to `.`)
+        #[arg(long)]
+        manifest: Option<PathBuf>,
+    },
+    /// Fetch and check out all Git/SemVer dependencies declared in `ia.toml` and update `ia.lock`
+    Install {
+        /// Project directory containing `ia.toml` (defaults to `.`)
+        dir: Option<PathBuf>,
+        /// Explicit project directory containing `ia.toml`
         #[arg(long)]
         manifest: Option<PathBuf>,
     },
@@ -205,6 +236,9 @@ enum Cmd {
         version: String,
         #[arg(short, long)]
         out: Option<PathBuf>,
+        /// Target triple (e.g. `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`)
+        #[arg(long)]
+        target: Option<String>,
         /// Embed DWARF debug info in the native binary
         #[arg(long)]
         debug: bool,
@@ -215,9 +249,15 @@ enum Cmd {
     UninstallAssoc,
 }
 
-/// Double-click entrypoint: serve MVU web apps in the browser, run everything else natively.
+/// Double-click entrypoint: serve MVU web apps in the browser, run `main()` (or tests) natively.
 fn launch(file: &Path) -> bool {
-    let bundle = match compile_frontend(file, false) {
+    let abs_file = fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    if let Some(parent) = abs_file.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::env::set_current_dir(parent);
+    }
+    let bundle = match compile_frontend(&abs_file, false) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("error: {e}");
@@ -229,26 +269,162 @@ fn launch(file: &Path) -> bool {
         return false;
     }
     if assoc::is_mvu_web_app(&bundle.checked) {
-        return report(dev_server::run_dev_cli_with_open(file, "127.0.0.1", 0, true).map(|()| String::new()))
-            == ExitCode::SUCCESS;
+        return report(
+            dev_server::run_dev_cli_with_open(&abs_file, "127.0.0.1", 0, true)
+                .map(|()| String::new()),
+        ) == ExitCode::SUCCESS;
     }
     let ir = ia_ir::lower(&bundle.program, &bundle.checked);
-    match run_module(&ir, "main", Target::Native) {
-        Ok(out) => {
-            print!("{}", out.stdout);
-            match out.trap {
-                Some(trap) => {
-                    eprintln!("runtime trap: {trap}");
-                    false
+    if ir.main_fn.is_some() {
+        match run_module(&ir, "main", Target::Native) {
+            Ok(out) => {
+                print!("{}", out.stdout);
+                match out.trap {
+                    Some(trap) => {
+                        eprintln!("runtime trap: {trap}");
+                        false
+                    }
+                    None => true,
                 }
-                None => true,
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                false
             }
         }
-        Err(e) => {
-            eprintln!("error: {e}");
-            false
+    } else if !ir.tests.is_empty() {
+        let mut all_ok = true;
+        let mut passed = 0usize;
+        let mut failed = 0usize;
+        for t in &ir.tests {
+            match run_module(&ir, &t.export_name, Target::Native) {
+                Ok(out) if out.trap.is_none() => {
+                    passed += 1;
+                    println!("  PASS  {}", t.display_name);
+                }
+                Ok(out) => {
+                    failed += 1;
+                    all_ok = false;
+                    println!(
+                        "  FAIL  {}: {}",
+                        t.display_name,
+                        out.trap.as_deref().unwrap_or("runtime trap")
+                    );
+                }
+                Err(e) => {
+                    failed += 1;
+                    all_ok = false;
+                    println!("  FAIL  {}: {e}", t.display_name);
+                }
+            }
+        }
+        println!("\n{passed} passed, {failed} failed");
+        all_ok
+    } else {
+        eprintln!(
+            "error: `{}` defines no `main` function, MVU app (`init`/`update`/`view`), or `test` blocks",
+            abs_file.display()
+        );
+        false
+    }
+}
+
+fn parse_z3_model(output: &str) -> Option<BTreeMap<String, i64>> {
+    let mut model = BTreeMap::new();
+    let lines: Vec<&str> = output.lines().collect();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i].trim();
+        if let Some(rest) = line.strip_prefix("(define-fun ") {
+            let mut parts = rest.split_whitespace();
+            if let Some(var) = parts.next() {
+                let mut val_text = String::new();
+                if line.ends_with(')') && line.matches('(').count() == line.matches(')').count() {
+                    if let Some(after_int) = rest.split("Int").nth(1) {
+                        let t = after_int.trim();
+                        val_text = t.strip_suffix(')').unwrap_or(t).trim().to_string();
+                    }
+                } else if i + 1 < lines.len() {
+                    i += 1;
+                    let t = lines[i].trim();
+                    val_text = t.strip_suffix(')').unwrap_or(t).trim().to_string();
+                }
+                let parsed = if let Some(neg) = val_text
+                    .strip_prefix("(- ")
+                    .and_then(|s| s.strip_suffix(')'))
+                {
+                    neg.trim().parse::<i64>().ok().map(|v| -v)
+                } else {
+                    val_text.parse::<i64>().ok()
+                };
+                if let Some(v) = parsed {
+                    model.insert(var.to_string(), v);
+                }
+            }
+        }
+        i += 1;
+    }
+    if model.is_empty() { None } else { Some(model) }
+}
+
+fn refine_verify_report_with_z3(report: &mut VerifyReport) -> Result<(), String> {
+    for ob in &mut report.obligations {
+        if ob.status != ProofStatus::Unknown || ob.smt2.trim().is_empty() {
+            continue;
+        }
+        let mut child = Command::new("z3")
+            .args(["-in", "-smt2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "`--z3` requested, but failed to invoke `z3` ({e}); install Z3 and ensure it is on PATH"
+                )
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(ob.smt2.as_bytes())
+                .map_err(|e| format!("failed sending SMT-LIB2 to `z3`: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting on `z3`: {e}"))?;
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let first_line = stdout.lines().next().unwrap_or("").trim();
+        match first_line {
+            "unsat" => {
+                ob.status = ProofStatus::Proved;
+                ob.counterexample = None;
+                ob.note = Some("proved by z3".into());
+            }
+            "sat" => {
+                ob.status = ProofStatus::Refuted;
+                ob.counterexample = parse_z3_model(&stdout);
+                ob.note = Some("refuted by z3".into());
+            }
+            other => {
+                ob.note = Some(format!("z3 returned `{other}`"));
+            }
         }
     }
+    report.proved = report
+        .obligations
+        .iter()
+        .filter(|o| o.status == ProofStatus::Proved)
+        .count();
+    report.refuted = report
+        .obligations
+        .iter()
+        .filter(|o| o.status == ProofStatus::Refuted)
+        .count();
+    report.unknown = report
+        .obligations
+        .iter()
+        .filter(|o| o.status == ProofStatus::Unknown)
+        .count();
+    Ok(())
 }
 
 fn report(r: Result<String, String>) -> ExitCode {
@@ -615,6 +791,26 @@ pub(crate) fn mcp_init_json(_client: &str) -> serde_json::Value {
 }
 
 fn main() -> ExitCode {
+    // Support direct `ia <file.ia>` execution (e.g. terminal shortcut or drag-and-drop onto `ia.exe`).
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw_args.len() == 2 {
+        let candidate = Path::new(&raw_args[1]);
+        let is_flag = raw_args[1]
+            .to_str()
+            .is_some_and(|s| s.starts_with('-'));
+        let is_ia = candidate
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("ia"));
+        if !is_flag && is_ia {
+            return if launch(candidate) {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            };
+        }
+    }
+
     let cli = Cli::parse();
     if let Some(file) = cli.launch {
         let ok = launch(&file);
@@ -690,7 +886,12 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Cmd::Build { file, target, out } => {
+        Cmd::Build {
+            file,
+            target,
+            out,
+            debug,
+        } => {
             let path = resolve_target_path(file);
             let bundle = match compile_frontend(&path, false) {
                 Ok(v) => v,
@@ -737,7 +938,8 @@ fn main() -> ExitCode {
                             bundle.entry_file.with_extension("")
                         }
                     });
-                    let obj_bytes = match compile_object(&ir) {
+                    let source_file = bundle.entry_file.display().to_string();
+                    let obj_bytes = match compile_object_for_target(&ir, None, &source_file, debug) {
                         Ok(b) => b,
                         Err(e) => {
                             eprintln!("cranelift codegen error: {e}");
@@ -746,7 +948,11 @@ fn main() -> ExitCode {
                     };
                     match link_native_executable(&obj_bytes, &out_path) {
                         Ok(built_path) => {
-                            println!("built native executable: {}", built_path.display());
+                            let dbg_note = if debug { " (with DWARF debug info)" } else { "" };
+                            println!(
+                                "built native executable: {}{dbg_note}",
+                                built_path.display()
+                            );
                             ExitCode::SUCCESS
                         }
                         Err(e) => {
@@ -918,26 +1124,141 @@ fn main() -> ExitCode {
                 }
             }
         }
+        Cmd::Verify {
+            file,
+            json,
+            smt2,
+            z3,
+        } => {
+            let path = resolve_target_path(file);
+            let bundle = match compile_frontend(&path, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            if has_errors(&bundle.diags) {
+                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, json);
+                return ExitCode::FAILURE;
+            }
+            let mut report = ia_ir::verify::verify_program(&bundle.program, &bundle.checked);
+            if z3 && let Err(e) = refine_verify_report_with_z3(&mut report) {
+                eprintln!("error: {e}");
+                return ExitCode::FAILURE;
+            }
+            let ok = !report.has_refuted();
+            if json {
+                let obligations: Vec<serde_json::Value> = report
+                    .obligations
+                    .iter()
+                    .map(|o| {
+                        let mut obj = serde_json::json!({
+                            "function": o.function,
+                            "kind": o.kind,
+                            "line": o.line,
+                            "description": o.description,
+                            "status": o.status.as_str(),
+                            "counterexample": o.counterexample,
+                            "note": o.note,
+                        });
+                        if smt2 {
+                            obj["smt2"] = serde_json::Value::String(o.smt2.clone());
+                        }
+                        obj
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "ok": ok,
+                    "proved": report.proved,
+                    "refuted": report.refuted,
+                    "unknown": report.unknown,
+                    "obligations": obligations,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload).unwrap());
+            } else {
+                for o in &report.obligations {
+                    println!(
+                        "  {:7} {} (line {}, {}): {}",
+                        o.status.as_str(),
+                        o.function,
+                        o.line,
+                        o.kind,
+                        o.description
+                    );
+                    if let Some(ref cex) = o.counterexample {
+                        let pairs: Vec<String> =
+                            cex.iter().map(|(k, v)| format!("{k}={v}")).collect();
+                        println!("          counterexample: {}", pairs.join(", "));
+                    }
+                    if let Some(ref note) = o.note {
+                        println!("          note: {note}");
+                    }
+                    if smt2 && !o.smt2.trim().is_empty() {
+                        println!("; --- SMT-LIB2 ({} line {} {}) ---", o.function, o.line, o.kind);
+                        print!("{}", o.smt2);
+                    }
+                }
+                if report.obligations.is_empty() {
+                    println!("0 proved, 0 refuted, 0 unknown (no proof obligations found)");
+                } else {
+                    println!(
+                        "\n{} proved, {} refuted, {} unknown",
+                        report.proved, report.refuted, report.unknown
+                    );
+                }
+            }
+            if ok {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
         Cmd::Add {
             name,
             path,
             git,
             rev,
+            version,
             manifest,
         } => {
             let root = manifest.unwrap_or_else(|| PathBuf::from("."));
-            match ia_project::add_dependency(
+            match ia_project::add_dependency_with_version(
                 &root,
                 &name,
                 path.as_deref(),
                 git.as_deref(),
                 rev.as_deref(),
+                version.as_deref(),
             ) {
                 Ok(lock_path) => {
                     println!(
                         "added dependency `{name}` to `ia.toml` and updated `{}`",
                         lock_path.display()
                     );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Cmd::Install { dir, manifest } => {
+            let root = manifest.or(dir).unwrap_or_else(|| PathBuf::from("."));
+            match ia_project::install_dependencies(&root) {
+                Ok(summary) => {
+                    if summary.is_empty() {
+                        println!("no dependencies declared in `ia.toml`; updated `ia.lock`");
+                    } else {
+                        for item in &summary {
+                            println!("  installed {item}");
+                        }
+                        println!(
+                            "installed {} dependency(ies) and updated `ia.lock`",
+                            summary.len()
+                        );
+                    }
                     ExitCode::SUCCESS
                 }
                 Err(e) => {
@@ -1094,7 +1415,15 @@ fn main() -> ExitCode {
             };
             report(repl::run_repl(t).map(|()| String::new()))
         }
-        Cmd::Package { file, format, name, version, out, debug } => {
+        Cmd::Package {
+            file,
+            format,
+            name,
+            version,
+            out,
+            target,
+            debug,
+        } => {
             let path = resolve_target_path(file);
             let bundle = match compile_frontend(&path, false) {
                 Ok(v) => v,
@@ -1106,22 +1435,32 @@ fn main() -> ExitCode {
             }
             let ir = ia_ir::lower(&bundle.program, &bundle.checked);
             let app_name = name.unwrap_or_else(|| {
-                bundle.entry_file.file_stem().map_or("ia-app".into(), |s| s.to_string_lossy().into_owned())
+                bundle
+                    .entry_file
+                    .file_stem()
+                    .map_or("ia-app".into(), |s| s.to_string_lossy().into_owned())
             });
+            let out_path = out.unwrap_or_else(|| PathBuf::from("dist").join(&app_name));
             let opts = package::PackageOptions {
                 format,
-                out_path: out.unwrap_or_else(|| PathBuf::from("dist")),
+                out_path,
                 app_name,
                 version,
-                target_triple: None,
+                target_triple: target,
                 source_file: bundle.entry_file.display().to_string(),
                 source_text: bundle.entry_source.clone(),
                 debug_info: debug,
             };
             report(package::build_package(&ir, &opts).map(|a| {
-                let note = a.cross_compiled_note.map(|n| format!("
-{n}")).unwrap_or_default();
-                format!("packaged {}: {}{note}", a.format_label, a.output_path.display())
+                let note = a
+                    .cross_compiled_note
+                    .map(|n| format!("\n{n}"))
+                    .unwrap_or_default();
+                format!(
+                    "packaged {}: {}{note}",
+                    a.format_label,
+                    a.output_path.display()
+                )
             }))
         }
         Cmd::InstallAssoc => report(assoc::install_file_association()),
@@ -1149,5 +1488,74 @@ mod tests {
         let cfg = mcp_init_json("claude");
         assert_eq!(cfg["mcpServers"]["ia"]["command"], "ia");
         assert_eq!(cfg["mcpServers"]["ia"]["args"][0], "mcp");
+    }
+
+    #[test]
+    fn cli_parses_v04_subcommands_and_flags() {
+        let cli_v = Cli::try_parse_from(["ia", "verify", "app.ia", "--json", "--smt2", "--z3"])
+            .expect("verify args");
+        assert!(matches!(
+            cli_v.cmd,
+            Some(Cmd::Verify {
+                json: true,
+                smt2: true,
+                z3: true,
+                ..
+            })
+        ));
+
+        let cli_add = Cli::try_parse_from([
+            "ia",
+            "add",
+            "kit",
+            "--git",
+            "https://example.com/kit.git",
+            "--version",
+            "^1.2.0",
+        ])
+        .expect("add --version");
+        assert!(matches!(
+            cli_add.cmd,
+            Some(Cmd::Add {
+                version: Some(ref v),
+                ..
+            }) if v == "^1.2.0"
+        ));
+
+        let cli_inst = Cli::try_parse_from(["ia", "install", "my_proj"]).expect("install");
+        assert!(matches!(cli_inst.cmd, Some(Cmd::Install { dir: Some(_), .. })));
+
+        let cli_build = Cli::try_parse_from(["ia", "build", "--target", "native", "--debug", "a.ia"])
+            .expect("build --debug");
+        assert!(matches!(cli_build.cmd, Some(Cmd::Build { debug: true, .. })));
+
+        let cli_pkg = Cli::try_parse_from([
+            "ia",
+            "package",
+            "--format",
+            "macos-dmg",
+            "--target",
+            "aarch64-apple-darwin",
+            "--debug",
+            "a.ia",
+        ])
+        .expect("package --target");
+        assert!(matches!(
+            cli_pkg.cmd,
+            Some(Cmd::Package {
+                format: package::PackageFormat::MacosDmg,
+                target: Some(ref t),
+                debug: true,
+                ..
+            }) if t == "aarch64-apple-darwin"
+        ));
+    }
+
+    #[test]
+    fn parses_z3_model_positive_and_negative_values() {
+        let sample = "sat\n(\n  (define-fun x () Int\n    (- 5))\n  (define-fun y () Int\n    12)\n)\n";
+        let m = parse_z3_model(sample).expect("model");
+        assert_eq!(m.get("x"), Some(&-5));
+        assert_eq!(m.get("y"), Some(&12));
     }
 }

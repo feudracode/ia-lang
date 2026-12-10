@@ -382,6 +382,40 @@ assert.equal(
   "midnight:gone:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
 );
 
+// 10. v0.4 Features inside Browser Playground WASM (receiver methods, dyn Trait, async/await, regex, dates)
+const v4Src = `
+trait Shape { fn area(self) -> i64 [pure] }
+struct Sq { s: i64 }
+struct Rect { w: i64, h: i64 }
+impl Shape for Sq { fn area(self) -> i64 [pure] { self.s * self.s } }
+impl Shape for Rect { fn area(self) -> i64 [pure] { self.w * self.h } }
+
+async fn twice(x: i64) -> i64 [pure] {
+    await yield_now()
+    x * 2
+}
+async fn compute() -> i64 [pure] {
+    let (a, b) = async_join(twice(10), twice(11))
+    a + b
+}
+
+pub fn main() [io] {
+    let words = "  vibe,code,ia  ".trim().split(",")
+    let n = words.map(|w: str| w.len()).filter(|k: i64| k > 2).len()
+    let shapes: List<dyn Shape> = [Sq { s: 3 }, Rect { w: 2, h: 5 }]
+    let total = shapes.map(|s: dyn Shape| s.area()).fold(0, |a: i64, b: i64| a + b)
+    let ok_re = "ia2026".regex_match("^[a-z]+\\\\d+$")
+    let iso = date_format_iso(date_from_ymd_hms(2026, 4, 9, 12, 0, 0, 0), 0)
+    println(f"{n}:{total}:{block_on(compute())}:{ok_re}:{iso}")
+}
+`;
+const v4Compiled = callCompiler("ia_compile_wasm", v4Src);
+assert.equal(v4Compiled.ok, true, "v0.4 snippet should compile inside browser WASM");
+const v4Rt = await instantiateIaWasm(v4Compiled.bytes);
+const v4Out = v4Rt.callEntry("main");
+assert.equal(v4Out.trap, null);
+assert.equal(v4Out.stdout, "2:19:42:true:2026-04-09T12:00:00Z\n");
+
 console.log(
   `PASS: Browser Playground WASM (${(compilerBytes.length / 1024).toFixed(1)} KiB) verified end-to-end! ` +
   `transfer compile=${compileMs.toFixed(2)}ms, MVU hot-reload+schema-hydration=${reloadMs.toFixed(2)}ms`

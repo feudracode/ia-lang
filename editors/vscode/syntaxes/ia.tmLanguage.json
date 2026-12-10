@@ -116,11 +116,11 @@
       "patterns": [
         {
           "name": "keyword.control.ia",
-          "match": "\\b(if|else|match|for|in|while|return|break|continue|assert)\\b"
+          "match": "\\b(if|else|match|for|in|while|return|break|continue|assert|await)\\b"
         },
         {
           "name": "keyword.declaration.ia",
-          "match": "\\b(fn|let|mut|type|struct|enum|trait|impl|extern|pub|use|test)\\b"
+          "match": "\\b(fn|let|mut|type|struct|enum|trait|impl|extern|pub|use|test|async|dyn)\\b"
         },
         {
           "name": "variable.language.self.ia",
@@ -148,7 +148,7 @@
         },
         {
           "name": "support.type.stdlib.ia",
-          "match": "\\b(Option|Result|List|Map|Rc|Arena|Buffer|Html|Channel|Task)\\b"
+          "match": "\\b(Option|Result|List|Map|Rc|Arena|Buffer|Html|Channel|Task|Future)\\b"
         },
         {
           "name": "entity.name.type.ia",
@@ -160,15 +160,15 @@
       "patterns": [
         {
           "name": "support.function.builtin.io.ia",
-          "match": "\\b(print|println|storage_set|storage_get|storage_remove)\\b"
+          "match": "\\b(print|println|storage_set|storage_get|storage_remove|env_get|args_len|args_get|clock_ms|time_now_ms|time_local_offset_min|sleep_ms)\\b"
         },
         {
           "name": "support.function.builtin.pure.ia",
-          "match": "\\b(abs|min|max|str_len|str_concat|str_eq|str_slice|str_contains|str_starts_with|str_ends_with|str_trim|str_split|str_replace|str_index_of|str_parse_i64|str_parse_f64|str_to_upper|str_to_lower|str_repeat|str_char_at|hash_fnv64|hash_sha256|rand_next|json_escape|json_get_str|json_get_i64|json_get_f64|json_get_bool|json_get_raw|json_array_items|json_is_valid|i64_to_f64|f64_to_i64|i64_to_str|u64_to_str|f64_to_str|bool_to_str|list_new|list_push|list_pop|list_len|list_get|list_set|list_map|list_filter|list_fold|list_find|list_any|list_all|map_new|map_set|map_get|map_has|map_len|map_remove|rc_new|rc_clone|rc_get|rc_count|rc_drop|arena_new|arena_alloc|arena_used|arena_cap|arena_reset|arena_free|buf_new|buf_len|buf_get_u8|buf_set_u8|buf_get_i64|buf_set_i64|buf_free|chan_new|chan_send|chan_recv|chan_len|chan_close|chan_is_closed|spawn|join|task_is_done|heap_live_allocs|heap_live_bytes|el|text|div|span|h1|p|btn|btn_attrs|input|on_click|on_input|on_submit|attr|attrs_join|html_to_str)\\b"
+          "match": "\\b(abs|min|max|str_len|str_concat|str_eq|str_slice|str_contains|str_starts_with|str_ends_with|str_trim|str_split|str_replace|str_index_of|str_parse_i64|str_parse_f64|str_to_upper|str_to_lower|str_repeat|str_char_at|str_chars_len|str_char_nth|str_chars|str_graphemes_len|str_graphemes|str_slice_chars|regex_is_match|regex_find|regex_find_all|regex_replace|date_format_iso|date_parse_iso|date_from_ymd_hms|date_parts|date_weekday|date_add_days|url_query_get|url_encode|url_decode|yield_now|block_on|async_join|size_of|align_of|hash_fnv64|hash_sha256|rand_next|json_escape|json_get_str|json_get_i64|json_get_f64|json_get_bool|json_get_raw|json_array_items|json_is_valid|i64_to_f64|f64_to_i64|i64_to_str|u64_to_str|f64_to_str|bool_to_str|list_new|list_push|list_pop|list_len|list_get|list_set|list_map|list_filter|list_fold|list_find|list_any|list_all|map_new|map_set|map_get|map_has|map_len|map_remove|rc_new|rc_clone|rc_get|rc_count|rc_drop|arena_new|arena_alloc|arena_used|arena_cap|arena_reset|arena_free|buf_new|buf_len|buf_get_u8|buf_set_u8|buf_get_i64|buf_set_i64|buf_free|chan_new|chan_send|chan_recv|chan_try_recv|chan_len|chan_close|chan_is_closed|spawn|join|task_is_done|heap_live_allocs|heap_live_bytes|el|text|div|span|h1|p|btn|btn_attrs|input|on_click|on_input|on_submit|attr|attrs_join|html_to_str)\\b"
         },
         {
           "name": "support.function.builtin.side.ia",
-          "match": "\\b(fs_read|fs_write|fs_exists|fs_remove|fs_list_dir|net_http_get|net_http_post|http_listen|http_local_port|http_accept|http_req_method|http_req_path|http_req_body|http_respond|http_close|env_get|args_len|args_get|clock_ms)\\b"
+          "match": "\\b(fs_read|fs_write|fs_exists|fs_remove|fs_list_dir|db_open|db_exec|db_exec_params|db_query|db_query_params|db_close|net_http_get|net_http_post|net_http_put|net_http_patch|net_http_delete|net_http_request|http_listen|http_local_port|http_accept|http_req_method|http_req_path|http_req_body|http_req_header|http_req_query|http_req_query_param|http_respond|http_respond_headers|http_close|ws_connect|ws_send|ws_recv|ws_close|http_upgrade_ws)\\b"
         },
         {
           "name": "support.function.builtin.unsafe.ia",
@@ -210,7 +210,7 @@
         },
         {
           "name": "keyword.operator.range.ia",
-          "match": "\\.\\."
+          "match": "\\.\\.=?"
         },
         {
           "name": "keyword.operator.try.ia",

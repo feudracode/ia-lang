@@ -40,7 +40,7 @@ clap = { version = "4.6", features = ["derive"] }
 wasm-encoder = "0.263.0"
 wasmparser = "0.263.0"
 wasmtime = "51.0.0"
-cranelift-codegen = "0.138.0"
+cranelift-codegen = { version = "0.138.0", features = ["x86", "arm64"] }
 cranelift-frontend = "0.138.0"
 cranelift-module = "0.138.0"
 cranelift-jit = "0.138.0"

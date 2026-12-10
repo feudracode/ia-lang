@@ -70,7 +70,7 @@ pub fn parse_manifest(text: &str, root_dir: &Path) -> Result<IaManifest, String>
                     let inner = &val[1..val.len() - 1];
                     let mut path_val = None;
                     let mut git_val = None;
-                    for pair in inner.split(',') {
+                    for pair in pkg::split_inline_table_pairs(inner) {
                         if let Some((dk, dv)) = pair.split_once('=') {
                             match dk.trim() {
                                 "path" => path_val = Some(unquote_toml(dv.trim())?),

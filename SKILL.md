@@ -290,17 +290,19 @@ test "v0.4 methods, dyn and async" {
 ## CLI & AI Agent Tooling
 
 - `ia new <dir> [--template cli|web|api]` — scaffold a CLI, `@hot_reload` Web MVU, or HTTP JSON API project.
-- `ia add <name> [--path <dir> | --git <url> --rev <rev>]` — update `ia.toml` & deterministic `ia.lock`.
+- `ia add <name> [--path <dir> | --git <url> [--version "^1.2.0" | --rev <rev>]]` / `ia install [dir]` — resolve Git/SemVer deps and update `ia.toml` & deterministic `ia.lock`.
 - `ia check --json [path]` — structured diagnostics (`E0001–E0504`) with `expected`, `found`, `in_scope_alternatives`, `suggested_patches`, and `spec_ref`.
+- `ia verify [path] [--json] [--smt2] [--z3]` — static QF_LIA contract, division-by-zero, and array-bounds prover.
 - `ia fix <file.ia> [--dry-run] [--json]` — automatically apply compiler-emitted `suggested_patches` in cascading passes.
 - `ia watch [path] [--fuzz N] [--once]` — continuous check + dual-backend test + fuzzer runner.
 - `ia surface <file.ia>` — compact public API outline (strips function bodies to save 5x–10x context tokens).
 - `ia test --target both --fuzz 64 --json <file.ia>` — runs all tests + property-based contract fuzzing on BOTH WASM and Cranelift Native.
 - `ia fuzz <file.ia> --cases 100 --target both --json` — fuzzes every contracted `[pure]` function and reports reproducible counterexamples.
 - `ia dev <app.ia>` — `<20 ms` Hot Reload WebAssembly dev server preserving `@hot_reload` `State` across code edits.
-- `ia mcp` / `ia mcp init --client claude|cursor|antigravity` — built-in MCP server (`ia_check`, `ia_surface`, `ia_test`, `ia_fuzz`, `ia_run`, `ia_fix`) and config generator.
+- `ia mcp` / `ia mcp init --client claude|cursor|antigravity` — built-in MCP server (`ia_check`, `ia_surface`, `ia_test`, `ia_fuzz`, `ia_run`, `ia_fix`, `ia_verify`) and config generator.
 - `ia lsp` — built-in Language Server Protocol server over stdio (diagnostics, quick-fix patches, hover, completion, formatting, symbols, go-to-definition).
 - `ia run --target wasm|native <file.ia>` — compiles and executes `main()`.
-- `ia build --target wasm|native <file.ia>` — emits `.wasm` module or standalone native executable.
+- `ia build --target wasm|native [--debug] <file.ia>` — emits `.wasm` module or standalone native executable (with optional DWARF v4 debug info).
 - `ia fmt <file.ia>` — canonical formatter.
-- `ia repl` — interactive REPL; `ia package <file.ia> --format windows-zip|linux-deb|linux-app-image|linux-tar|macos-app|macos-dmg` — distributable app; `ia install-assoc` — double-click `.ia` files to run them.
+- `ia repl` — interactive REPL; `ia package <file.ia> --format windows-zip|linux-deb|linux-app-image|linux-tar|macos-app|macos-dmg [--target <triple>] [--debug]` — distributable app; `ia install-assoc` — double-click `.ia` files to run them.
+- Full / condensed AI coding manuals: `doc_ia/full/IA_FULL_MANUAL.md` (exhaustive) & `doc_ia/lite/IA_LITE_MANUAL.md` (low-token).

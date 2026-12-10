@@ -2,12 +2,72 @@
 //! for Cranelift native object files using `gimli::write` + `object::write`.
 
 use gimli::write::{
-    Address, AttributeValue, DwarfUnit, EndianVec, LineProgram, LineString, Sections,
+    Address, AttributeValue, DwarfUnit, EndianVec, LineProgram, LineString, Sections, Writer,
 };
 use gimli::{Encoding, Format, LineEncoding, LittleEndian};
 use ia_ir::IrModule;
-use object::write::{Object, SectionId, StandardSegment, SymbolId};
-use object::{BinaryFormat, SectionKind};
+use object::write::{Object, Relocation, SectionId, StandardSegment, SymbolId};
+use object::{BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
+
+#[derive(Clone)]
+struct DwarfReloc {
+    offset: u64,
+    size: u8,
+    symbol: usize,
+    addend: i64,
+}
+
+#[derive(Clone)]
+struct DwarfWriter {
+    buf: EndianVec<LittleEndian>,
+    relocs: Vec<DwarfReloc>,
+}
+
+impl DwarfWriter {
+    fn new() -> Self {
+        Self {
+            buf: EndianVec::new(LittleEndian),
+            relocs: Vec::new(),
+        }
+    }
+}
+
+impl Writer for DwarfWriter {
+    type Endian = LittleEndian;
+
+    fn endian(&self) -> Self::Endian {
+        LittleEndian
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> gimli::write::Result<()> {
+        self.buf.write(bytes)
+    }
+
+    fn write_at(&mut self, offset: usize, bytes: &[u8]) -> gimli::write::Result<()> {
+        self.buf.write_at(offset, bytes)
+    }
+
+    fn write_address(&mut self, address: Address, size: u8) -> gimli::write::Result<()> {
+        let sz = usize::from(size).min(8);
+        match address {
+            Address::Constant(val) => self.buf.write(&val.to_le_bytes()[..sz]),
+            Address::Symbol { symbol, addend } => {
+                let offset = self.len() as u64;
+                self.relocs.push(DwarfReloc {
+                    offset,
+                    size,
+                    symbol,
+                    addend,
+                });
+                self.buf.write(&0u64.to_le_bytes()[..sz])
+            }
+        }
+    }
+}
 
 /// Append DWARF v4 debug sections (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`)
 /// to a Cranelift `object::write::Object` describing all user functions and their IA source locations.
@@ -106,7 +166,7 @@ pub fn emit_dwarf_sections(
 
     dwarf.unit.line_program = line_program;
 
-    let mut sections = Sections::new(EndianVec::new(LittleEndian));
+    let mut sections = Sections::new(DwarfWriter::new());
     dwarf
         .write(&mut sections)
         .map_err(|e| format!("DWARF write error: {e:?}"))?;
@@ -114,26 +174,43 @@ pub fn emit_dwarf_sections(
     let is_macho = obj.format() == BinaryFormat::MachO;
     let mut section_ids: Vec<(gimli::SectionId, SectionId)> = Vec::new();
 
-    sections
-        .for_each(|id, data| -> Result<(), String> {
-            if data.slice().is_empty() {
-                return Ok(());
+    sections.for_each(|id, writer| -> Result<(), String> {
+        let data = writer.buf.slice();
+        if data.is_empty() {
+            return Ok(());
+        }
+        let name = if is_macho {
+            id.name().replace(".debug_", "__debug_")
+        } else {
+            id.name().to_string()
+        };
+        let segment = if is_macho {
+            b"__DWARF".to_vec()
+        } else {
+            obj.segment_name(StandardSegment::Debug).to_vec()
+        };
+        let sec_id = obj.add_section(segment, name.into_bytes(), SectionKind::Debug);
+        obj.append_section_data(sec_id, data, 1);
+        for reloc in &writer.relocs {
+            if let Some(&(_, sym_id, _, _, _)) = fn_symbols.get(reloc.symbol) {
+                let _ = obj.add_relocation(
+                    sec_id,
+                    Relocation {
+                        offset: reloc.offset,
+                        symbol: sym_id,
+                        addend: reloc.addend,
+                        flags: RelocationFlags::Generic {
+                            kind: RelocationKind::Absolute,
+                            encoding: RelocationEncoding::Generic,
+                            size: reloc.size * 8,
+                        },
+                    },
+                );
             }
-            let name = if is_macho {
-                id.dwo_name().unwrap_or_else(|| id.name()).replace(".debug_", "__debug_")
-            } else {
-                id.name().to_string()
-            };
-            let segment = if is_macho {
-                b"__DWARF".to_vec()
-            } else {
-                obj.segment_name(StandardSegment::Debug).to_vec()
-            };
-            let sec_id = obj.add_section(segment, name.into_bytes(), SectionKind::Debug);
-            obj.append_section_data(sec_id, data.slice(), 1);
-            section_ids.push((id, sec_id));
-            Ok(())
-        })?;
+        }
+        section_ids.push((id, sec_id));
+        Ok(())
+    })?;
 
     Ok(())
 }

@@ -2,7 +2,7 @@
 //! OS file-association installer (`ia install-assoc` / `ia uninstall-assoc`) for
 //! Windows (HKCU Registry), Linux (XDG MIME + `.desktop`), and macOS (`IA Runner.app`).
 
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -23,7 +23,11 @@ pub fn open_browser(url: &str) {
 }
 
 /// Pause the console window after double-click execution so output stays visible.
+/// Skips pausing when stdin is not an interactive terminal or `IA_NO_PAUSE` is set.
 pub fn pause_before_exit(exit_ok: bool) {
+    if std::env::var_os("IA_NO_PAUSE").is_some() || !io::stdin().is_terminal() {
+        return;
+    }
     let status = if exit_ok { "0 (ok)" } else { "1 (error)" };
     print!("\n[IA finished with exit code {status} — press Enter to close]");
     let _ = io::stdout().flush();
@@ -238,5 +242,29 @@ pub fn uninstall_file_association() -> Result<String, String> {
         let _ = std::fs::remove_file(PathBuf::from(&home).join(".local/share/mime/packages/ia-lang.xml"));
         let _ = std::fs::remove_file(PathBuf::from(&home).join(".local/share/applications/ia-runner.desktop"));
         Ok("Removed Linux XDG `.ia` file association.".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_mvu_vs_cli_programs() {
+        let mvu = r#"
+@hot_reload
+pub struct State { n: i64 }
+pub fn init() -> State [pure] { State { n: 0 } }
+pub fn update(s: State, ev: str) -> State [pure] { s }
+pub fn view(s: State) -> Html [pure] { text("ok") }
+"#;
+        let parsed_mvu = ia_parser::parse(mvu, "mvu.ia");
+        let checked_mvu = ia_typeck::check(&parsed_mvu.program, mvu, "mvu.ia");
+        assert!(is_mvu_web_app(&checked_mvu));
+
+        let cli = "pub fn main() [io] { println(42) }\n";
+        let parsed_cli = ia_parser::parse(cli, "cli.ia");
+        let checked_cli = ia_typeck::check(&parsed_cli.program, cli, "cli.ia");
+        assert!(!is_mvu_web_app(&checked_cli));
     }
 }

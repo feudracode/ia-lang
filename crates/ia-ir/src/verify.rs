@@ -1443,7 +1443,7 @@ pub fn verify_program(program: &Program, checked: &CheckedProgram) -> VerifyRepo
                 counterexample: found_cex,
                 smt2: last_smt2,
                 note: if overall == ProofStatus::Unknown {
-                    Some("non-linear or loop-dependent; try `--solver z3`".into())
+                    Some("non-linear or loop-dependent; try `--z3`".into())
                 } else {
                     None
                 },
