@@ -4499,7 +4499,8 @@ impl<'a> Checker<'a> {
                             let a = self.check_expr(&args[0], Some(&Ty::I64));
                             self.expect_type(&Ty::I64, &a, args[0].span, "`.char_at` expects `i64`");
                         }
-                        Some(Ty::Option(Box::new(Ty::Str)))
+                        // Lowered to `str_char_at`: the byte value, like the free function.
+                        Some(Ty::Option(Box::new(Ty::I64)))
                     }
                     "replace" | "regex_replace" => {
                         if check_arity(self, 2) {

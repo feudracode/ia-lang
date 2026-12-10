@@ -10473,6 +10473,13 @@ fn is_scalar_read_method(method: &str) -> bool {
     )
 }
 
+/// `xs.push(v)` / `m.set(k, v)` borrow the receiver exactly like `list_push(xs, v)` / `map_set(m, k, v)`.
+fn is_borrowing_method(method: &str) -> bool {
+    ["list_", "map_", "buf_", "arena_", "chan_"]
+        .iter()
+        .any(|prefix| is_borrowing_first_arg(&format!("{prefix}{method}")))
+}
+
 fn is_borrowing_first_arg(fn_name: &str) -> bool {
     matches!(
         fn_name,
@@ -10565,7 +10572,7 @@ fn expr_escapes(cx: &EscCx, name: &str, expr: &Expr) -> bool {
             }
             if let ExprKind::Field { target, field } = &callee.kind
                 && direct(target)
-                && is_scalar_read_method(field)
+                && (is_scalar_read_method(field) || is_borrowing_method(field))
             {
                 return args.iter().any(|a| expr_escapes(cx, name, a));
             }

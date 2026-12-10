@@ -855,7 +855,7 @@ const BUILTIN_DOCS: &[(&str, &str, &str)] = &[
     ("str_to_upper", "fn str_to_upper(s: str) -> str [pure]", "Uppercase ASCII characters in `s`."),
     ("str_to_lower", "fn str_to_lower(s: str) -> str [pure]", "Lowercase ASCII characters in `s`."),
     ("str_repeat", "fn str_repeat(s: str, count: i64) -> str [pure]", "Repeat string `s` `count` times."),
-    ("str_char_at", "fn str_char_at(s: str, idx: i64) -> str [pure]", "Return single-byte ASCII string at byte offset `idx` (or empty if OOB)."),
+    ("str_char_at", "fn str_char_at(s: str, idx: i64) -> Option<i64> [pure]", "Byte value at offset `idx`, or `none` when out of bounds."),
     ("str_parse_f64", "fn str_parse_f64(s: str) -> Result<f64, str> [pure]", "Parse floating-point decimal string into `f64`."),
     ("hash_fnv64", "fn hash_fnv64(s: str) -> u64 [pure]", "Compute deterministic 64-bit FNV-1a hash."),
     ("hash_sha256", "fn hash_sha256(s: str) -> str [pure]", "Compute lowercase 64-char FIPS 180-4 SHA-256 hex digest."),

@@ -2102,3 +2102,27 @@ pub fn main() [io] {
     assert!(out.trap.is_none(), "{out:?}");
     assert!(out.stdout.ends_with("20 leaked=0\nkept1|stored2\n"), "{out:?}");
 }
+
+#[test]
+fn parity_v4_char_at_method_matches_builtin_and_mutating_methods_free_receivers() {
+    let out = eval_parity(
+        r#"
+pub fn main() [io] {
+    let a = "abcd"
+    let b = "abce"
+    println(a.char_at(3) != b.char_at(3))
+    println(a.char_at(0) == str_char_at(a, 0))
+    let base = heap_live_allocs()
+    for i in 0..50 {
+        let xs = [i, i + 1]
+        xs.push(i)
+        let m: Map<i64, i64> = map_new()
+        m.set(1, xs.len())
+    }
+    println(heap_live_allocs() - base)
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert_eq!(out.stdout, "true\ntrue\n0\n");
+}
