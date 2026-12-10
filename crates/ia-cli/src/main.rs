@@ -1,8 +1,11 @@
 //! Command-line interface for the IA programming language (`ia`).
 
+mod assoc;
 mod dev_server;
 mod lsp;
 mod mcp;
+mod package;
+mod repl;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use ia_codegen_cranelift::{compile_object, link_native_executable};
@@ -21,9 +24,13 @@ use std::process::ExitCode;
     version,
     about = "The IA (.ia) compiler — AI-first, dual-backend (WASM + Cranelift native) language"
 )]
+#[command(arg_required_else_help = true)]
 struct Cli {
+    /// Run a `.ia` file as if double-clicked (used by `ia install-assoc`)
+    #[arg(long, hide = true, value_name = "FILE")]
+    launch: Option<PathBuf>,
     #[command(subcommand)]
-    cmd: Cmd,
+    cmd: Option<Cmd>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -182,6 +189,81 @@ enum Cmd {
     },
     /// Run the built-in Language Server Protocol (LSP) server over stdio for editors/IDEs
     Lsp,
+    /// Interactive read-eval-print loop
+    Repl {
+        #[arg(long, value_enum, default_value = "native")]
+        target: TargetArg,
+    },
+    /// Package a program as a distributable app (zip, tar, deb, AppImage, .app, dmg)
+    Package {
+        file: Option<PathBuf>,
+        #[arg(long, value_enum)]
+        format: package::PackageFormat,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "0.1.0")]
+        version: String,
+        #[arg(short, long)]
+        out: Option<PathBuf>,
+        /// Embed DWARF debug info in the native binary
+        #[arg(long)]
+        debug: bool,
+    },
+    /// Register `.ia` files to open with `ia` (double-click to run)
+    InstallAssoc,
+    /// Remove the `.ia` file association
+    UninstallAssoc,
+}
+
+/// Double-click entrypoint: serve MVU web apps in the browser, run everything else natively.
+fn launch(file: &Path) -> bool {
+    let bundle = match compile_frontend(file, false) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return false;
+        }
+    };
+    if has_errors(&bundle.diags) {
+        print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, false);
+        return false;
+    }
+    if assoc::is_mvu_web_app(&bundle.checked) {
+        return report(dev_server::run_dev_cli_with_open(file, "127.0.0.1", 0, true).map(|()| String::new()))
+            == ExitCode::SUCCESS;
+    }
+    let ir = ia_ir::lower(&bundle.program, &bundle.checked);
+    match run_module(&ir, "main", Target::Native) {
+        Ok(out) => {
+            print!("{}", out.stdout);
+            match out.trap {
+                Some(trap) => {
+                    eprintln!("runtime trap: {trap}");
+                    false
+                }
+                None => true,
+            }
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            false
+        }
+    }
+}
+
+fn report(r: Result<String, String>) -> ExitCode {
+    match r {
+        Ok(msg) => {
+            if !msg.is_empty() {
+                println!("{msg}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn resolve_target_path(file: Option<PathBuf>) -> PathBuf {
@@ -534,7 +616,15 @@ pub(crate) fn mcp_init_json(_client: &str) -> serde_json::Value {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.cmd {
+    if let Some(file) = cli.launch {
+        let ok = launch(&file);
+        assoc::pause_before_exit(ok);
+        return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    let Some(cmd) = cli.cmd else {
+        return ExitCode::FAILURE; // unreachable: clap prints help when no args are given
+    };
+    match cmd {
         Cmd::Check { file, json } => {
             let target = resolve_target_path(file);
             let bundle = match compile_frontend(&target, false) {
@@ -997,6 +1087,45 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Cmd::Repl { target } => {
+            let t = match target {
+                TargetArg::Wasm => Target::Wasm,
+                TargetArg::Native => Target::Native,
+            };
+            report(repl::run_repl(t).map(|()| String::new()))
+        }
+        Cmd::Package { file, format, name, version, out, debug } => {
+            let path = resolve_target_path(file);
+            let bundle = match compile_frontend(&path, false) {
+                Ok(v) => v,
+                Err(e) => return report(Err(e)),
+            };
+            if has_errors(&bundle.diags) {
+                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, false);
+                return ExitCode::FAILURE;
+            }
+            let ir = ia_ir::lower(&bundle.program, &bundle.checked);
+            let app_name = name.unwrap_or_else(|| {
+                bundle.entry_file.file_stem().map_or("ia-app".into(), |s| s.to_string_lossy().into_owned())
+            });
+            let opts = package::PackageOptions {
+                format,
+                out_path: out.unwrap_or_else(|| PathBuf::from("dist")),
+                app_name,
+                version,
+                target_triple: None,
+                source_file: bundle.entry_file.display().to_string(),
+                source_text: bundle.entry_source.clone(),
+                debug_info: debug,
+            };
+            report(package::build_package(&ir, &opts).map(|a| {
+                let note = a.cross_compiled_note.map(|n| format!("
+{n}")).unwrap_or_default();
+                format!("packaged {}: {}{note}", a.format_label, a.output_path.display())
+            }))
+        }
+        Cmd::InstallAssoc => report(assoc::install_file_association()),
+        Cmd::UninstallAssoc => report(assoc::uninstall_file_association()),
     }
 }
 

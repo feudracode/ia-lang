@@ -416,9 +416,20 @@ pub fn start_dev_server(file: PathBuf, host: &str, port: u16) -> Result<DevServe
 
 /// Blocking CLI entrypoint for `ia dev <app.ia>`.
 pub fn run_dev_cli(file: &Path, host: &str, port: u16) -> Result<(), String> {
+    run_dev_cli_with_open(file, host, port, false)
+}
+
+/// Blocking CLI entrypoint for `ia dev` or double-click MVU launch (optionally opening the browser).
+pub fn run_dev_cli_with_open(
+    file: &Path,
+    host: &str,
+    port: u16,
+    auto_open_browser: bool,
+) -> Result<(), String> {
     let handle = start_dev_server(file.to_path_buf(), host, port)?;
+    let url = format!("http://{}", handle.addr);
     let snap = handle.shared.snapshot.lock().unwrap().clone();
-    println!("IA Hot Reload dev server running at http://{}", handle.addr);
+    println!("IA Hot Reload dev server running at {url}");
     println!("Watching: {}", file.display());
     if snap.ok {
         println!(
@@ -430,6 +441,9 @@ pub fn run_dev_cli(file: &Path, host: &str, port: u16) -> Result<(), String> {
             "Initial build failed with {} diagnostic(s) — waiting for fixes...",
             snap.diagnostics.len()
         );
+    }
+    if auto_open_browser {
+        crate::assoc::open_browser(&url);
     }
     println!("Press Ctrl+C to stop.");
 

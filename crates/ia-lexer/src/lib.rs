@@ -38,6 +38,9 @@ pub enum TokenKind {
     Ensures,
     Test,
     Assert,
+    Async,
+    Await,
+    Dyn,
 
     // Literals & Identifiers
     Ident(String),
@@ -59,6 +62,7 @@ pub enum TokenKind {
     Semicolon,
     Dot,
     DotDot,
+    DotDotEq,
     At,
     Question,
     Arrow,    // ->
@@ -231,6 +235,17 @@ impl<'a> Lexer<'a> {
     }
 
     fn lex_all(&mut self) {
+        // Skip optional Unix shebang line (`#!/usr/bin/env ia`) at start of file
+        if self.pos == 0 && self.peek() == Some(b'#') && self.peek_next() == Some(b'!') {
+            while let Some(c) = self.peek() {
+                if c == b'\n' {
+                    self.saw_newline = true;
+                    self.advance_char();
+                    break;
+                }
+                self.advance_char();
+            }
+        }
         loop {
             self.skip_whitespace_and_comments();
             let newline_before = std::mem::take(&mut self.saw_newline);
@@ -330,7 +345,12 @@ impl<'a> Lexer<'a> {
                     self.advance_char();
                     if self.peek() == Some(b'.') {
                         self.advance_char();
-                        TokenKind::DotDot
+                        if self.peek() == Some(b'=') {
+                            self.advance_char();
+                            TokenKind::DotDotEq
+                        } else {
+                            TokenKind::DotDot
+                        }
                     } else {
                         TokenKind::Dot
                     }
@@ -693,6 +713,9 @@ impl<'a> Lexer<'a> {
             "ensures" => TokenKind::Ensures,
             "test" => TokenKind::Test,
             "assert" => TokenKind::Assert,
+            "async" => TokenKind::Async,
+            "await" => TokenKind::Await,
+            "dyn" => TokenKind::Dyn,
             _ => TokenKind::Ident(text.to_string()),
         }
     }

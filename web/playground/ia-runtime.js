@@ -87,6 +87,7 @@ export function writeIaStr(instance, str) {
 export async function instantiateIaWasm(wasmBytes) {
   let stdout = "";
   let trap = null;
+  let traceStack = [];
   let instanceRef = null;
 
   const imports = {
@@ -112,11 +113,22 @@ export async function instantiateIaWasm(wasmBytes) {
         stdout += "\n";
       },
       trap(ptr) {
-        if (instanceRef) {
-          trap = readIaStr(instanceRef.exports.memory, ptr);
-        } else {
-          trap = "runtime trap";
+        let msg = instanceRef ? readIaStr(instanceRef.exports.memory, ptr) : "runtime trap";
+        if (traceStack.length > 0) {
+          msg += "\nstack backtrace:";
+          for (let i = traceStack.length - 1, idx = 0; i >= 0; i--, idx++) {
+            msg += `\n  ${idx}: ${traceStack[i]}`;
+          }
         }
+        trap = msg;
+      },
+      trace_push(ptr) {
+        if (instanceRef && traceStack.length < 128) {
+          traceStack.push(readIaStr(instanceRef.exports.memory, ptr));
+        }
+      },
+      trace_pop() {
+        traceStack.pop();
       },
       f64_to_str(v) {
         if (!instanceRef) return 0n;
@@ -132,6 +144,69 @@ export async function instantiateIaWasm(wasmBytes) {
       },
       clock_ms() {
         return BigInt(Date.now());
+      },
+      time_local_offset_min() {
+        return BigInt(-new Date().getTimezoneOffset());
+      },
+      sleep_ms() {
+        return 0n;
+      },
+      net_http_put() {
+        return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
+      },
+      net_http_patch() {
+        return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
+      },
+      net_http_delete() {
+        return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
+      },
+      net_http_request() {
+        return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
+      },
+      http_req_header() {
+        return writeSandboxNone(instanceRef);
+      },
+      http_req_query() {
+        return writeSandboxStr(instanceRef, "");
+      },
+      http_req_query_param() {
+        return writeSandboxNone(instanceRef);
+      },
+      http_respond_headers() {
+        return writeSandboxErr(instanceRef, "TCP listeners unavailable in browser sandbox");
+      },
+      ws_connect() {
+        return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
+      },
+      ws_send() {
+        return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
+      },
+      ws_recv() {
+        return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
+      },
+      ws_close() {
+        return 0n;
+      },
+      http_upgrade_ws() {
+        return writeSandboxErr(instanceRef, "TCP listeners unavailable in browser sandbox");
+      },
+      db_open() {
+        return writeSandboxErr(instanceRef, "SQLite unavailable in browser sandbox");
+      },
+      db_exec() {
+        return writeSandboxErr(instanceRef, "SQLite unavailable in browser sandbox");
+      },
+      db_exec_params() {
+        return writeSandboxErr(instanceRef, "SQLite unavailable in browser sandbox");
+      },
+      db_query() {
+        return writeSandboxErr(instanceRef, "SQLite unavailable in browser sandbox");
+      },
+      db_query_params() {
+        return writeSandboxErr(instanceRef, "SQLite unavailable in browser sandbox");
+      },
+      db_close() {
+        return 0n;
       },
       args_len() {
         return 0n;
@@ -305,6 +380,7 @@ export async function instantiateIaWasm(wasmBytes) {
     resetOutput() {
       stdout = "";
       trap = null;
+      traceStack = [];
     },
     getOutput() {
       return { stdout, trap };
@@ -312,6 +388,7 @@ export async function instantiateIaWasm(wasmBytes) {
     callEntry(name) {
       stdout = "";
       trap = null;
+      traceStack = [];
       const fn = instance.exports[name];
       if (typeof fn !== "function") {
         return { stdout: "", trap: `export \`${name}\` not found` };

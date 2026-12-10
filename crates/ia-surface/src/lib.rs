@@ -92,7 +92,11 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                     format!("<{}>", tr.type_params.join(", "))
                 };
                 out.push_str(&format!("  {attrs}{vis}trait {}{tp} {{\n", tr.name));
+                for at in &tr.assoc_types {
+                    out.push_str(&format!("    type {at}\n"));
+                }
                 for m in &tr.methods {
+                    let async_kw = if m.is_async { "async " } else { "" };
                     let params: Vec<String> = m
                         .params
                         .iter()
@@ -110,7 +114,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                         .map(|r| format!(" -> {}", format_type_expr(r)))
                         .unwrap_or_default();
                     out.push_str(&format!(
-                        "    fn {}({}){ret} {}\n",
+                        "    {async_kw}fn {}({}){ret} {}\n",
                         m.name,
                         params.join(", "),
                         m.effects
@@ -183,6 +187,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
             Item::Fn(f) if opts.include_private || f.is_pub => {
                 let attrs = format_attr_prefix(&f.attrs);
                 let vis = if f.is_pub { "pub " } else { "" };
+                let async_kw = if f.is_async { "async " } else { "" };
                 let tp = if f.type_params.is_empty() {
                     String::new()
                 } else {
@@ -199,7 +204,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                     .map(|r| format!(" -> {}", format_type_expr(r)))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "  {attrs}{vis}fn {}{tp}({}){ret} {}\n",
+                    "  {attrs}{vis}{async_kw}fn {}{tp}({}){ret} {}\n",
                     f.name,
                     params.join(", "),
                     f.effects

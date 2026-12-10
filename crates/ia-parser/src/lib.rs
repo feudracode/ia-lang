@@ -132,6 +132,7 @@ impl<'a> Parser<'a> {
                 self.cur().kind,
                 TokenKind::Pub
                     | TokenKind::Fn
+                    | TokenKind::Async
                     | TokenKind::Struct
                     | TokenKind::Enum
                     | TokenKind::Type
@@ -231,15 +232,22 @@ impl<'a> Parser<'a> {
             );
             self.advance();
             return self
-                .parse_fn_after_kw(attrs, is_pub, tok.span, false)
+                .parse_fn_after_kw(attrs, is_pub, false, tok.span, false)
                 .map(|f| Item::Fn(Box::new(f)));
         }
 
         match &self.cur().kind {
+            TokenKind::Async => {
+                let start = self.advance().span;
+                self.expect(&TokenKind::Fn, "`fn`")?;
+                Ok(Item::Fn(Box::new(
+                    self.parse_fn_after_kw(attrs, is_pub, true, start, false)?,
+                )))
+            }
             TokenKind::Fn => {
                 let start = self.advance().span;
                 Ok(Item::Fn(Box::new(
-                    self.parse_fn_after_kw(attrs, is_pub, start, false)?,
+                    self.parse_fn_after_kw(attrs, is_pub, false, start, false)?,
                 )))
             }
             TokenKind::Struct => Ok(Item::Struct(self.parse_struct(attrs, is_pub)?)),
@@ -590,6 +598,7 @@ impl<'a> Parser<'a> {
         &mut self,
         attrs: Vec<Attr>,
         is_pub: bool,
+        is_async: bool,
         start: Span,
         allow_self: bool,
     ) -> Result<FnDecl, ()> {
@@ -613,6 +622,7 @@ impl<'a> Parser<'a> {
         Ok(FnDecl {
             attrs,
             is_pub,
+            is_async,
             name,
             type_params,
             type_param_bounds,
@@ -632,12 +642,20 @@ impl<'a> Parser<'a> {
         let (name, _) = self.expect_ident("trait name")?;
         let (type_params, _) = self.parse_type_params()?;
         self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut assoc_types = Vec::new();
         let mut methods = Vec::new();
         while !matches!(self.cur().kind, TokenKind::RBrace | TokenKind::Eof) {
             self.eat_semis();
             if matches!(self.cur().kind, TokenKind::RBrace | TokenKind::Eof) {
                 break;
             }
+            if self.eat(&TokenKind::Type) {
+                let (aname, _) = self.expect_ident("associated type name")?;
+                assoc_types.push(aname);
+                self.eat_semis();
+                continue;
+            }
+            let is_async = self.eat(&TokenKind::Async);
             let mstart = self.expect(&TokenKind::Fn, "`fn`")?.span;
             let (mname, _) = self.expect_ident("method name")?;
             let (params, mut sig_end) = self.parse_fn_params(true)?;
@@ -658,6 +676,7 @@ impl<'a> Parser<'a> {
                 None
             };
             methods.push(TraitMethod {
+                is_async,
                 name: mname,
                 params,
                 return_type,
@@ -675,6 +694,7 @@ impl<'a> Parser<'a> {
             is_pub,
             name,
             type_params,
+            assoc_types,
             methods,
             span: start.merge(end),
         })
@@ -696,16 +716,26 @@ impl<'a> Parser<'a> {
             (None, first)
         };
         self.expect(&TokenKind::LBrace, "`{`")?;
+        let mut assoc_types = Vec::new();
         let mut methods = Vec::new();
         while !matches!(self.cur().kind, TokenKind::RBrace | TokenKind::Eof) {
             self.eat_semis();
             if matches!(self.cur().kind, TokenKind::RBrace | TokenKind::Eof) {
                 break;
             }
+            if self.eat(&TokenKind::Type) {
+                let (aname, _) = self.expect_ident("associated type name")?;
+                self.expect(&TokenKind::Eq, "`=`")?;
+                let aty = self.parse_type_expr()?;
+                assoc_types.push((aname, aty));
+                self.eat_semis();
+                continue;
+            }
             let mattrs = self.parse_attrs()?;
             let mis_pub = self.eat(&TokenKind::Pub);
+            let mis_async = self.eat(&TokenKind::Async);
             let fn_start = self.expect(&TokenKind::Fn, "`fn`")?.span;
-            methods.push(self.parse_fn_after_kw(mattrs, mis_pub, fn_start, true)?);
+            methods.push(self.parse_fn_after_kw(mattrs, mis_pub, mis_async, fn_start, true)?);
             self.eat_semis();
         }
         let end = self.expect(&TokenKind::RBrace, "`}`")?.span;
@@ -714,6 +744,7 @@ impl<'a> Parser<'a> {
             type_param_bounds,
             trait_name,
             target_type,
+            assoc_types,
             methods,
             span: start.merge(end),
         })
@@ -798,6 +829,50 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_type_expr(&mut self) -> Result<TypeExpr, ()> {
+        if self.eat(&TokenKind::Dyn) {
+            let start = self.tokens[self.pos - 1].span;
+            let (trait_name, end) = self.expect_ident("trait name after `dyn`")?;
+            return Ok(TypeExpr {
+                kind: TypeExprKind::DynTrait(trait_name),
+                span: start.merge(end),
+            });
+        }
+        if self.eat(&TokenKind::LBracket) {
+            let start = self.tokens[self.pos - 1].span;
+            let elem = self.parse_type_expr()?;
+            if self.eat(&TokenKind::Semicolon) {
+                let len = match self.cur().kind {
+                    TokenKind::IntLit(n) if n >= 0 => {
+                        self.advance();
+                        n as usize
+                    }
+                    _ => {
+                        let tok = self.cur().clone();
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0100",
+                            DiagnosticCategory::Syntax,
+                            &self.file,
+                            tok.span,
+                            "expected non-negative integer array length in `[T; N]`",
+                        ));
+                        return Err(());
+                    }
+                };
+                let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+                return Ok(TypeExpr {
+                    kind: TypeExprKind::Array {
+                        elem: Box::new(elem),
+                        len,
+                    },
+                    span: start.merge(end),
+                });
+            }
+            let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+            return Ok(TypeExpr {
+                kind: TypeExprKind::Slice(Box::new(elem)),
+                span: start.merge(end),
+            });
+        }
         if self.eat(&TokenKind::Fn) {
             let start = self.tokens[self.pos - 1].span;
             self.expect(&TokenKind::LParen, "`(`")?;
@@ -861,6 +936,16 @@ impl<'a> Parser<'a> {
             return Ok(TypeExpr {
                 kind: TypeExprKind::Unit,
                 span: start,
+            });
+        }
+        if self.eat(&TokenKind::ColonColon) {
+            let (assoc, end) = self.expect_ident("associated type name")?;
+            return Ok(TypeExpr {
+                kind: TypeExprKind::AssocType {
+                    base: name,
+                    name: assoc,
+                },
+                span: start.merge(end),
             });
         }
         if self.eat(&TokenKind::Lt) {
@@ -1024,7 +1109,11 @@ impl<'a> Parser<'a> {
             }
             TokenKind::For => {
                 let start = self.advance().span;
-                let (var, _) = self.expect_ident("loop variable")?;
+                let var = if self.eat(&TokenKind::Underscore) {
+                    "_".to_string()
+                } else {
+                    self.expect_ident("loop variable")?.0
+                };
                 self.expect(&TokenKind::In, "`in`")?;
                 let iter = self.parse_expr(false)?;
                 let body = self.parse_block()?;
@@ -1036,6 +1125,21 @@ impl<'a> Parser<'a> {
             }
             TokenKind::While => {
                 let start = self.advance().span;
+                if self.eat(&TokenKind::Let) {
+                    let pattern = self.parse_pattern()?;
+                    self.expect(&TokenKind::Eq, "`=`")?;
+                    let value = self.parse_expr(false)?;
+                    let body = self.parse_block()?;
+                    let span = start.merge(body.span);
+                    return Ok(Stmt {
+                        kind: StmtKind::WhileLet {
+                            pattern,
+                            value,
+                            body,
+                        },
+                        span,
+                    });
+                }
                 let cond = self.parse_expr(false)?;
                 let body = self.parse_block()?;
                 let span = start.merge(body.span);
@@ -1096,19 +1200,6 @@ impl<'a> Parser<'a> {
     fn parse_prec(&mut self, min_prec: u8, allow_struct_lit: bool) -> Result<Expr, ()> {
         let mut lhs = self.parse_unary(allow_struct_lit)?;
 
-        // Range `start..end`
-        if min_prec <= 1 && self.eat(&TokenKind::DotDot) {
-            let rhs = self.parse_prec(2, allow_struct_lit)?;
-            let span = lhs.span.merge(rhs.span);
-            lhs = Expr {
-                kind: ExprKind::Range {
-                    start: Box::new(lhs),
-                    end: Box::new(rhs),
-                },
-                span,
-            };
-        }
-
         while let Some((op, prec)) = Self::infix_op(&self.cur().kind) {
             if prec < min_prec || self.cur().newline_before {
                 break;
@@ -1121,6 +1212,24 @@ impl<'a> Parser<'a> {
                     op,
                     left: Box::new(lhs),
                     right: Box::new(rhs),
+                },
+                span,
+            };
+        }
+
+        // Range `start..end` or inclusive `start..=end`
+        if min_prec <= 1
+            && !self.cur().newline_before
+            && matches!(self.cur().kind, TokenKind::DotDot | TokenKind::DotDotEq)
+        {
+            let inclusive = matches!(self.advance().kind, TokenKind::DotDotEq);
+            let rhs = self.parse_prec(2, allow_struct_lit)?;
+            let span = lhs.span.merge(rhs.span);
+            lhs = Expr {
+                kind: ExprKind::Range {
+                    start: Box::new(lhs),
+                    end: Box::new(rhs),
+                    inclusive,
                 },
                 span,
             };
@@ -1176,6 +1285,15 @@ impl<'a> Parser<'a> {
                         op: UnaryOp::Not,
                         operand: Box::new(operand),
                     },
+                    span,
+                })
+            }
+            TokenKind::Await => {
+                let start = self.advance().span;
+                let operand = self.parse_unary(allow_struct_lit)?;
+                let span = start.merge(operand.span);
+                Ok(Expr {
+                    kind: ExprKind::Await(Box::new(operand)),
                     span,
                 })
             }
@@ -1242,7 +1360,14 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Dot => {
                     self.advance();
-                    if let TokenKind::IntLit(idx) = self.cur().kind
+                    if self.eat(&TokenKind::Await) {
+                        let aspan = self.tokens[self.pos - 1].span;
+                        let span = expr.span.merge(aspan);
+                        expr = Expr {
+                            kind: ExprKind::Await(Box::new(expr)),
+                            span,
+                        };
+                    } else if let TokenKind::IntLit(idx) = self.cur().kind
                         && idx >= 0
                     {
                         let ispan = self.advance().span;
@@ -1418,10 +1543,41 @@ impl<'a> Parser<'a> {
             TokenKind::LBracket => {
                 let start = self.advance().span;
                 let mut items = Vec::new();
-                while !matches!(self.cur().kind, TokenKind::RBracket | TokenKind::Eof) {
-                    items.push(self.parse_expr(true)?);
-                    if !self.eat(&TokenKind::Comma) {
-                        break;
+                if !matches!(self.cur().kind, TokenKind::RBracket | TokenKind::Eof) {
+                    let first = self.parse_expr(true)?;
+                    if self.eat(&TokenKind::Semicolon) {
+                        let len = match self.cur().kind {
+                            TokenKind::IntLit(n) if n >= 0 => {
+                                self.advance();
+                                n as usize
+                            }
+                            _ => {
+                                let t = self.cur().clone();
+                                self.diagnostics.push(Diagnostic::error(
+                                    "E0100",
+                                    DiagnosticCategory::Syntax,
+                                    &self.file,
+                                    t.span,
+                                    "expected non-negative integer repeat count in `[val; N]`",
+                                ));
+                                return Err(());
+                            }
+                        };
+                        let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
+                        return Ok(Expr {
+                            kind: ExprKind::ArrayRepeat {
+                                value: Box::new(first),
+                                len,
+                            },
+                            span: start.merge(end),
+                        });
+                    }
+                    items.push(first);
+                    while self.eat(&TokenKind::Comma) {
+                        if matches!(self.cur().kind, TokenKind::RBracket | TokenKind::Eof) {
+                            break;
+                        }
+                        items.push(self.parse_expr(true)?);
                     }
                 }
                 let end = self.expect(&TokenKind::RBracket, "`]`")?.span;
@@ -1664,6 +1820,55 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_pattern(&mut self) -> Result<Pattern, ()> {
+        let _ = self.eat(&TokenKind::Pipe);
+        let first = self.parse_single_pattern()?;
+        if !matches!(self.cur().kind, TokenKind::Pipe) {
+            return Ok(first);
+        }
+        let mut span = first.span;
+        let mut alts = vec![first];
+        while self.eat(&TokenKind::Pipe) {
+            let next = self.parse_single_pattern()?;
+            span = span.merge(next.span);
+            alts.push(next);
+        }
+        Ok(Pattern {
+            kind: PatternKind::Or(alts),
+            span,
+        })
+    }
+
+    fn parse_signed_int_in_pattern(&mut self) -> Result<(i64, Span), ()> {
+        if self.eat(&TokenKind::Minus) {
+            let start = self.tokens[self.pos - 1].span;
+            if let TokenKind::IntLit(v) = self.cur().kind {
+                let end = self.advance().span;
+                return Ok((-v, start.merge(end)));
+            }
+            self.diagnostics.push(Diagnostic::error(
+                "E0100",
+                DiagnosticCategory::Syntax,
+                &self.file,
+                self.cur().span,
+                "expected integer literal after `-` in pattern",
+            ));
+            return Err(());
+        }
+        if let TokenKind::IntLit(v) = self.cur().kind {
+            let sp = self.advance().span;
+            return Ok((v, sp));
+        }
+        self.diagnostics.push(Diagnostic::error(
+            "E0100",
+            DiagnosticCategory::Syntax,
+            &self.file,
+            self.cur().span,
+            "expected integer literal in range pattern",
+        ));
+        Err(())
+    }
+
+    fn parse_single_pattern(&mut self) -> Result<Pattern, ()> {
         let tok = self.cur().clone();
         match tok.kind {
             TokenKind::Underscore => {
@@ -1673,31 +1878,24 @@ impl<'a> Parser<'a> {
                     span: tok.span,
                 })
             }
-            TokenKind::IntLit(v) => {
-                self.advance();
+            TokenKind::IntLit(_) | TokenKind::Minus => {
+                let (v, start) = self.parse_signed_int_in_pattern()?;
+                if matches!(self.cur().kind, TokenKind::DotDot | TokenKind::DotDotEq) {
+                    let inclusive = matches!(self.advance().kind, TokenKind::DotDotEq);
+                    let (end_v, end_sp) = self.parse_signed_int_in_pattern()?;
+                    return Ok(Pattern {
+                        kind: PatternKind::Range {
+                            start: v,
+                            end: end_v,
+                            inclusive,
+                        },
+                        span: start.merge(end_sp),
+                    });
+                }
                 Ok(Pattern {
                     kind: PatternKind::IntLit(v),
-                    span: tok.span,
+                    span: start,
                 })
-            }
-            TokenKind::Minus => {
-                let start = self.advance().span;
-                if let TokenKind::IntLit(v) = self.cur().kind {
-                    let end = self.advance().span;
-                    Ok(Pattern {
-                        kind: PatternKind::IntLit(-v),
-                        span: start.merge(end),
-                    })
-                } else {
-                    self.diagnostics.push(Diagnostic::error(
-                        "E0100",
-                        DiagnosticCategory::Syntax,
-                        &self.file,
-                        self.cur().span,
-                        "expected integer literal after `-` in pattern",
-                    ));
-                    Err(())
-                }
             }
             TokenKind::True => {
                 self.advance();

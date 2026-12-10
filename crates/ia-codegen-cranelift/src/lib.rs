@@ -2,13 +2,32 @@
 //!
 //! Supports two execution modes from the exact same `TypedIR`:
 //! - **JIT execution** (`run_jit`): compiles directly to native machine code in memory
-//!   with captured stdout, thread-local arena allocation (zero leaks), and UB-free trap propagation.
-//! - **AOT object compilation** (`compile_object`): emits a real ELF/Mach-O `.o` object file
-//!   that can be linked into a standalone native executable.
+//!   with real OS multithreading (`std::thread::spawn`), `Mutex+Condvar` channels, native
+//!   HTTPS/TLS (`rustls`), WebSockets (RFC 6455), SQLite (`rusqlite`), captured stdout,
+//!   symbolic stack traces, and zero-leak cleanup.
+//! - **AOT object compilation** (`compile_object`, `compile_object_for_target`): emits real
+//!   ELF / Mach-O / COFF `.o` object files with optional DWARF debug info and cross-target triples.
+
+pub mod db_sqlite;
+pub mod debug_dwarf;
+pub mod native_shim;
+pub mod net_tls_ws;
+
+pub use db_sqlite::{db_close_shared, db_exec_shared, db_open_shared, db_query_shared};
+pub use native_shim::NATIVE_RUNTIME_SHIM_C;
+pub use net_tls_ws::{
+    http_accept_shared, http_close_shared, http_get_simple, http_listen_shared,
+    http_local_port_shared, http_req_field_shared, http_req_header_shared,
+    http_req_query_param_shared, http_request_full, http_request_simple,
+    http_respond_headers_shared, http_respond_shared, http_upgrade_ws_shared, ws_close_shared,
+    ws_connect_shared, ws_recv_shared, ws_send_shared,
+};
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::types;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value};
+use cranelift_codegen::ir::{
+    AbiParam, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Value,
+};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use cranelift_jit::{JITBuilder, JITModule};
@@ -16,10 +35,11 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use ia_ir::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::sync::{LazyLock, Mutex};
+use std::collections::{HashMap, VecDeque};
+use std::str::FromStr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Result of running a function via native Cranelift JIT.
@@ -29,17 +49,111 @@ pub struct NativeRunResult {
     pub trap: Option<String>,
 }
 
-// Thread-local execution context for safe, leak-free JIT execution.
-struct JitCtx {
+/// Format a trap message with an optional symbolic stack backtrace identically on WASM and Native.
+pub fn format_trap_with_trace(msg: &str, frames: &[String]) -> String {
+    if frames.is_empty() {
+        return msg.to_string();
+    }
+    let mut out = String::from(msg);
+    out.push_str("\nstack backtrace:");
+    for (idx, frame) in frames.iter().rev().enumerate() {
+        out.push_str(&format!("\n  {idx}: {frame}"));
+    }
+    out
+}
+
+/// Return local timezone offset from UTC in minutes (e.g. +120 for UTC+02:00).
+pub fn time_local_offset_min_shared() -> i64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            dow: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            ms: u16,
+        }
+        #[repr(C)]
+        struct TimeZoneInfo {
+            bias: i32,
+            std_name: [u16; 32],
+            std_date: SystemTimeWin,
+            std_bias: i32,
+            dst_name: [u16; 32],
+            dst_date: SystemTimeWin,
+            dst_bias: i32,
+        }
+        unsafe extern "system" {
+            fn GetTimeZoneInformation(info: *mut TimeZoneInfo) -> u32;
+        }
+        let mut tz = std::mem::MaybeUninit::<TimeZoneInfo>::zeroed();
+        let mode = unsafe { GetTimeZoneInformation(tz.as_mut_ptr()) };
+        let tz = unsafe { tz.assume_init() };
+        let extra = match mode {
+            1 => tz.std_bias,
+            2 => tz.dst_bias,
+            _ => 0,
+        };
+        // Windows Bias is UTC = local + Bias, so local - UTC = -(Bias + extra)
+        -i64::from(tz.bias + extra)
+    }
+    #[cfg(not(windows))]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const i8,
+        }
+        unsafe extern "C" {
+            fn time(t: *mut i64) -> i64;
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let mut now: i64 = 0;
+        unsafe { time(&mut now) };
+        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        unsafe { localtime_r(&now, tm.as_mut_ptr()) };
+        let tm = unsafe { tm.assume_init() };
+        (tm.tm_gmtoff as i64) / 60
+    }
+}
+
+struct JitChannel {
+    queue: VecDeque<i64>,
+    closed: bool,
+}
+
+struct JitTask {
+    done: bool,
+    result_bits: i64,
+    handle: Option<JoinHandle<()>>,
+}
+
+struct JitState {
     stdout: String,
     trap: Option<String>,
     allocations: HashMap<i64, Box<[u8]>>,
     storage: HashMap<String, String>,
     live_allocs: i64,
     live_bytes: i64,
+    channels: HashMap<i64, JitChannel>,
+    tasks: HashMap<i64, JitTask>,
+    next_handle: i64,
 }
 
-impl JitCtx {
+impl JitState {
     fn new() -> Self {
         Self {
             stdout: String::new(),
@@ -48,12 +162,41 @@ impl JitCtx {
             storage: HashMap::new(),
             live_allocs: 0,
             live_bytes: 0,
+            channels: HashMap::new(),
+            tasks: HashMap::new(),
+            next_handle: 1,
         }
     }
 }
 
+struct SharedJitCtx {
+    inner: Mutex<JitState>,
+    fn_table_ptrs: Vec<usize>,
+    active_threads: AtomicUsize,
+    chan_condvar: Condvar,
+}
+
+impl SharedJitCtx {
+    fn new(fn_table_ptrs: Vec<usize>) -> Arc<Self> {
+        Arc::new(Self {
+            inner: Mutex::new(JitState::new()),
+            fn_table_ptrs,
+            active_threads: AtomicUsize::new(0),
+            chan_condvar: Condvar::new(),
+        })
+    }
+}
+
 thread_local! {
-    static JIT_CTX: RefCell<JitCtx> = RefCell::new(JitCtx::new());
+    static JIT_CTX: RefCell<Option<Arc<SharedJitCtx>>> = const { RefCell::new(None) };
+    static TRACE_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+fn current_ctx() -> Arc<SharedJitCtx> {
+    JIT_CTX.with(|c| {
+        let mut opt = c.borrow_mut();
+        Arc::clone(opt.get_or_insert_with(|| SharedJitCtx::new(Vec::new())))
+    })
 }
 
 unsafe fn read_ia_str(ptr: i64) -> String {
@@ -66,45 +209,76 @@ unsafe fn read_ia_str(ptr: i64) -> String {
     String::from_utf8_lossy(slice).into_owned()
 }
 
+unsafe fn read_ia_str_list(ptr: i64) -> Vec<String> {
+    if ptr == 0 {
+        return Vec::new();
+    }
+    let raw = ptr as *const i64;
+    let len = unsafe { *raw } as usize;
+    let data = unsafe { *raw.add(2) } as *const i64;
+    if data.is_null() || len == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let sp = unsafe { *data.add(i) };
+        out.push(unsafe { read_ia_str(sp) });
+    }
+    out
+}
+
 extern "C" fn rt_print_i64(v: i64) {
-    JIT_CTX.with(|c| c.borrow_mut().stdout.push_str(&v.to_string()));
+    let ctx = current_ctx();
+    ctx.inner.lock().unwrap().stdout.push_str(&v.to_string());
 }
 
 extern "C" fn rt_print_u64(v: i64) {
-    JIT_CTX.with(|c| c.borrow_mut().stdout.push_str(&(v as u64).to_string()));
+    let ctx = current_ctx();
+    ctx.inner
+        .lock()
+        .unwrap()
+        .stdout
+        .push_str(&(v as u64).to_string());
 }
 
 extern "C" fn rt_print_f64(v: f64) {
-    JIT_CTX.with(|c| c.borrow_mut().stdout.push_str(&format_f64_canonical(v)));
+    let ctx = current_ctx();
+    ctx.inner
+        .lock()
+        .unwrap()
+        .stdout
+        .push_str(&format_f64_canonical(v));
 }
 
 extern "C" fn rt_print_bool(v: i64) {
-    JIT_CTX.with(|c| {
-        c.borrow_mut()
-            .stdout
-            .push_str(if v != 0 { "true" } else { "false" })
-    });
+    let ctx = current_ctx();
+    ctx.inner
+        .lock()
+        .unwrap()
+        .stdout
+        .push_str(if v != 0 { "true" } else { "false" });
 }
 
 extern "C" fn rt_print_str(ptr: i64) {
     let s = unsafe { read_ia_str(ptr) };
-    JIT_CTX.with(|c| c.borrow_mut().stdout.push_str(&s));
+    let ctx = current_ctx();
+    ctx.inner.lock().unwrap().stdout.push_str(&s);
 }
 
 extern "C" fn rt_print_newline() {
-    JIT_CTX.with(|c| c.borrow_mut().stdout.push('\n'));
+    let ctx = current_ctx();
+    ctx.inner.lock().unwrap().stdout.push('\n');
 }
 
 extern "C" fn rt_alloc(size: i64) -> i64 {
     let bytes = ((size.max(8) as usize) + 7) & !7;
     let mut buf = vec![0u8; bytes].into_boxed_slice();
     let ptr = buf.as_mut_ptr() as i64;
-    JIT_CTX.with(|c| {
-        let mut ctx = c.borrow_mut();
-        ctx.live_allocs += 1;
-        ctx.live_bytes += bytes as i64;
-        ctx.allocations.insert(ptr, buf);
-    });
+    let ctx = current_ctx();
+    let mut st = ctx.inner.lock().unwrap();
+    st.live_allocs += 1;
+    st.live_bytes += bytes as i64;
+    st.allocations.insert(ptr, buf);
     ptr
 }
 
@@ -112,28 +286,28 @@ extern "C" fn rt_free(ptr: i64) {
     if ptr == 0 {
         return;
     }
-    JIT_CTX.with(|c| {
-        let mut ctx = c.borrow_mut();
-        if let Some(buf) = ctx.allocations.remove(&ptr) {
-            ctx.live_allocs -= 1;
-            ctx.live_bytes -= buf.len() as i64;
-        }
-    });
+    let ctx = current_ctx();
+    let mut st = ctx.inner.lock().unwrap();
+    if let Some(buf) = st.allocations.remove(&ptr) {
+        st.live_allocs -= 1;
+        st.live_bytes -= buf.len() as i64;
+    }
 }
 
 extern "C" fn rt_is_live(ptr: i64) -> i64 {
     if ptr == 0 {
         return 0;
     }
-    JIT_CTX.with(|c| i64::from(c.borrow().allocations.contains_key(&ptr)))
+    let ctx = current_ctx();
+    i64::from(ctx.inner.lock().unwrap().allocations.contains_key(&ptr))
 }
 
 extern "C" fn rt_live_allocs() -> i64 {
-    JIT_CTX.with(|c| c.borrow().live_allocs)
+    current_ctx().inner.lock().unwrap().live_allocs
 }
 
 extern "C" fn rt_live_bytes() -> i64 {
-    JIT_CTX.with(|c| c.borrow().live_bytes)
+    current_ctx().inner.lock().unwrap().live_bytes
 }
 
 fn alloc_ia_str(s: &str) -> i64 {
@@ -185,63 +359,6 @@ fn alloc_ia_str_list(items: &[String]) -> i64 {
     hdr
 }
 
-/// Minimal dependency-free HTTP/1.1 client shared by Cranelift JIT and Wasmtime runtime.
-pub fn http_request_simple(
-    method: &str,
-    url: &str,
-    body: Option<&str>,
-    content_type: Option<&str>,
-) -> Result<String, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| "net_http supports `http://` URLs only".to_string())?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let connect_target = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
-    };
-    let timeout = Duration::from_secs(5);
-    let addr = connect_target
-        .to_socket_addrs()
-        .map_err(|e| format!("DNS resolution failed: {e}"))?
-        .next()
-        .ok_or_else(|| "no socket address found".to_string())?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)
-        .map_err(|e| format!("HTTP connect failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
-    if let Some(b) = body {
-        let ct = content_type.unwrap_or("text/plain");
-        req.push_str(&format!("Content-Type: {ct}\r\nContent-Length: {}\r\n\r\n{b}", b.len()));
-    } else {
-        req.push_str("\r\n");
-    }
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("HTTP write failed: {e}"))?;
-    let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("HTTP read failed: {e}"))?;
-    let raw = String::from_utf8_lossy(&buf);
-    if let Some(pos) = raw.find("\r\n\r\n") {
-        Ok(raw[pos + 4..].to_string())
-    } else if let Some(pos) = raw.find("\n\n") {
-        Ok(raw[pos + 2..].to_string())
-    } else {
-        Ok(raw.into_owned())
-    }
-}
-
-pub fn http_get_simple(url: &str) -> Result<String, String> {
-    http_request_simple("GET", url, None, None)
-}
-
 pub fn fs_list_dir_sorted(path: &str) -> Result<Vec<String>, String> {
     let entries = std::fs::read_dir(path).map_err(|e| e.to_string())?;
     let mut names = Vec::new();
@@ -253,158 +370,235 @@ pub fn fs_list_dir_sorted(path: &str) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-struct PendingHttpReq {
-    stream: TcpStream,
-    method: String,
-    path: String,
-    body: String,
+extern "C" fn rt_trace_push(label_ptr: i64) {
+    let label = unsafe { read_ia_str(label_ptr) };
+    TRACE_STACK.with(|s| {
+        let mut v = s.borrow_mut();
+        if v.len() < 128 {
+            v.push(label);
+        }
+    });
 }
 
-struct HttpRegistry {
-    listeners: HashMap<i64, TcpListener>,
-    requests: HashMap<i64, PendingHttpReq>,
-    next_id: i64,
+extern "C" fn rt_trace_pop() {
+    TRACE_STACK.with(|s| {
+        s.borrow_mut().pop();
+    });
 }
 
-static HTTP_REGISTRY: LazyLock<Mutex<HttpRegistry>> = LazyLock::new(|| {
-    Mutex::new(HttpRegistry {
-        listeners: HashMap::new(),
-        requests: HashMap::new(),
-        next_id: 1,
-    })
-});
+// === Real Multithreading & Mutex+Condvar Channels ===
 
-pub fn http_listen_shared(addr: &str) -> Result<i64, String> {
-    let listener = TcpListener::bind(addr).map_err(|e| format!("http_listen failed: {e}"))?;
-    let mut reg = HTTP_REGISTRY.lock().unwrap();
-    let id = reg.next_id;
-    reg.next_id += 1;
-    reg.listeners.insert(id, listener);
-    Ok(id)
+extern "C" fn rt_chan_new() -> i64 {
+    let ctx = current_ctx();
+    let mut st = ctx.inner.lock().unwrap();
+    let id = st.next_handle;
+    st.next_handle += 1;
+    st.channels.insert(
+        id,
+        JitChannel {
+            queue: VecDeque::new(),
+            closed: false,
+        },
+    );
+    id
 }
 
-pub fn http_local_port_shared(srv: i64) -> i64 {
-    let reg = HTTP_REGISTRY.lock().unwrap();
-    reg.listeners
-        .get(&srv)
-        .and_then(|l| l.local_addr().ok())
-        .map(|a| i64::from(a.port()))
+extern "C" fn rt_chan_send(ch: i64, val: i64) -> i64 {
+    let ctx = current_ctx();
+    let mut st = ctx.inner.lock().unwrap();
+    if let Some(c) = st.channels.get_mut(&ch) {
+        if c.closed {
+            return 0;
+        }
+        c.queue.push_back(val);
+        ctx.chan_condvar.notify_all();
+        1
+    } else {
+        0
+    }
+}
+
+extern "C" fn rt_chan_send_f64(ch: i64, val: f64) -> i64 {
+    rt_chan_send(ch, val.to_bits() as i64)
+}
+
+extern "C" fn rt_chan_recv(ch: i64) -> i64 {
+    let ctx = current_ctx();
+    let mut st = ctx.inner.lock().unwrap();
+    loop {
+        if let Some(c) = st.channels.get_mut(&ch) {
+            if let Some(val) = c.queue.pop_front() {
+                drop(st);
+                return alloc_ia_tagged_1(0, val);
+            }
+            if c.closed || ctx.active_threads.load(Ordering::SeqCst) == 0 {
+                drop(st);
+                return alloc_ia_none();
+            }
+            st = ctx.chan_condvar.wait(st).unwrap();
+        } else {
+            drop(st);
+            return alloc_ia_none();
+        }
+    }
+}
+
+extern "C" fn rt_chan_try_recv(ch: i64) -> i64 {
+    let ctx = current_ctx();
+    let popped = {
+        let mut st = ctx.inner.lock().unwrap();
+        st.channels.get_mut(&ch).and_then(|c| c.queue.pop_front())
+    };
+    match popped {
+        Some(v) => alloc_ia_tagged_1(0, v),
+        None => alloc_ia_none(),
+    }
+}
+
+extern "C" fn rt_chan_len(ch: i64) -> i64 {
+    let ctx = current_ctx();
+    let st = ctx.inner.lock().unwrap();
+    st.channels
+        .get(&ch)
+        .map(|c| c.queue.len() as i64)
         .unwrap_or(0)
 }
 
-pub fn http_accept_shared(srv: i64) -> Result<i64, String> {
-    let listener = {
-        let reg = HTTP_REGISTRY.lock().unwrap();
-        let l = reg
-            .listeners
-            .get(&srv)
-            .ok_or_else(|| "invalid http server handle".to_string())?;
-        l.try_clone().map_err(|e| e.to_string())?
+extern "C" fn rt_chan_close(ch: i64) {
+    let ctx = current_ctx();
+    let mut st = ctx.inner.lock().unwrap();
+    if let Some(c) = st.channels.get_mut(&ch) {
+        c.closed = true;
+    }
+    ctx.chan_condvar.notify_all();
+}
+
+extern "C" fn rt_chan_is_closed(ch: i64) -> i64 {
+    let ctx = current_ctx();
+    let st = ctx.inner.lock().unwrap();
+    st.channels
+        .get(&ch)
+        .map(|c| i64::from(c.closed))
+        .unwrap_or(1)
+}
+
+extern "C" fn rt_chan_free(ch: i64) {
+    let ctx = current_ctx();
+    let mut st = ctx.inner.lock().unwrap();
+    st.channels.remove(&ch);
+}
+
+extern "C" fn rt_thread_spawn(env_ptr: i64, ret_kind: i64, free_env: i64) -> i64 {
+    let ctx = current_ctx();
+    let fn_idx = if env_ptr != 0 {
+        unsafe { *(env_ptr as *const i64) as usize }
+    } else {
+        usize::MAX
     };
-    let (stream, _) = listener.accept().map_err(|e| format!("http_accept failed: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let Some(&code_addr) = ctx.fn_table_ptrs.get(fn_idx) else {
+        return 0;
+    };
 
-    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-    let mut req_line = String::new();
-    let _ = reader.read_line(&mut req_line);
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let raw_target = parts.next().unwrap_or("/");
-    let path = raw_target.split('?').next().unwrap_or("/").to_string();
+    let task_id = {
+        let mut st = ctx.inner.lock().unwrap();
+        let id = st.next_handle;
+        st.next_handle += 1;
+        st.tasks.insert(
+            id,
+            JitTask {
+                done: false,
+                result_bits: 0,
+                handle: None,
+            },
+        );
+        id
+    };
 
-    let mut content_length: usize = 0;
-    loop {
-        let mut hline = String::new();
-        match reader.read_line(&mut hline) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {
-                if hline == "\r\n" || hline == "\n" {
-                    break;
-                }
-                if let Some((k, v)) = hline.split_once(':')
-                    && k.trim().eq_ignore_ascii_case("content-length")
-                {
-                    content_length = v.trim().parse::<usize>().unwrap_or(0);
-                }
+    ctx.active_threads.fetch_add(1, Ordering::SeqCst);
+    let worker_ctx = Arc::clone(&ctx);
+    let handle = std::thread::spawn(move || {
+        JIT_CTX.with(|c| *c.borrow_mut() = Some(Arc::clone(&worker_ctx)));
+        TRACE_STACK.with(|s| s.borrow_mut().clear());
+
+        let result_bits: i64 = match ret_kind {
+            0 => {
+                let f: extern "C" fn(i64) = unsafe { std::mem::transmute(code_addr) };
+                f(env_ptr);
+                0
+            }
+            2 => {
+                let f: extern "C" fn(i64) -> f64 = unsafe { std::mem::transmute(code_addr) };
+                f(env_ptr).to_bits() as i64
+            }
+            _ => {
+                let f: extern "C" fn(i64) -> i64 = unsafe { std::mem::transmute(code_addr) };
+                f(env_ptr)
+            }
+        };
+
+        if free_env != 0 {
+            rt_free(env_ptr);
+        }
+
+        {
+            let mut st = worker_ctx.inner.lock().unwrap();
+            if let Some(t) = st.tasks.get_mut(&task_id) {
+                t.done = true;
+                t.result_bits = result_bits;
             }
         }
+        worker_ctx.active_threads.fetch_sub(1, Ordering::SeqCst);
+        worker_ctx.chan_condvar.notify_all();
+        JIT_CTX.with(|c| *c.borrow_mut() = None);
+    });
+
+    {
+        let mut st = ctx.inner.lock().unwrap();
+        if let Some(t) = st.tasks.get_mut(&task_id) {
+            t.handle = Some(handle);
+        }
     }
-    let body = if content_length > 0 && content_length <= 8 * 1024 * 1024 {
-        let mut buf = vec![0u8; content_length];
-        let _ = reader.read_exact(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    } else {
-        String::new()
-    };
-
-    let mut reg = HTTP_REGISTRY.lock().unwrap();
-    let rid = reg.next_id;
-    reg.next_id += 1;
-    reg.requests.insert(
-        rid,
-        PendingHttpReq {
-            stream,
-            method,
-            path,
-            body,
-        },
-    );
-    Ok(rid)
+    task_id
 }
 
-pub fn http_req_field_shared(req: i64, which: u8) -> String {
-    let reg = HTTP_REGISTRY.lock().unwrap();
-    match reg.requests.get(&req) {
-        Some(r) => match which {
-            0 => r.method.clone(),
-            1 => r.path.clone(),
-            _ => r.body.clone(),
-        },
-        None => String::new(),
+extern "C" fn rt_thread_join(task_id: i64) -> i64 {
+    let ctx = current_ctx();
+    let handle = {
+        let mut st = ctx.inner.lock().unwrap();
+        st.tasks.get_mut(&task_id).and_then(|t| t.handle.take())
+    };
+    if let Some(h) = handle {
+        let _ = h.join();
+    }
+    let st = ctx.inner.lock().unwrap();
+    st.tasks.get(&task_id).map(|t| t.result_bits).unwrap_or(0)
+}
+
+extern "C" fn rt_thread_join_f64(task_id: i64) -> f64 {
+    f64::from_bits(rt_thread_join(task_id) as u64)
+}
+
+extern "C" fn rt_thread_is_done(task_id: i64) -> i64 {
+    let ctx = current_ctx();
+    let st = ctx.inner.lock().unwrap();
+    st.tasks
+        .get(&task_id)
+        .map(|t| i64::from(t.done))
+        .unwrap_or(1)
+}
+
+extern "C" fn rt_thread_free(task_id: i64) {
+    let ctx = current_ctx();
+    let handle = {
+        let mut st = ctx.inner.lock().unwrap();
+        st.tasks.remove(&task_id).and_then(|mut t| t.handle.take())
+    };
+    if let Some(h) = handle {
+        let _ = h.join();
     }
 }
 
-pub fn http_respond_shared(
-    req: i64,
-    status: i64,
-    content_type: &str,
-    body: &str,
-) -> Result<(), String> {
-    let mut pending = {
-        let mut reg = HTTP_REGISTRY.lock().unwrap();
-        reg.requests
-            .remove(&req)
-            .ok_or_else(|| "invalid http request handle".to_string())?
-    };
-    let reason = match status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        _ => "OK",
-    };
-    let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    pending
-        .stream
-        .write_all(head.as_bytes())
-        .map_err(|e| e.to_string())?;
-    pending
-        .stream
-        .write_all(body.as_bytes())
-        .map_err(|e| e.to_string())?;
-    pending.stream.flush().map_err(|e| e.to_string())
-}
-
-pub fn http_close_shared(srv: i64) {
-    let mut reg = HTTP_REGISTRY.lock().unwrap();
-    reg.listeners.remove(&srv);
-}
+// === Host Runtime Builtins (FS, HTTP/HTTPS, WS, SQLite, Time, Storage, Env) ===
 
 extern "C" fn rt_f64_to_str(v: f64) -> i64 {
     alloc_ia_str(&format_f64_canonical(v))
@@ -466,6 +660,51 @@ extern "C" fn rt_net_http_post(url_ptr: i64, body_ptr: i64, ct_ptr: i64) -> i64 
     }
 }
 
+extern "C" fn rt_net_http_put(url_ptr: i64, body_ptr: i64, ct_ptr: i64) -> i64 {
+    let url = unsafe { read_ia_str(url_ptr) };
+    let body = unsafe { read_ia_str(body_ptr) };
+    let ct = unsafe { read_ia_str(ct_ptr) };
+    match http_request_simple("PUT", &url, Some(&body), Some(&ct)) {
+        Ok(resp) => alloc_ia_tagged_1(0, alloc_ia_str(&resp)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_net_http_patch(url_ptr: i64, body_ptr: i64, ct_ptr: i64) -> i64 {
+    let url = unsafe { read_ia_str(url_ptr) };
+    let body = unsafe { read_ia_str(body_ptr) };
+    let ct = unsafe { read_ia_str(ct_ptr) };
+    match http_request_simple("PATCH", &url, Some(&body), Some(&ct)) {
+        Ok(resp) => alloc_ia_tagged_1(0, alloc_ia_str(&resp)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_net_http_delete(url_ptr: i64) -> i64 {
+    let url = unsafe { read_ia_str(url_ptr) };
+    match http_request_simple("DELETE", &url, None, None) {
+        Ok(resp) => alloc_ia_tagged_1(0, alloc_ia_str(&resp)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_net_http_request(
+    method_ptr: i64,
+    url_ptr: i64,
+    headers_ptr: i64,
+    body_ptr: i64,
+) -> i64 {
+    let method = unsafe { read_ia_str(method_ptr) };
+    let url = unsafe { read_ia_str(url_ptr) };
+    let headers = unsafe { read_ia_str(headers_ptr) };
+    let body = unsafe { read_ia_str(body_ptr) };
+    let body_opt = if body.is_empty() { None } else { Some(body.as_str()) };
+    match http_request_full(&method, &url, &headers, body_opt, None) {
+        Ok(resp) => alloc_ia_tagged_1(0, alloc_ia_str(&resp)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
 extern "C" fn rt_http_listen(addr_ptr: i64) -> i64 {
     let addr = unsafe { read_ia_str(addr_ptr) };
     match http_listen_shared(&addr) {
@@ -497,10 +736,39 @@ extern "C" fn rt_http_req_body(req: i64) -> i64 {
     alloc_ia_str(&http_req_field_shared(req, 2))
 }
 
+extern "C" fn rt_http_req_query(req: i64) -> i64 {
+    alloc_ia_str(&http_req_field_shared(req, 3))
+}
+
+extern "C" fn rt_http_req_header(req: i64, name_ptr: i64) -> i64 {
+    let name = unsafe { read_ia_str(name_ptr) };
+    match http_req_header_shared(req, &name) {
+        Some(v) => alloc_ia_tagged_1(0, alloc_ia_str(&v)),
+        None => alloc_ia_none(),
+    }
+}
+
+extern "C" fn rt_http_req_query_param(req: i64, key_ptr: i64) -> i64 {
+    let key = unsafe { read_ia_str(key_ptr) };
+    match http_req_query_param_shared(req, &key) {
+        Some(v) => alloc_ia_tagged_1(0, alloc_ia_str(&v)),
+        None => alloc_ia_none(),
+    }
+}
+
 extern "C" fn rt_http_respond(req: i64, status: i64, ct_ptr: i64, body_ptr: i64) -> i64 {
     let ct = unsafe { read_ia_str(ct_ptr) };
     let body = unsafe { read_ia_str(body_ptr) };
     match http_respond_shared(req, status, &ct, &body) {
+        Ok(()) => alloc_ia_tagged_1(0, 0),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_http_respond_headers(req: i64, status: i64, hdr_ptr: i64, body_ptr: i64) -> i64 {
+    let hdr = unsafe { read_ia_str(hdr_ptr) };
+    let body = unsafe { read_ia_str(body_ptr) };
+    match http_respond_headers_shared(req, status, &hdr, &body) {
         Ok(()) => alloc_ia_tagged_1(0, 0),
         Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
     }
@@ -511,18 +779,98 @@ extern "C" fn rt_http_close(srv: i64) -> i64 {
     0
 }
 
+extern "C" fn rt_ws_connect(url_ptr: i64) -> i64 {
+    let url = unsafe { read_ia_str(url_ptr) };
+    match ws_connect_shared(&url) {
+        Ok(id) => alloc_ia_tagged_1(0, id),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_ws_send(ws: i64, msg_ptr: i64) -> i64 {
+    let msg = unsafe { read_ia_str(msg_ptr) };
+    match ws_send_shared(ws, &msg) {
+        Ok(()) => alloc_ia_tagged_1(0, 0),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_ws_recv(ws: i64) -> i64 {
+    match ws_recv_shared(ws) {
+        Ok(msg) => alloc_ia_tagged_1(0, alloc_ia_str(&msg)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_ws_close(ws: i64) -> i64 {
+    ws_close_shared(ws);
+    0
+}
+
+extern "C" fn rt_http_upgrade_ws(req: i64) -> i64 {
+    match http_upgrade_ws_shared(req) {
+        Ok(id) => alloc_ia_tagged_1(0, id),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_db_open(path_ptr: i64) -> i64 {
+    let path = unsafe { read_ia_str(path_ptr) };
+    match db_open_shared(&path) {
+        Ok(id) => alloc_ia_tagged_1(0, id),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_db_exec(db: i64, sql_ptr: i64) -> i64 {
+    let sql = unsafe { read_ia_str(sql_ptr) };
+    match db_exec_shared(db, &sql, &[]) {
+        Ok(n) => alloc_ia_tagged_1(0, n),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_db_exec_params(db: i64, sql_ptr: i64, params_ptr: i64) -> i64 {
+    let sql = unsafe { read_ia_str(sql_ptr) };
+    let params = unsafe { read_ia_str_list(params_ptr) };
+    match db_exec_shared(db, &sql, &params) {
+        Ok(n) => alloc_ia_tagged_1(0, n),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_db_query(db: i64, sql_ptr: i64) -> i64 {
+    let sql = unsafe { read_ia_str(sql_ptr) };
+    match db_query_shared(db, &sql, &[]) {
+        Ok(json) => alloc_ia_tagged_1(0, alloc_ia_str(&json)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_db_query_params(db: i64, sql_ptr: i64, params_ptr: i64) -> i64 {
+    let sql = unsafe { read_ia_str(sql_ptr) };
+    let params = unsafe { read_ia_str_list(params_ptr) };
+    match db_query_shared(db, &sql, &params) {
+        Ok(json) => alloc_ia_tagged_1(0, alloc_ia_str(&json)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_db_close(db: i64) -> i64 {
+    db_close_shared(db);
+    0
+}
+
 extern "C" fn rt_storage_set(k_ptr: i64, v_ptr: i64) -> i64 {
     let k = unsafe { read_ia_str(k_ptr) };
     let v = unsafe { read_ia_str(v_ptr) };
-    JIT_CTX.with(|c| {
-        c.borrow_mut().storage.insert(k, v);
-    });
+    current_ctx().inner.lock().unwrap().storage.insert(k, v);
     0
 }
 
 extern "C" fn rt_storage_get(k_ptr: i64) -> i64 {
     let k = unsafe { read_ia_str(k_ptr) };
-    let found = JIT_CTX.with(|c| c.borrow().storage.get(&k).cloned());
+    let found = current_ctx().inner.lock().unwrap().storage.get(&k).cloned();
     match found {
         Some(v) => alloc_ia_tagged_1(0, alloc_ia_str(&v)),
         None => alloc_ia_none(),
@@ -531,9 +879,7 @@ extern "C" fn rt_storage_get(k_ptr: i64) -> i64 {
 
 extern "C" fn rt_storage_remove(k_ptr: i64) -> i64 {
     let k = unsafe { read_ia_str(k_ptr) };
-    JIT_CTX.with(|c| {
-        c.borrow_mut().storage.remove(&k);
-    });
+    current_ctx().inner.lock().unwrap().storage.remove(&k);
     0
 }
 
@@ -564,6 +910,17 @@ extern "C" fn rt_clock_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+extern "C" fn rt_time_local_offset_min() -> i64 {
+    time_local_offset_min_shared()
+}
+
+extern "C" fn rt_sleep_ms(ms: i64) -> i64 {
+    if ms > 0 {
+        std::thread::sleep(Duration::from_millis(ms as u64));
+    }
+    0
 }
 
 extern "C" fn rt_c_sqrt(v: f64) -> f64 {
@@ -630,6 +987,22 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("ia_rt_trap", rt_trap as *const u8);
     jit_builder.symbol("ia_rt_is_trapped", rt_is_trapped as *const u8);
     jit_builder.symbol("ia_rt_memcpy", rt_memcpy as *const u8);
+    jit_builder.symbol("ia_rt_trace_push", rt_trace_push as *const u8);
+    jit_builder.symbol("ia_rt_trace_pop", rt_trace_pop as *const u8);
+    jit_builder.symbol("ia_rt_chan_new", rt_chan_new as *const u8);
+    jit_builder.symbol("ia_rt_chan_send", rt_chan_send as *const u8);
+    jit_builder.symbol("ia_rt_chan_send_f64", rt_chan_send_f64 as *const u8);
+    jit_builder.symbol("ia_rt_chan_recv", rt_chan_recv as *const u8);
+    jit_builder.symbol("ia_rt_chan_try_recv", rt_chan_try_recv as *const u8);
+    jit_builder.symbol("ia_rt_chan_len", rt_chan_len as *const u8);
+    jit_builder.symbol("ia_rt_chan_close", rt_chan_close as *const u8);
+    jit_builder.symbol("ia_rt_chan_is_closed", rt_chan_is_closed as *const u8);
+    jit_builder.symbol("ia_rt_chan_free", rt_chan_free as *const u8);
+    jit_builder.symbol("ia_rt_thread_spawn", rt_thread_spawn as *const u8);
+    jit_builder.symbol("ia_rt_thread_join", rt_thread_join as *const u8);
+    jit_builder.symbol("ia_rt_thread_join_f64", rt_thread_join_f64 as *const u8);
+    jit_builder.symbol("ia_rt_thread_is_done", rt_thread_is_done as *const u8);
+    jit_builder.symbol("ia_rt_thread_free", rt_thread_free as *const u8);
     jit_builder.symbol("ia_rt_f64_to_str", rt_f64_to_str as *const u8);
     jit_builder.symbol("ia_rt_fs_read", rt_fs_read as *const u8);
     jit_builder.symbol("ia_rt_fs_write", rt_fs_write as *const u8);
@@ -638,14 +1011,33 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("ia_rt_fs_list_dir", rt_fs_list_dir as *const u8);
     jit_builder.symbol("ia_rt_net_http_get", rt_net_http_get as *const u8);
     jit_builder.symbol("ia_rt_net_http_post", rt_net_http_post as *const u8);
+    jit_builder.symbol("ia_rt_net_http_put", rt_net_http_put as *const u8);
+    jit_builder.symbol("ia_rt_net_http_patch", rt_net_http_patch as *const u8);
+    jit_builder.symbol("ia_rt_net_http_delete", rt_net_http_delete as *const u8);
+    jit_builder.symbol("ia_rt_net_http_request", rt_net_http_request as *const u8);
     jit_builder.symbol("ia_rt_http_listen", rt_http_listen as *const u8);
     jit_builder.symbol("ia_rt_http_local_port", rt_http_local_port as *const u8);
     jit_builder.symbol("ia_rt_http_accept", rt_http_accept as *const u8);
     jit_builder.symbol("ia_rt_http_req_method", rt_http_req_method as *const u8);
     jit_builder.symbol("ia_rt_http_req_path", rt_http_req_path as *const u8);
     jit_builder.symbol("ia_rt_http_req_body", rt_http_req_body as *const u8);
+    jit_builder.symbol("ia_rt_http_req_header", rt_http_req_header as *const u8);
+    jit_builder.symbol("ia_rt_http_req_query", rt_http_req_query as *const u8);
+    jit_builder.symbol("ia_rt_http_req_query_param", rt_http_req_query_param as *const u8);
     jit_builder.symbol("ia_rt_http_respond", rt_http_respond as *const u8);
+    jit_builder.symbol("ia_rt_http_respond_headers", rt_http_respond_headers as *const u8);
     jit_builder.symbol("ia_rt_http_close", rt_http_close as *const u8);
+    jit_builder.symbol("ia_rt_ws_connect", rt_ws_connect as *const u8);
+    jit_builder.symbol("ia_rt_ws_send", rt_ws_send as *const u8);
+    jit_builder.symbol("ia_rt_ws_recv", rt_ws_recv as *const u8);
+    jit_builder.symbol("ia_rt_ws_close", rt_ws_close as *const u8);
+    jit_builder.symbol("ia_rt_http_upgrade_ws", rt_http_upgrade_ws as *const u8);
+    jit_builder.symbol("ia_rt_db_open", rt_db_open as *const u8);
+    jit_builder.symbol("ia_rt_db_exec", rt_db_exec as *const u8);
+    jit_builder.symbol("ia_rt_db_exec_params", rt_db_exec_params as *const u8);
+    jit_builder.symbol("ia_rt_db_query", rt_db_query as *const u8);
+    jit_builder.symbol("ia_rt_db_query_params", rt_db_query_params as *const u8);
+    jit_builder.symbol("ia_rt_db_close", rt_db_close as *const u8);
     jit_builder.symbol("ia_rt_storage_set", rt_storage_set as *const u8);
     jit_builder.symbol("ia_rt_storage_get", rt_storage_get as *const u8);
     jit_builder.symbol("ia_rt_storage_remove", rt_storage_remove as *const u8);
@@ -653,6 +1045,8 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("ia_rt_args_len", rt_args_len as *const u8);
     jit_builder.symbol("ia_rt_args_get", rt_args_get as *const u8);
     jit_builder.symbol("ia_rt_clock_ms", rt_clock_ms as *const u8);
+    jit_builder.symbol("ia_rt_time_local_offset_min", rt_time_local_offset_min as *const u8);
+    jit_builder.symbol("ia_rt_sleep_ms", rt_sleep_ms as *const u8);
     jit_builder.symbol("sqrt", rt_c_sqrt as *const u8);
     jit_builder.symbol("sin", rt_c_sin as *const u8);
     jit_builder.symbol("cos", rt_c_cos as *const u8);
@@ -688,16 +1082,17 @@ extern "C" fn rt_str_eq(a: i64, b: i64) -> i64 {
 
 extern "C" fn rt_trap(msg_ptr: i64) {
     let msg = unsafe { read_ia_str(msg_ptr) };
-    JIT_CTX.with(|c| {
-        let mut ctx = c.borrow_mut();
-        if ctx.trap.is_none() {
-            ctx.trap = Some(msg);
-        }
-    });
+    let full = TRACE_STACK.with(|s| format_trap_with_trace(&msg, &s.borrow()));
+    let ctx = current_ctx();
+    let mut st = ctx.inner.lock().unwrap();
+    if st.trap.is_none() {
+        st.trap = Some(full);
+    }
 }
 
 extern "C" fn rt_is_trapped() -> i64 {
-    JIT_CTX.with(|c| i64::from(c.borrow().trap.is_some()))
+    let ctx = current_ctx();
+    i64::from(ctx.inner.lock().unwrap().trap.is_some())
 }
 
 extern "C" fn rt_memcpy(dst: i64, src: i64, len: i64) {
@@ -744,6 +1139,34 @@ fn create_jit_builder() -> Result<JITBuilder, String> {
     Ok(jit_builder)
 }
 
+fn finish_jit_run(shared: &Arc<SharedJitCtx>) -> NativeRunResult {
+    // Wait for any unjoined background OS threads before freeing JIT memory/code!
+    let handles: Vec<JoinHandle<()>> = {
+        let mut st = shared.inner.lock().unwrap();
+        st.tasks
+            .values_mut()
+            .filter_map(|t| t.handle.take())
+            .collect()
+    };
+    for h in handles {
+        let _ = h.join();
+    }
+    JIT_CTX.with(|c| *c.borrow_mut() = None);
+    TRACE_STACK.with(|s| s.borrow_mut().clear());
+
+    let mut st = shared.inner.lock().unwrap();
+    let res = NativeRunResult {
+        stdout: std::mem::take(&mut st.stdout),
+        trap: st.trap.take(),
+    };
+    st.allocations.clear();
+    st.channels.clear();
+    st.tasks.clear();
+    st.live_allocs = 0;
+    st.live_bytes = 0;
+    res
+}
+
 /// Compile `ir_module` to native machine code in memory via Cranelift JIT
 /// and execute the exported zero-argument function `entry_name`.
 pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult, String> {
@@ -753,6 +1176,12 @@ pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult
     let fn_ids = compile_into_module(&mut module, ir_module, true)?;
     module.finalize_definitions().map_err(|e| e.to_string())?;
 
+    let fn_table_ptrs: Vec<usize> = ir_module
+        .fn_table
+        .iter()
+        .map(|fid| module.get_finalized_function(fn_ids[fid.0 as usize]) as usize)
+        .collect();
+
     let target_ir = ir_module
         .functions
         .iter()
@@ -761,8 +1190,9 @@ pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult
     let func_id = fn_ids[target_ir.id.0 as usize];
     let code_ptr = module.get_finalized_function(func_id);
 
-    // Reset thread-local runtime context
-    JIT_CTX.with(|c| *c.borrow_mut() = JitCtx::new());
+    let shared = SharedJitCtx::new(fn_table_ptrs);
+    JIT_CTX.with(|c| *c.borrow_mut() = Some(Arc::clone(&shared)));
+    TRACE_STACK.with(|s| s.borrow_mut().clear());
 
     match target_ir.ret_ty {
         IrType::Void => {
@@ -779,19 +1209,7 @@ pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult
         }
     }
 
-    let result = JIT_CTX.with(|c| {
-        let mut ctx = c.borrow_mut();
-        let res = NativeRunResult {
-            stdout: std::mem::take(&mut ctx.stdout),
-            trap: ctx.trap.take(),
-        };
-        ctx.allocations.clear();
-        ctx.live_allocs = 0;
-        ctx.live_bytes = 0;
-        res
-    });
-
-    Ok(result)
+    Ok(finish_jit_run(&shared))
 }
 
 /// Compile `ir_module` ONCE via Cranelift JIT and execute each zero-argument entry function in `entries`.
@@ -805,6 +1223,12 @@ pub fn run_jit_batch(
     let fn_ids = compile_into_module(&mut module, ir_module, true)?;
     module.finalize_definitions().map_err(|e| e.to_string())?;
 
+    let fn_table_ptrs: Vec<usize> = ir_module
+        .fn_table
+        .iter()
+        .map(|fid| module.get_finalized_function(fn_ids[fid.0 as usize]) as usize)
+        .collect();
+
     let mut results = Vec::with_capacity(entries.len());
     for entry_name in entries {
         let target_ir = ir_module
@@ -815,7 +1239,10 @@ pub fn run_jit_batch(
         let func_id = fn_ids[target_ir.id.0 as usize];
         let code_ptr = module.get_finalized_function(func_id);
 
-        JIT_CTX.with(|c| *c.borrow_mut() = JitCtx::new());
+        let shared = SharedJitCtx::new(fn_table_ptrs.clone());
+        JIT_CTX.with(|c| *c.borrow_mut() = Some(Arc::clone(&shared)));
+        TRACE_STACK.with(|s| s.borrow_mut().clear());
+
         match target_ir.ret_ty {
             IrType::Void => {
                 let f: extern "C" fn() = unsafe { std::mem::transmute(code_ptr) };
@@ -830,25 +1257,26 @@ pub fn run_jit_batch(
                 let _ = f();
             }
         }
-        let res = JIT_CTX.with(|c| {
-            let mut ctx = c.borrow_mut();
-            let out = NativeRunResult {
-                stdout: std::mem::take(&mut ctx.stdout),
-                trap: ctx.trap.take(),
-            };
-            ctx.allocations.clear();
-            ctx.live_allocs = 0;
-            ctx.live_bytes = 0;
-            out
-        });
-        results.push(res);
+        results.push(finish_jit_run(&shared));
     }
 
     Ok(results)
 }
 
-/// Compile `ir_module` into a standalone native object file (`.o` ELF/Mach-O).
+/// Compile `ir_module` into a standalone native object file (`.o` ELF/Mach-O/COFF).
 pub fn compile_object(ir_module: &IrModule) -> Result<Vec<u8>, String> {
+    compile_object_for_target(ir_module, None, "", false)
+}
+
+/// Compile `ir_module` into a native object file for an optional cross-target triple
+/// (e.g. `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-pc-windows-msvc`),
+/// optionally emitting DWARF v4 debug sections (`.debug_info`/`.debug_line`/`.debug_abbrev`).
+pub fn compile_object_for_target(
+    ir_module: &IrModule,
+    target_triple: Option<&str>,
+    source_file: &str,
+    debug_info: bool,
+) -> Result<Vec<u8>, String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("is_pic", "true")
@@ -857,7 +1285,14 @@ pub fn compile_object(ir_module: &IrModule) -> Result<Vec<u8>, String> {
         .set("opt_level", "speed")
         .map_err(|e| e.to_string())?;
 
-    let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
+    let isa_builder = if let Some(triple_str) = target_triple {
+        let triple = target_lexicon::Triple::from_str(triple_str)
+            .map_err(|e| format!("invalid target triple `{triple_str}`: {e}"))?;
+        cranelift_codegen::isa::lookup(triple)
+            .map_err(|e| format!("unsupported Cranelift target `{triple_str}`: {e}"))?
+    } else {
+        cranelift_native::builder().map_err(|e| e.to_string())?
+    };
     let isa = isa_builder
         .finish(settings::Flags::new(flag_builder))
         .map_err(|e| e.to_string())?;
@@ -870,620 +1305,35 @@ pub fn compile_object(ir_module: &IrModule) -> Result<Vec<u8>, String> {
     .map_err(|e| e.to_string())?;
 
     let mut module = ObjectModule::new(obj_builder);
-    compile_into_module(&mut module, ir_module, false)?;
-    let product = module.finish();
+    let user_fn_ids = compile_into_module(&mut module, ir_module, false)?;
+    let mut product = module.finish();
+
+    if debug_info {
+        let mut fn_symbols = Vec::new();
+        for func in &ir_module.functions {
+            let fid = user_fn_ids[func.id.0 as usize];
+            let sym_id = product.function_symbol(fid);
+            fn_symbols.push((
+                func.name.clone(),
+                sym_id,
+                func.source_line as u32,
+                func.source_col as u32,
+                64u32,
+            ));
+        }
+        debug_dwarf::emit_dwarf_sections(&mut product.object, ir_module, source_file, &fn_symbols)?;
+    }
+
     product.emit().map_err(|e| e.to_string())
 }
 
-/// Minimal C runtime shim source linked with Cranelift `.o` files to produce
-/// a standalone native executable (`ia build --target native`).
-pub const NATIVE_RUNTIME_SHIM_C: &str = r#"
-#define _CRT_SECURE_NO_WARNINGS
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#include <winsock2.h>
-#include <ws2tcpip.h>
-#include <windows.h>
-#include <fcntl.h>
-#include <io.h>
-#pragma comment(lib, "ws2_32.lib")
-#else
-#include <sys/time.h>
-#include <sys/socket.h>
-#include <netinet/in.h>
-#include <netdb.h>
-#include <dirent.h>
-#include <unistd.h>
-#endif
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <math.h>
-
-typedef struct {
-    void* ptr;
-    int64_t size;
-    uint8_t state; /* 0 = empty, 1 = used, 2 = tombstone */
-} IaAllocSlot;
-
-static IaAllocSlot* g_alloc_tbl = NULL;
-static size_t g_alloc_cap = 0;
-static size_t g_alloc_used = 0;
-static int64_t g_live_allocs = 0;
-static int64_t g_live_bytes = 0;
-static int g_argc = 0;
-static char** g_argv = NULL;
-
-static size_t ia_hash_ptr(void* p) {
-    uintptr_t x = (uintptr_t)p;
-    x = (x ^ (x >> 30)) * (uintptr_t)0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * (uintptr_t)0x94d049bb133111ebULL;
-    return (size_t)(x ^ (x >> 31));
-}
-
-static void ia_alloc_rehash(size_t new_cap) {
-    IaAllocSlot* old = g_alloc_tbl;
-    size_t old_cap = g_alloc_cap;
-    g_alloc_tbl = (IaAllocSlot*)calloc(new_cap, sizeof(IaAllocSlot));
-    if (!g_alloc_tbl) { fprintf(stderr, "ia: out of memory\n"); exit(1); }
-    g_alloc_cap = new_cap;
-    g_alloc_used = 0;
-    for (size_t i = 0; i < old_cap; i++) {
-        if (old[i].state == 1) {
-            size_t idx = ia_hash_ptr(old[i].ptr) & (new_cap - 1);
-            while (g_alloc_tbl[idx].state == 1) idx = (idx + 1) & (new_cap - 1);
-            g_alloc_tbl[idx] = old[i];
-            g_alloc_used++;
-        }
-    }
-    free(old);
-}
-
-void ia_rt_print_i64(int64_t v) { printf("%lld", (long long)v); }
-void ia_rt_print_u64(int64_t v) { printf("%llu", (unsigned long long)(uint64_t)v); }
-void ia_rt_print_f64(double v) {
-    if (isfinite(v) && floor(v) == v) { printf("%.1f", v); }
-    else { printf("%g", v); }
-}
-void ia_rt_print_bool(int64_t v) { fputs(v ? "true" : "false", stdout); }
-void ia_rt_print_str(int64_t ptr) {
-    if (!ptr) return;
-    const uint8_t* raw = (const uint8_t*)(uintptr_t)ptr;
-    int64_t len = *(const int64_t*)raw;
-    fwrite(raw + 8, 1, (size_t)len, stdout);
-}
-void ia_rt_print_newline(void) { putchar('\n'); }
-
-int64_t ia_rt_alloc(int64_t size) {
-    size_t n = (size < 8) ? 8 : (size_t)((size + 7) & ~7);
-    void* p = calloc(1, n);
-    if (!p) { fprintf(stderr, "ia: out of memory\n"); exit(1); }
-    if ((g_alloc_used + 1) * 2 >= g_alloc_cap) {
-        ia_alloc_rehash(g_alloc_cap ? g_alloc_cap * 2 : 1024);
-    }
-    size_t idx = ia_hash_ptr(p) & (g_alloc_cap - 1);
-    while (g_alloc_tbl[idx].state == 1) idx = (idx + 1) & (g_alloc_cap - 1);
-    g_alloc_tbl[idx].ptr = p;
-    g_alloc_tbl[idx].size = (int64_t)n;
-    g_alloc_tbl[idx].state = 1;
-    g_alloc_used++;
-    g_live_allocs++;
-    g_live_bytes += (int64_t)n;
-    return (int64_t)(uintptr_t)p;
-}
-
-void ia_rt_free(int64_t ptr) {
-    if (!ptr || !g_alloc_tbl || !g_alloc_cap) return;
-    void* p = (void*)(uintptr_t)ptr;
-    size_t idx = ia_hash_ptr(p) & (g_alloc_cap - 1);
-    for (size_t probe = 0; probe < g_alloc_cap; probe++) {
-        uint8_t st = g_alloc_tbl[idx].state;
-        if (st == 0) return;
-        if (st == 1 && g_alloc_tbl[idx].ptr == p) {
-            g_live_allocs--;
-            g_live_bytes -= g_alloc_tbl[idx].size;
-            g_alloc_tbl[idx].state = 2;
-            g_alloc_tbl[idx].ptr = NULL;
-            free(p);
-            return;
-        }
-        idx = (idx + 1) & (g_alloc_cap - 1);
-    }
-}
-
-int64_t ia_rt_is_live(int64_t ptr) {
-    if (!ptr || !g_alloc_tbl || !g_alloc_cap) return 0;
-    void* p = (void*)(uintptr_t)ptr;
-    size_t idx = ia_hash_ptr(p) & (g_alloc_cap - 1);
-    for (size_t probe = 0; probe < g_alloc_cap; probe++) {
-        uint8_t st = g_alloc_tbl[idx].state;
-        if (st == 0) return 0;
-        if (st == 1 && g_alloc_tbl[idx].ptr == p) return 1;
-        idx = (idx + 1) & (g_alloc_cap - 1);
-    }
-    return 0;
-}
-
-int64_t ia_rt_live_allocs(void) { return g_live_allocs; }
-int64_t ia_rt_live_bytes(void) { return g_live_bytes; }
-
-static int64_t ia_alloc_str_bytes(const char* s, size_t len) {
-    int64_t ptr = ia_rt_alloc((int64_t)(8 + len));
-    uint8_t* raw = (uint8_t*)(uintptr_t)ptr;
-    int64_t ilen = (int64_t)len;
-    memcpy(raw, &ilen, 8);
-    if (len > 0) memcpy(raw + 8, s, len);
-    return ptr;
-}
-static int64_t ia_alloc_cstr(const char* s) { return ia_alloc_str_bytes(s, strlen(s)); }
-static int64_t ia_alloc_tagged_1(int64_t tag, int64_t val) {
-    int64_t ptr = ia_rt_alloc(16);
-    int64_t* p = (int64_t*)(uintptr_t)ptr;
-    p[0] = tag; p[1] = val;
-    return ptr;
-}
-static int64_t ia_alloc_none(void) {
-    int64_t ptr = ia_rt_alloc(8);
-    *(int64_t*)(uintptr_t)ptr = 1;
-    return ptr;
-}
-static char* ia_str_to_cstr(int64_t ptr) {
-    if (!ptr) { char* z = (char*)calloc(1, 1); return z; }
-    const uint8_t* raw = (const uint8_t*)(uintptr_t)ptr;
-    int64_t len = *(const int64_t*)raw;
-    char* s = (char*)malloc((size_t)len + 1);
-    if (len > 0) memcpy(s, raw + 8, (size_t)len);
-    s[len] = '\0';
-    return s;
-}
-
-int64_t ia_rt_f64_to_str(double v) {
-    char buf[64];
-    if (isfinite(v) && floor(v) == v) snprintf(buf, sizeof(buf), "%.1f", v);
-    else snprintf(buf, sizeof(buf), "%g", v);
-    return ia_alloc_cstr(buf);
-}
-
-int64_t ia_rt_fs_read(int64_t path_ptr) {
-    char* path = ia_str_to_cstr(path_ptr);
-    FILE* f = fopen(path, "rb");
-    free(path);
-    if (!f) return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to open file"));
-    fseek(f, 0, SEEK_END);
-    long sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    size_t len = sz > 0 ? (size_t)sz : 0;
-    int64_t sp = ia_rt_alloc((int64_t)(8 + len));
-    uint8_t* raw = (uint8_t*)(uintptr_t)sp;
-    int64_t ilen = (int64_t)len;
-    memcpy(raw, &ilen, 8);
-    if (len > 0) { size_t n = fread(raw + 8, 1, len, f); (void)n; }
-    fclose(f);
-    return ia_alloc_tagged_1(0, sp);
-}
-
-int64_t ia_rt_fs_write(int64_t path_ptr, int64_t content_ptr) {
-    char* path = ia_str_to_cstr(path_ptr);
-    FILE* f = fopen(path, "wb");
-    free(path);
-    if (!f) return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to write file"));
-    if (content_ptr) {
-        const uint8_t* raw = (const uint8_t*)(uintptr_t)content_ptr;
-        int64_t len = *(const int64_t*)raw;
-        if (len > 0) fwrite(raw + 8, 1, (size_t)len, f);
-    }
-    fclose(f);
-    return ia_alloc_tagged_1(0, 0);
-}
-
-int64_t ia_rt_fs_exists(int64_t path_ptr) {
-    char* path = ia_str_to_cstr(path_ptr);
-    FILE* f = fopen(path, "rb");
-    free(path);
-    if (f) { fclose(f); return 1; }
-    return 0;
-}
-
-int64_t ia_rt_fs_remove(int64_t path_ptr) {
-    char* path = ia_str_to_cstr(path_ptr);
-    int rc = remove(path);
-    free(path);
-    if (rc == 0) return ia_alloc_tagged_1(0, 0);
-    return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to remove file"));
-}
-
-static int ia_cmp_cstr(const void* a, const void* b) {
-    return strcmp(*(const char* const*)a, *(const char* const*)b);
-}
-
-int64_t ia_rt_fs_list_dir(int64_t path_ptr) {
-    char* path = ia_str_to_cstr(path_ptr);
-    size_t cap = 16, len = 0;
-    char** names = (char**)malloc(cap * sizeof(char*));
-#ifdef _WIN32
-    size_t plen = strlen(path);
-    char* pattern = (char*)malloc(plen + 4);
-    snprintf(pattern, plen + 4, "%s/*", path);
-    WIN32_FIND_DATAA fd;
-    HANDLE h = FindFirstFileA(pattern, &fd);
-    free(pattern);
-    if (h == INVALID_HANDLE_VALUE) {
-        free(names); free(path);
-        return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to list directory"));
-    }
-    do {
-        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
-        if (len == cap) { cap *= 2; names = (char**)realloc(names, cap * sizeof(char*)); }
-        names[len++] = _strdup(fd.cFileName);
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-#else
-    DIR* d = opendir(path);
-    if (!d) {
-        free(names); free(path);
-        return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to list directory"));
-    }
-    struct dirent* ent;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        if (len == cap) { cap *= 2; names = (char**)realloc(names, cap * sizeof(char*)); }
-        names[len++] = strdup(ent->d_name);
-    }
-    closedir(d);
-#endif
-    free(path);
-    if (len > 1) qsort(names, len, sizeof(char*), ia_cmp_cstr);
-    size_t lcap = len < 4 ? 4 : len;
-    int64_t hdr = ia_rt_alloc(24);
-    int64_t data = ia_rt_alloc((int64_t)(lcap * 8));
-    int64_t* hp = (int64_t*)(uintptr_t)hdr;
-    int64_t* dp = (int64_t*)(uintptr_t)data;
-    hp[0] = (int64_t)len; hp[1] = (int64_t)lcap; hp[2] = data;
-    for (size_t i = 0; i < len; i++) {
-        dp[i] = ia_alloc_cstr(names[i]);
-        free(names[i]);
-    }
-    free(names);
-    return ia_alloc_tagged_1(0, hdr);
-}
-
-static int64_t ia_http_request_impl(const char* method, int64_t url_ptr, const char* body, size_t body_len, const char* ct) {
-    char* url = ia_str_to_cstr(url_ptr);
-    if (strncmp(url, "http://", 7) != 0) {
-        free(url);
-        return ia_alloc_tagged_1(1, ia_alloc_cstr("only http:// supported"));
-    }
-    char* rest = url + 7;
-    char* slash = strchr(rest, '/');
-    const char* path = slash ? slash : "/";
-    size_t hp_len = slash ? (size_t)(slash - rest) : strlen(rest);
-    char host[256]; char port[32];
-    const char* colon = (const char*)memchr(rest, ':', hp_len);
-    if (colon) {
-        size_t hl = (size_t)(colon - rest);
-        size_t pl = hp_len - hl - 1;
-        if (hl >= sizeof(host) || pl >= sizeof(port)) { free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("host too long")); }
-        memcpy(host, rest, hl); host[hl] = '\0';
-        memcpy(port, colon + 1, pl); port[pl] = '\0';
-    } else {
-        if (hp_len >= sizeof(host)) { free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("host too long")); }
-        memcpy(host, rest, hp_len); host[hp_len] = '\0';
-        strcpy(port, "80");
-    }
-#ifdef _WIN32
-    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
-#endif
-    struct addrinfo hints; struct addrinfo* res = NULL;
-    memset(&hints, 0, sizeof(hints));
-    hints.ai_family = AF_UNSPEC;
-    hints.ai_socktype = SOCK_STREAM;
-    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
-        free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("DNS resolution failed"));
-    }
-#ifdef _WIN32
-    SOCKET sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (sock == INVALID_SOCKET || connect(sock, res->ai_addr, (int)res->ai_addrlen) != 0) {
-        if (sock != INVALID_SOCKET) closesocket(sock);
-        freeaddrinfo(res); free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("HTTP connect failed"));
-    }
-#else
-    int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
-    if (sock < 0 || connect(sock, res->ai_addr, res->ai_addrlen) != 0) {
-        if (sock >= 0) close(sock);
-        freeaddrinfo(res); free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("HTTP connect failed"));
-    }
-#endif
-    freeaddrinfo(res);
-    char hdr[1536];
-    int hdr_len = body
-        ? snprintf(hdr, sizeof(hdr), "%s %s HTTP/1.1\r\nHost: %.*s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", method, path, (int)hp_len, rest, ct ? ct : "text/plain", body_len)
-        : snprintf(hdr, sizeof(hdr), "%s %s HTTP/1.1\r\nHost: %.*s\r\nConnection: close\r\n\r\n", method, path, (int)hp_len, rest);
-    free(url);
-    send(sock, hdr, hdr_len, 0);
-    if (body && body_len > 0) send(sock, body, (int)body_len, 0);
-    size_t cap = 4096, len = 0;
-    char* buf = (char*)malloc(cap);
-    for (;;) {
-        if (len + 2048 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
-        int n = (int)recv(sock, buf + len, 2048, 0);
-        if (n <= 0) break;
-        len += (size_t)n;
-    }
-#ifdef _WIN32
-    closesocket(sock);
-#else
-    close(sock);
-#endif
-    buf[len] = '\0';
-    const char* sep = strstr(buf, "\r\n\r\n");
-    const char* resp_body = sep ? sep + 4 : ((sep = strstr(buf, "\n\n")) ? sep + 2 : buf);
-    int64_t out = ia_alloc_str_bytes(resp_body, len - (size_t)(resp_body - buf));
-    free(buf);
-    return ia_alloc_tagged_1(0, out);
-}
-
-int64_t ia_rt_net_http_get(int64_t url_ptr) {
-    return ia_http_request_impl("GET", url_ptr, NULL, 0, NULL);
-}
-
-int64_t ia_rt_net_http_post(int64_t url_ptr, int64_t body_ptr, int64_t ct_ptr) {
-    char* body = ia_str_to_cstr(body_ptr);
-    char* ct = ia_str_to_cstr(ct_ptr);
-    int64_t res = ia_http_request_impl("POST", url_ptr, body, strlen(body), ct);
-    free(body); free(ct);
-    return res;
-}
-
-typedef struct { int active; int64_t sock; uint16_t port; } IaHttpSrv;
-typedef struct { int active; int64_t sock; char* method; char* path; char* body; } IaHttpReq;
-static IaHttpSrv g_http_srvs[32];
-static IaHttpReq g_http_reqs[64];
-
-int64_t ia_rt_http_listen(int64_t addr_ptr) {
-    char* addr_s = ia_str_to_cstr(addr_ptr);
-    const char* colon = strrchr(addr_s, ':');
-    int port = colon ? atoi(colon + 1) : 8080;
-    free(addr_s);
-#ifdef _WIN32
-    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
-    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s == INVALID_SOCKET) return ia_alloc_tagged_1(1, ia_alloc_cstr("socket failed"));
-#else
-    int s = socket(AF_INET, SOCK_STREAM, 0);
-    if (s < 0) return ia_alloc_tagged_1(1, ia_alloc_cstr("socket failed"));
-#endif
-    int yes = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    sa.sin_port = htons((uint16_t)port);
-    if (bind(s, (struct sockaddr*)&sa, sizeof(sa)) != 0 || listen(s, 16) != 0) {
-#ifdef _WIN32
-        closesocket(s);
-#else
-        close(s);
-#endif
-        return ia_alloc_tagged_1(1, ia_alloc_cstr("bind/listen failed"));
-    }
-    struct sockaddr_in bound;
-#ifdef _WIN32
-    int blen = sizeof(bound);
-#else
-    socklen_t blen = sizeof(bound);
-#endif
-    uint16_t bport = (uint16_t)port;
-    if (getsockname(s, (struct sockaddr*)&bound, &blen) == 0) bport = ntohs(bound.sin_port);
-    for (int i = 0; i < 32; i++) {
-        if (!g_http_srvs[i].active) {
-            g_http_srvs[i].active = 1;
-            g_http_srvs[i].sock = (int64_t)s;
-            g_http_srvs[i].port = bport;
-            return ia_alloc_tagged_1(0, (int64_t)(i + 1));
-        }
-    }
-    return ia_alloc_tagged_1(1, ia_alloc_cstr("too many http servers"));
-}
-
-int64_t ia_rt_http_local_port(int64_t srv) {
-    if (srv < 1 || srv > 32 || !g_http_srvs[srv - 1].active) return 0;
-    return (int64_t)g_http_srvs[srv - 1].port;
-}
-
-int64_t ia_rt_http_accept(int64_t srv) {
-    if (srv < 1 || srv > 32 || !g_http_srvs[srv - 1].active) return ia_alloc_tagged_1(1, ia_alloc_cstr("invalid server"));
-#ifdef _WIN32
-    SOCKET cs = accept((SOCKET)g_http_srvs[srv - 1].sock, NULL, NULL);
-    if (cs == INVALID_SOCKET) return ia_alloc_tagged_1(1, ia_alloc_cstr("accept failed"));
-#else
-    int cs = accept((int)g_http_srvs[srv - 1].sock, NULL, NULL);
-    if (cs < 0) return ia_alloc_tagged_1(1, ia_alloc_cstr("accept failed"));
-#endif
-    char buf[8192];
-    int n = (int)recv(cs, buf, sizeof(buf) - 1, 0);
-    if (n < 0) n = 0;
-    buf[n] = '\0';
-    char method[32] = "GET";
-    char path[1024] = "/";
-    sscanf(buf, "%31s %1023s", method, path);
-    char* qm = strchr(path, '?');
-    if (qm) *qm = '\0';
-    const char* sep = strstr(buf, "\r\n\r\n");
-    const char* bstart = sep ? sep + 4 : "";
-    for (int i = 0; i < 64; i++) {
-        if (!g_http_reqs[i].active) {
-            g_http_reqs[i].active = 1;
-            g_http_reqs[i].sock = (int64_t)cs;
-#ifdef _WIN32
-            g_http_reqs[i].method = _strdup(method);
-            g_http_reqs[i].path = _strdup(path);
-            g_http_reqs[i].body = _strdup(bstart);
-#else
-            g_http_reqs[i].method = strdup(method);
-            g_http_reqs[i].path = strdup(path);
-            g_http_reqs[i].body = strdup(bstart);
-#endif
-            return ia_alloc_tagged_1(0, (int64_t)(i + 1));
-        }
-    }
-    return ia_alloc_tagged_1(1, ia_alloc_cstr("too many active requests"));
-}
-
-int64_t ia_rt_http_req_method(int64_t req) {
-    if (req < 1 || req > 64 || !g_http_reqs[req - 1].active) return ia_alloc_cstr("");
-    return ia_alloc_cstr(g_http_reqs[req - 1].method);
-}
-int64_t ia_rt_http_req_path(int64_t req) {
-    if (req < 1 || req > 64 || !g_http_reqs[req - 1].active) return ia_alloc_cstr("");
-    return ia_alloc_cstr(g_http_reqs[req - 1].path);
-}
-int64_t ia_rt_http_req_body(int64_t req) {
-    if (req < 1 || req > 64 || !g_http_reqs[req - 1].active) return ia_alloc_cstr("");
-    return ia_alloc_cstr(g_http_reqs[req - 1].body);
-}
-int64_t ia_rt_http_respond(int64_t req, int64_t status, int64_t ct_ptr, int64_t body_ptr) {
-    if (req < 1 || req > 64 || !g_http_reqs[req - 1].active) return ia_alloc_tagged_1(1, ia_alloc_cstr("invalid request"));
-    char* ct = ia_str_to_cstr(ct_ptr);
-    char* body = ia_str_to_cstr(body_ptr);
-    size_t blen = strlen(body);
-    char hdr[512];
-    int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 %lld OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", (long long)status, ct, blen);
-#ifdef _WIN32
-    SOCKET cs = (SOCKET)g_http_reqs[req - 1].sock;
-    send(cs, hdr, hl, 0);
-    if (blen > 0) send(cs, body, (int)blen, 0);
-    closesocket(cs);
-#else
-    int cs = (int)g_http_reqs[req - 1].sock;
-    send(cs, hdr, hl, 0);
-    if (blen > 0) send(cs, body, blen, 0);
-    close(cs);
-#endif
-    free(ct); free(body);
-    free(g_http_reqs[req - 1].method);
-    free(g_http_reqs[req - 1].path);
-    free(g_http_reqs[req - 1].body);
-    g_http_reqs[req - 1].active = 0;
-    return ia_alloc_tagged_1(0, 0);
-}
-int64_t ia_rt_http_close(int64_t srv) {
-    if (srv >= 1 && srv <= 32 && g_http_srvs[srv - 1].active) {
-#ifdef _WIN32
-        closesocket((SOCKET)g_http_srvs[srv - 1].sock);
-#else
-        close((int)g_http_srvs[srv - 1].sock);
-#endif
-        g_http_srvs[srv - 1].active = 0;
-    }
-    return 0;
-}
-
-typedef struct { int used; char* k; char* v; } IaKV;
-static IaKV g_kv[256];
-
-int64_t ia_rt_storage_set(int64_t k_ptr, int64_t v_ptr) {
-    char* k = ia_str_to_cstr(k_ptr);
-    char* v = ia_str_to_cstr(v_ptr);
-    for (int i = 0; i < 256; i++) {
-        if (g_kv[i].used && strcmp(g_kv[i].k, k) == 0) { free(g_kv[i].v); free(k); g_kv[i].v = v; return 0; }
-    }
-    for (int i = 0; i < 256; i++) {
-        if (!g_kv[i].used) { g_kv[i].used = 1; g_kv[i].k = k; g_kv[i].v = v; return 0; }
-    }
-    free(k); free(v); return 0;
-}
-int64_t ia_rt_storage_get(int64_t k_ptr) {
-    char* k = ia_str_to_cstr(k_ptr);
-    for (int i = 0; i < 256; i++) {
-        if (g_kv[i].used && strcmp(g_kv[i].k, k) == 0) { free(k); return ia_alloc_tagged_1(0, ia_alloc_cstr(g_kv[i].v)); }
-    }
-    free(k);
-    return ia_alloc_none();
-}
-int64_t ia_rt_storage_remove(int64_t k_ptr) {
-    char* k = ia_str_to_cstr(k_ptr);
-    for (int i = 0; i < 256; i++) {
-        if (g_kv[i].used && strcmp(g_kv[i].k, k) == 0) { free(g_kv[i].k); free(g_kv[i].v); g_kv[i].used = 0; break; }
-    }
-    free(k);
-    return 0;
-}
-
-int64_t ia_rt_env_get(int64_t name_ptr) {
-    char* name = ia_str_to_cstr(name_ptr);
-    const char* val = getenv(name);
-    free(name);
-    if (!val) return ia_alloc_none();
-    return ia_alloc_tagged_1(0, ia_alloc_cstr(val));
-}
-
-int64_t ia_rt_args_len(void) { return (int64_t)g_argc; }
-int64_t ia_rt_args_get(int64_t idx) {
-    if (idx < 0 || idx >= g_argc || !g_argv) return ia_alloc_none();
-    return ia_alloc_tagged_1(0, ia_alloc_cstr(g_argv[idx]));
-}
-
-int64_t ia_rt_clock_ms(void) {
-#ifdef _WIN32
-    FILETIME ft;
-    GetSystemTimeAsFileTime(&ft);
-    uint64_t t = (((uint64_t)ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
-    return (int64_t)((t - 116444736000000000ULL) / 10000ULL);
-#else
-    struct timeval tv;
-    gettimeofday(&tv, NULL);
-    return (int64_t)tv.tv_sec * 1000LL + (int64_t)tv.tv_usec / 1000LL;
-#endif
-}
-
-int64_t ia_rt_str_eq(int64_t a, int64_t b) {
-    if (a == b) return 1;
-    if (!a || !b) return 0;
-    const uint8_t* pa = (const uint8_t*)(uintptr_t)a;
-    const uint8_t* pb = (const uint8_t*)(uintptr_t)b;
-    int64_t la = *(const int64_t*)pa;
-    int64_t lb = *(const int64_t*)pb;
-    if (la != lb) return 0;
-    return memcmp(pa + 8, pb + 8, (size_t)la) == 0 ? 1 : 0;
-}
-void ia_rt_trap(int64_t msg_ptr) {
-    fputs("ia runtime trap: ", stderr);
-    if (msg_ptr) {
-        const uint8_t* raw = (const uint8_t*)(uintptr_t)msg_ptr;
-        int64_t len = *(const int64_t*)raw;
-        fwrite(raw + 8, 1, (size_t)len, stderr);
-    }
-    fputc('\n', stderr);
-    exit(1);
-}
-int64_t ia_rt_is_trapped(void) { return 0; }
-void ia_rt_memcpy(int64_t dst, int64_t src, int64_t len) {
-    if (len <= 0 || !dst || !src) return;
-    memmove((void*)(uintptr_t)dst, (const void*)(uintptr_t)src, (size_t)len);
-}
-
-extern void ia_user_main(void);
-int main(int argc, char** argv) {
-    g_argc = argc;
-    g_argv = argv;
-#ifdef _WIN32
-    _setmode(_fileno(stdout), _O_BINARY);
-#endif
-    ia_user_main();
-    return 0;
-}
-"#;
-
 /// Link a compiled Cranelift object file with the C runtime shim into a standalone native executable.
-/// Supports `cc` on Linux/macOS and automatically discovers MSVC (`cl.exe` via `vswhere.exe`) or `cc`/`clang`/`gcc` on Windows.
 pub fn link_native_executable(
     obj_bytes: &[u8],
     out_path: &std::path::Path,
 ) -> Result<std::path::PathBuf, String> {
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
 
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -1512,7 +1362,6 @@ pub fn link_native_executable(
             let _ = std::fs::remove_file(&shim_obj);
         };
 
-        // 1. Try POSIX-style compilers if present in PATH (`cc`, `clang`, `gcc`)
         for compiler in ["cc", "clang", "gcc"] {
             if let Ok(status) = Command::new(compiler)
                 .arg(&obj_path)
@@ -1531,7 +1380,6 @@ pub fn link_native_executable(
             }
         }
 
-        // 2. Discover Visual Studio MSVC toolchain via `vswhere.exe`
         let vswhere = std::path::Path::new(
             r"C:\Program Files (x86)\Microsoft Visual Studio\Installer\vswhere.exe",
         );
@@ -1630,6 +1478,7 @@ pub fn link_native_executable(
             .arg(&obj_path)
             .arg(&shim_path)
             .arg("-lm")
+            .arg("-lpthread")
             .arg("-o")
             .arg(out_path)
             .status();
@@ -1661,6 +1510,22 @@ struct RtFuncs {
     trap: FuncId,
     is_trapped: FuncId,
     memcpy: FuncId,
+    trace_push: FuncId,
+    trace_pop: FuncId,
+    chan_new: FuncId,
+    chan_send: FuncId,
+    chan_send_f64: FuncId,
+    chan_recv: FuncId,
+    chan_try_recv: FuncId,
+    chan_len: FuncId,
+    chan_close: FuncId,
+    chan_is_closed: FuncId,
+    chan_free: FuncId,
+    thread_spawn: FuncId,
+    thread_join: FuncId,
+    thread_join_f64: FuncId,
+    thread_is_done: FuncId,
+    thread_free: FuncId,
     f64_to_str: FuncId,
     fs_read: FuncId,
     fs_write: FuncId,
@@ -1669,14 +1534,33 @@ struct RtFuncs {
     fs_list_dir: FuncId,
     net_http_get: FuncId,
     net_http_post: FuncId,
+    net_http_put: FuncId,
+    net_http_patch: FuncId,
+    net_http_delete: FuncId,
+    net_http_request: FuncId,
     http_listen: FuncId,
     http_local_port: FuncId,
     http_accept: FuncId,
     http_req_method: FuncId,
     http_req_path: FuncId,
     http_req_body: FuncId,
+    http_req_header: FuncId,
+    http_req_query: FuncId,
+    http_req_query_param: FuncId,
     http_respond: FuncId,
+    http_respond_headers: FuncId,
     http_close: FuncId,
+    ws_connect: FuncId,
+    ws_send: FuncId,
+    ws_recv: FuncId,
+    ws_close: FuncId,
+    http_upgrade_ws: FuncId,
+    db_open: FuncId,
+    db_exec: FuncId,
+    db_exec_params: FuncId,
+    db_query: FuncId,
+    db_query_params: FuncId,
+    db_close: FuncId,
     storage_set: FuncId,
     storage_get: FuncId,
     storage_remove: FuncId,
@@ -1684,6 +1568,8 @@ struct RtFuncs {
     args_len: FuncId,
     args_get: FuncId,
     clock_ms: FuncId,
+    time_local_offset_min: FuncId,
+    sleep_ms: FuncId,
 }
 
 fn compile_into_module<M: Module>(
@@ -1694,7 +1580,6 @@ fn compile_into_module<M: Module>(
     let target_config = module.target_config();
     let ptr_ty = target_config.pointer_type();
 
-    // 1. Declare runtime helper imports & extern FFI functions
     let rt = RtFuncs {
         print_i64: declare_rt(module, "ia_rt_print_i64", &[types::I64], &[])?,
         print_u64: declare_rt(module, "ia_rt_print_u64", &[types::I64], &[])?,
@@ -1710,55 +1595,67 @@ fn compile_into_module<M: Module>(
         str_eq: declare_rt(module, "ia_rt_str_eq", &[types::I64, types::I64], &[types::I64])?,
         trap: declare_rt(module, "ia_rt_trap", &[types::I64], &[])?,
         is_trapped: declare_rt(module, "ia_rt_is_trapped", &[], &[types::I64])?,
-        memcpy: declare_rt(
-            module,
-            "ia_rt_memcpy",
-            &[types::I64, types::I64, types::I64],
-            &[],
-        )?,
+        memcpy: declare_rt(module, "ia_rt_memcpy", &[types::I64, types::I64, types::I64], &[])?,
+        trace_push: declare_rt(module, "ia_rt_trace_push", &[types::I64], &[])?,
+        trace_pop: declare_rt(module, "ia_rt_trace_pop", &[], &[])?,
+        chan_new: declare_rt(module, "ia_rt_chan_new", &[], &[types::I64])?,
+        chan_send: declare_rt(module, "ia_rt_chan_send", &[types::I64, types::I64], &[types::I64])?,
+        chan_send_f64: declare_rt(module, "ia_rt_chan_send_f64", &[types::I64, types::F64], &[types::I64])?,
+        chan_recv: declare_rt(module, "ia_rt_chan_recv", &[types::I64], &[types::I64])?,
+        chan_try_recv: declare_rt(module, "ia_rt_chan_try_recv", &[types::I64], &[types::I64])?,
+        chan_len: declare_rt(module, "ia_rt_chan_len", &[types::I64], &[types::I64])?,
+        chan_close: declare_rt(module, "ia_rt_chan_close", &[types::I64], &[])?,
+        chan_is_closed: declare_rt(module, "ia_rt_chan_is_closed", &[types::I64], &[types::I64])?,
+        chan_free: declare_rt(module, "ia_rt_chan_free", &[types::I64], &[])?,
+        thread_spawn: declare_rt(module, "ia_rt_thread_spawn", &[types::I64, types::I64, types::I64], &[types::I64])?,
+        thread_join: declare_rt(module, "ia_rt_thread_join", &[types::I64], &[types::I64])?,
+        thread_join_f64: declare_rt(module, "ia_rt_thread_join_f64", &[types::I64], &[types::F64])?,
+        thread_is_done: declare_rt(module, "ia_rt_thread_is_done", &[types::I64], &[types::I64])?,
+        thread_free: declare_rt(module, "ia_rt_thread_free", &[types::I64], &[])?,
         f64_to_str: declare_rt(module, "ia_rt_f64_to_str", &[types::F64], &[types::I64])?,
         fs_read: declare_rt(module, "ia_rt_fs_read", &[types::I64], &[types::I64])?,
-        fs_write: declare_rt(
-            module,
-            "ia_rt_fs_write",
-            &[types::I64, types::I64],
-            &[types::I64],
-        )?,
+        fs_write: declare_rt(module, "ia_rt_fs_write", &[types::I64, types::I64], &[types::I64])?,
         fs_exists: declare_rt(module, "ia_rt_fs_exists", &[types::I64], &[types::I64])?,
         fs_remove: declare_rt(module, "ia_rt_fs_remove", &[types::I64], &[types::I64])?,
         fs_list_dir: declare_rt(module, "ia_rt_fs_list_dir", &[types::I64], &[types::I64])?,
         net_http_get: declare_rt(module, "ia_rt_net_http_get", &[types::I64], &[types::I64])?,
-        net_http_post: declare_rt(
-            module,
-            "ia_rt_net_http_post",
-            &[types::I64, types::I64, types::I64],
-            &[types::I64],
-        )?,
+        net_http_post: declare_rt(module, "ia_rt_net_http_post", &[types::I64, types::I64, types::I64], &[types::I64])?,
+        net_http_put: declare_rt(module, "ia_rt_net_http_put", &[types::I64, types::I64, types::I64], &[types::I64])?,
+        net_http_patch: declare_rt(module, "ia_rt_net_http_patch", &[types::I64, types::I64, types::I64], &[types::I64])?,
+        net_http_delete: declare_rt(module, "ia_rt_net_http_delete", &[types::I64], &[types::I64])?,
+        net_http_request: declare_rt(module, "ia_rt_net_http_request", &[types::I64, types::I64, types::I64, types::I64], &[types::I64])?,
         http_listen: declare_rt(module, "ia_rt_http_listen", &[types::I64], &[types::I64])?,
         http_local_port: declare_rt(module, "ia_rt_http_local_port", &[types::I64], &[types::I64])?,
         http_accept: declare_rt(module, "ia_rt_http_accept", &[types::I64], &[types::I64])?,
         http_req_method: declare_rt(module, "ia_rt_http_req_method", &[types::I64], &[types::I64])?,
         http_req_path: declare_rt(module, "ia_rt_http_req_path", &[types::I64], &[types::I64])?,
         http_req_body: declare_rt(module, "ia_rt_http_req_body", &[types::I64], &[types::I64])?,
-        http_respond: declare_rt(
-            module,
-            "ia_rt_http_respond",
-            &[types::I64, types::I64, types::I64, types::I64],
-            &[types::I64],
-        )?,
+        http_req_header: declare_rt(module, "ia_rt_http_req_header", &[types::I64, types::I64], &[types::I64])?,
+        http_req_query: declare_rt(module, "ia_rt_http_req_query", &[types::I64], &[types::I64])?,
+        http_req_query_param: declare_rt(module, "ia_rt_http_req_query_param", &[types::I64, types::I64], &[types::I64])?,
+        http_respond: declare_rt(module, "ia_rt_http_respond", &[types::I64, types::I64, types::I64, types::I64], &[types::I64])?,
+        http_respond_headers: declare_rt(module, "ia_rt_http_respond_headers", &[types::I64, types::I64, types::I64, types::I64], &[types::I64])?,
         http_close: declare_rt(module, "ia_rt_http_close", &[types::I64], &[types::I64])?,
-        storage_set: declare_rt(
-            module,
-            "ia_rt_storage_set",
-            &[types::I64, types::I64],
-            &[types::I64],
-        )?,
+        ws_connect: declare_rt(module, "ia_rt_ws_connect", &[types::I64], &[types::I64])?,
+        ws_send: declare_rt(module, "ia_rt_ws_send", &[types::I64, types::I64], &[types::I64])?,
+        ws_recv: declare_rt(module, "ia_rt_ws_recv", &[types::I64], &[types::I64])?,
+        ws_close: declare_rt(module, "ia_rt_ws_close", &[types::I64], &[types::I64])?,
+        http_upgrade_ws: declare_rt(module, "ia_rt_http_upgrade_ws", &[types::I64], &[types::I64])?,
+        db_open: declare_rt(module, "ia_rt_db_open", &[types::I64], &[types::I64])?,
+        db_exec: declare_rt(module, "ia_rt_db_exec", &[types::I64, types::I64], &[types::I64])?,
+        db_exec_params: declare_rt(module, "ia_rt_db_exec_params", &[types::I64, types::I64, types::I64], &[types::I64])?,
+        db_query: declare_rt(module, "ia_rt_db_query", &[types::I64, types::I64], &[types::I64])?,
+        db_query_params: declare_rt(module, "ia_rt_db_query_params", &[types::I64, types::I64, types::I64], &[types::I64])?,
+        db_close: declare_rt(module, "ia_rt_db_close", &[types::I64], &[types::I64])?,
+        storage_set: declare_rt(module, "ia_rt_storage_set", &[types::I64, types::I64], &[types::I64])?,
         storage_get: declare_rt(module, "ia_rt_storage_get", &[types::I64], &[types::I64])?,
         storage_remove: declare_rt(module, "ia_rt_storage_remove", &[types::I64], &[types::I64])?,
         env_get: declare_rt(module, "ia_rt_env_get", &[types::I64], &[types::I64])?,
         args_len: declare_rt(module, "ia_rt_args_len", &[], &[types::I64])?,
         args_get: declare_rt(module, "ia_rt_args_get", &[types::I64], &[types::I64])?,
         clock_ms: declare_rt(module, "ia_rt_clock_ms", &[], &[types::I64])?,
+        time_local_offset_min: declare_rt(module, "ia_rt_time_local_offset_min", &[], &[types::I64])?,
+        sleep_ms: declare_rt(module, "ia_rt_sleep_ms", &[types::I64], &[types::I64])?,
     };
 
     let mut extern_fn_ids = Vec::with_capacity(ir_module.extern_fns.len());
@@ -1839,7 +1736,18 @@ fn compile_into_module<M: Module>(
         builder.switch_to_block(entry_block);
         builder.seal_block(entry_block);
 
-        // Declare variables for params + locals
+        // Allocate stack slots from escape analysis
+        let mut stack_slots = Vec::with_capacity(func.stack_slots.len());
+        for &sz in &func.stack_slots {
+            let aligned = (sz.max(8) + 7) & !7;
+            let slot = builder.create_sized_stack_slot(StackSlotData::new(
+                StackSlotKind::ExplicitSlot,
+                aligned,
+                3,
+            ));
+            stack_slots.push(slot);
+        }
+
         let total_vars = func.params.len() + func.locals.len();
         let mut vars = Vec::with_capacity(total_vars);
 
@@ -1865,6 +1773,7 @@ fn compile_into_module<M: Module>(
             module,
             builder,
             vars,
+            stack_slots,
             rt: &rt,
             ir_module,
             user_fn_ids: &user_fn_ids,
@@ -1889,6 +1798,60 @@ fn compile_into_module<M: Module>(
         module
             .define_function(fid, &mut ctx)
             .map_err(|e| format!("Cranelift error in `{}`: {e:?}", func.name))?;
+        module.clear_context(&mut ctx);
+    }
+
+    // 5. In AOT mode, emit `ia_aot_dispatch_closure(fn_idx, env_ptr, ret_kind) -> i64`
+    if !jit_mode {
+        let mut sig = module.make_signature();
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.params.push(AbiParam::new(types::I64));
+        sig.returns.push(AbiParam::new(types::I64));
+        let disp_fid = module
+            .declare_function("ia_aot_dispatch_closure", Linkage::Export, &sig)
+            .map_err(|e| e.to_string())?;
+        ctx.func.signature = sig;
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut fn_ctx);
+        let entry = builder.create_block();
+        builder.append_block_params_for_function_params(entry);
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let fn_idx_v = builder.block_params(entry)[0];
+        let env_v = builder.block_params(entry)[1];
+        for (tidx, &fid) in ir_module.fn_table.iter().enumerate() {
+            let ir_fn = &ir_module.functions[fid.0 as usize];
+            if ir_fn.params.len() != 1 || ir_fn.params[0].ty != IrType::I64 {
+                continue;
+            }
+            let hit = builder.create_block();
+            let next = builder.create_block();
+            let cond = builder.ins().icmp_imm_s(IntCC::Equal, fn_idx_v, tidx as i64);
+            builder.ins().brif(cond, hit, &[], next, &[]);
+            builder.switch_to_block(hit);
+            builder.seal_block(hit);
+            let fref = module.declare_func_in_func(user_fn_ids[fid.0 as usize], builder.func);
+            let call = builder.ins().call(fref, &[env_v]);
+            let res_bits = match ir_fn.ret_ty {
+                IrType::Void => builder.ins().iconst(types::I64, 0),
+                IrType::I64 => builder.inst_results(call)[0],
+                IrType::F64 => {
+                    let fv = builder.inst_results(call)[0];
+                    builder
+                        .ins()
+                        .bitcast(types::I64, MemFlagsData::new(), fv)
+                }
+            };
+            builder.ins().return_(&[res_bits]);
+            builder.switch_to_block(next);
+            builder.seal_block(next);
+        }
+        let z = builder.ins().iconst(types::I64, 0);
+        builder.ins().return_(&[z]);
+        builder.finalize(target_config);
+        module
+            .define_function(disp_fid, &mut ctx)
+            .map_err(|e| format!("Cranelift error in `ia_aot_dispatch_closure`: {e:?}"))?;
         module.clear_context(&mut ctx);
     }
 
@@ -1924,6 +1887,7 @@ struct ClFnCompiler<'a, M: Module> {
     module: &'a mut M,
     builder: FunctionBuilder<'a>,
     vars: Vec<Variable>,
+    stack_slots: Vec<StackSlot>,
     rt: &'a RtFuncs,
     ir_module: &'a IrModule,
     user_fn_ids: &'a [FuncId],
@@ -1953,6 +1917,7 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
             self.terminated = false;
         }
     }
+
     fn emit_default_return(&mut self) {
         match self.ret_ty {
             IrType::Void => {
@@ -2009,6 +1974,34 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     self.builder
                         .ins()
                         .store(MemFlagsData::new(), v, p, *offset);
+                }
+            }
+            IrStmt::StoreI32 { ptr, offset, value } => {
+                let p = self.compile_expr(ptr);
+                let v = self.compile_expr(value);
+                if !self.terminated {
+                    self.builder
+                        .ins()
+                        .istore32(MemFlagsData::new(), v, p, *offset);
+                }
+            }
+            IrStmt::StoreI16 { ptr, offset, value } => {
+                let p = self.compile_expr(ptr);
+                let v = self.compile_expr(value);
+                if !self.terminated {
+                    self.builder
+                        .ins()
+                        .istore16(MemFlagsData::new(), v, p, *offset);
+                }
+            }
+            IrStmt::StoreF32 { ptr, offset, value } => {
+                let p = self.compile_expr(ptr);
+                let v = self.compile_expr(value);
+                if !self.terminated {
+                    let f32v = self.builder.ins().fdemote(types::F32, v);
+                    self.builder
+                        .ins()
+                        .store(MemFlagsData::new(), f32v, p, *offset);
                 }
             }
             IrStmt::StoreU8 { ptr, value } => {
@@ -2153,6 +2146,10 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
             IrExpr::ConstF64(v) => self.builder.ins().f64const(*v),
             IrExpr::StrConst(sid) => self.emit_str_addr(*sid),
             IrExpr::LocalGet(lid) => self.builder.use_var(self.vars[lid.0 as usize]),
+            IrExpr::StackAddr(slot_idx) => {
+                let slot = self.stack_slots[*slot_idx as usize];
+                self.builder.ins().stack_addr(self.ptr_ty, slot, 0)
+            }
             IrExpr::NegI64(e) => {
                 let v = self.compile_expr(e);
                 self.builder.ins().ineg(v)
@@ -2335,7 +2332,6 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     self.builder.seal_block(next_blk);
                 }
 
-                // Fallthrough trap if table index/signature mismatch
                 let zero_msg = self.builder.ins().iconst(types::I64, 0);
                 self.call_rt(self.rt.trap, &[zero_msg]);
                 self.builder.ins().jump(merge_blk, &[]);
@@ -2414,21 +2410,40 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                 BuiltinOp::HeapLiveBytes => self.call_rt(self.rt.live_bytes, &[])[0],
                 BuiltinOp::LoadI64(off) => {
                     let p = self.compile_expr(&args[0]);
-                    self.builder
-                        .ins()
-                        .load(types::I64, MemFlagsData::new(), p, *off)
+                    self.builder.ins().load(types::I64, MemFlagsData::new(), p, *off)
                 }
                 BuiltinOp::LoadF64(off) => {
                     let p = self.compile_expr(&args[0]);
-                    self.builder
-                        .ins()
-                        .load(types::F64, MemFlagsData::new(), p, *off)
+                    self.builder.ins().load(types::F64, MemFlagsData::new(), p, *off)
+                }
+                BuiltinOp::LoadI32(off) => {
+                    let p = self.compile_expr(&args[0]);
+                    self.builder.ins().sload32(MemFlagsData::new(), p, *off)
+                }
+                BuiltinOp::LoadU32(off) => {
+                    let p = self.compile_expr(&args[0]);
+                    self.builder.ins().uload32(MemFlagsData::new(), p, *off)
+                }
+                BuiltinOp::LoadI16(off) => {
+                    let p = self.compile_expr(&args[0]);
+                    self.builder.ins().sload16(types::I64, MemFlagsData::new(), p, *off)
+                }
+                BuiltinOp::LoadU16(off) => {
+                    let p = self.compile_expr(&args[0]);
+                    self.builder.ins().uload16(types::I64, MemFlagsData::new(), p, *off)
+                }
+                BuiltinOp::LoadI8(off) => {
+                    let p = self.compile_expr(&args[0]);
+                    self.builder.ins().sload8(types::I64, MemFlagsData::new(), p, *off)
+                }
+                BuiltinOp::LoadF32(off) => {
+                    let p = self.compile_expr(&args[0]);
+                    let f32v = self.builder.ins().load(types::F32, MemFlagsData::new(), p, *off);
+                    self.builder.ins().fpromote(types::F64, f32v)
                 }
                 BuiltinOp::LoadU8 => {
                     let p = self.compile_expr(&args[0]);
-                    self.builder
-                        .ins()
-                        .uload8(types::I64, MemFlagsData::new(), p, 0)
+                    self.builder.ins().uload8(types::I64, MemFlagsData::new(), p, 0)
                 }
                 BuiltinOp::StrEq => {
                     let a = self.compile_expr(&args[0]);
@@ -2437,9 +2452,7 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                 }
                 BuiltinOp::StrLen => {
                     let p = self.compile_expr(&args[0]);
-                    self.builder
-                        .ins()
-                        .load(types::I64, MemFlagsData::new(), p, 0)
+                    self.builder.ins().load(types::I64, MemFlagsData::new(), p, 0)
                 }
                 BuiltinOp::AbsI64 => {
                     let x = self.compile_expr(&args[0]);
@@ -2472,6 +2485,79 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     let v = self.compile_expr(&args[0]);
                     self.builder.ins().fcvt_to_sint_sat(types::I64, v)
                 }
+                BuiltinOp::TracePush => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.trace_push, &[p]);
+                    self.builder.ins().iconst(types::I64, 0)
+                }
+                BuiltinOp::TracePop => {
+                    self.call_rt(self.rt.trace_pop, &[]);
+                    self.builder.ins().iconst(types::I64, 0)
+                }
+                BuiltinOp::ChanNew => self.call_rt(self.rt.chan_new, &[])[0],
+                BuiltinOp::ChanSend => {
+                    let c = self.compile_expr(&args[0]);
+                    let v = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.chan_send, &[c, v])[0]
+                }
+                BuiltinOp::ChanSendF64 => {
+                    let c = self.compile_expr(&args[0]);
+                    let v = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.chan_send_f64, &[c, v])[0]
+                }
+                BuiltinOp::ChanRecv | BuiltinOp::ChanRecvF64 => {
+                    let c = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.chan_recv, &[c])[0]
+                }
+                BuiltinOp::ChanTryRecv | BuiltinOp::ChanTryRecvF64 => {
+                    let c = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.chan_try_recv, &[c])[0]
+                }
+                BuiltinOp::ChanLen => {
+                    let c = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.chan_len, &[c])[0]
+                }
+                BuiltinOp::ChanClose => {
+                    let c = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.chan_close, &[c]);
+                    self.builder.ins().iconst(types::I64, 0)
+                }
+                BuiltinOp::ChanIsClosed => {
+                    let c = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.chan_is_closed, &[c])[0]
+                }
+                BuiltinOp::ChanFree => {
+                    let c = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.chan_free, &[c]);
+                    self.builder.ins().iconst(types::I64, 0)
+                }
+                BuiltinOp::ThreadSpawn => {
+                    let fp = self.compile_expr(&args[0]);
+                    let rk = self.compile_expr(&args[1]);
+                    let fe = self.compile_expr(&args[2]);
+                    self.call_rt(self.rt.thread_spawn, &[fp, rk, fe])[0]
+                }
+                BuiltinOp::ThreadJoin => {
+                    let t = self.compile_expr(&args[0]);
+                    let v = self.call_rt(self.rt.thread_join, &[t])[0];
+                    self.emit_jit_unwind_check();
+                    v
+                }
+                BuiltinOp::ThreadJoinF64 => {
+                    let t = self.compile_expr(&args[0]);
+                    let v = self.call_rt(self.rt.thread_join_f64, &[t])[0];
+                    self.emit_jit_unwind_check();
+                    v
+                }
+                BuiltinOp::ThreadIsDone => {
+                    let t = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.thread_is_done, &[t])[0]
+                }
+                BuiltinOp::ThreadFree => {
+                    let t = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.thread_free, &[t]);
+                    self.builder.ins().iconst(types::I64, 0)
+                }
                 BuiltinOp::FsRead => {
                     let p = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.fs_read, &[p])[0]
@@ -2503,6 +2589,29 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     let c = self.compile_expr(&args[2]);
                     self.call_rt(self.rt.net_http_post, &[u, b, c])[0]
                 }
+                BuiltinOp::NetHttpPut => {
+                    let u = self.compile_expr(&args[0]);
+                    let b = self.compile_expr(&args[1]);
+                    let c = self.compile_expr(&args[2]);
+                    self.call_rt(self.rt.net_http_put, &[u, b, c])[0]
+                }
+                BuiltinOp::NetHttpPatch => {
+                    let u = self.compile_expr(&args[0]);
+                    let b = self.compile_expr(&args[1]);
+                    let c = self.compile_expr(&args[2]);
+                    self.call_rt(self.rt.net_http_patch, &[u, b, c])[0]
+                }
+                BuiltinOp::NetHttpDelete => {
+                    let u = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.net_http_delete, &[u])[0]
+                }
+                BuiltinOp::NetHttpRequest => {
+                    let m = self.compile_expr(&args[0]);
+                    let u = self.compile_expr(&args[1]);
+                    let h = self.compile_expr(&args[2]);
+                    let b = self.compile_expr(&args[3]);
+                    self.call_rt(self.rt.net_http_request, &[m, u, h, b])[0]
+                }
                 BuiltinOp::HttpListen => {
                     let a = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.http_listen, &[a])[0]
@@ -2527,6 +2636,20 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     let r = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.http_req_body, &[r])[0]
                 }
+                BuiltinOp::HttpReqHeader => {
+                    let r = self.compile_expr(&args[0]);
+                    let n = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.http_req_header, &[r, n])[0]
+                }
+                BuiltinOp::HttpReqQuery => {
+                    let r = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_req_query, &[r])[0]
+                }
+                BuiltinOp::HttpReqQueryParam => {
+                    let r = self.compile_expr(&args[0]);
+                    let k = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.http_req_query_param, &[r, k])[0]
+                }
                 BuiltinOp::HttpRespond => {
                     let r = self.compile_expr(&args[0]);
                     let st = self.compile_expr(&args[1]);
@@ -2534,9 +2657,67 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     let b = self.compile_expr(&args[3]);
                     self.call_rt(self.rt.http_respond, &[r, st, ct, b])[0]
                 }
+                BuiltinOp::HttpRespondHeaders => {
+                    let r = self.compile_expr(&args[0]);
+                    let st = self.compile_expr(&args[1]);
+                    let h = self.compile_expr(&args[2]);
+                    let b = self.compile_expr(&args[3]);
+                    self.call_rt(self.rt.http_respond_headers, &[r, st, h, b])[0]
+                }
                 BuiltinOp::HttpClose => {
                     let s = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.http_close, &[s])[0]
+                }
+                BuiltinOp::WsConnect => {
+                    let u = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.ws_connect, &[u])[0]
+                }
+                BuiltinOp::WsSend => {
+                    let w = self.compile_expr(&args[0]);
+                    let m = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.ws_send, &[w, m])[0]
+                }
+                BuiltinOp::WsRecv => {
+                    let w = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.ws_recv, &[w])[0]
+                }
+                BuiltinOp::WsClose => {
+                    let w = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.ws_close, &[w])[0]
+                }
+                BuiltinOp::HttpUpgradeWs => {
+                    let r = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_upgrade_ws, &[r])[0]
+                }
+                BuiltinOp::DbOpen => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.db_open, &[p])[0]
+                }
+                BuiltinOp::DbExec => {
+                    let d = self.compile_expr(&args[0]);
+                    let s = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.db_exec, &[d, s])[0]
+                }
+                BuiltinOp::DbExecParams => {
+                    let d = self.compile_expr(&args[0]);
+                    let s = self.compile_expr(&args[1]);
+                    let p = self.compile_expr(&args[2]);
+                    self.call_rt(self.rt.db_exec_params, &[d, s, p])[0]
+                }
+                BuiltinOp::DbQuery => {
+                    let d = self.compile_expr(&args[0]);
+                    let s = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.db_query, &[d, s])[0]
+                }
+                BuiltinOp::DbQueryParams => {
+                    let d = self.compile_expr(&args[0]);
+                    let s = self.compile_expr(&args[1]);
+                    let p = self.compile_expr(&args[2]);
+                    self.call_rt(self.rt.db_query_params, &[d, s, p])[0]
+                }
+                BuiltinOp::DbClose => {
+                    let d = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.db_close, &[d])[0]
                 }
                 BuiltinOp::StorageSet => {
                     let k = self.compile_expr(&args[0]);
@@ -2561,6 +2742,13 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     self.call_rt(self.rt.args_get, &[i])[0]
                 }
                 BuiltinOp::ClockMs => self.call_rt(self.rt.clock_ms, &[])[0],
+                BuiltinOp::TimeLocalOffsetMin => {
+                    self.call_rt(self.rt.time_local_offset_min, &[])[0]
+                }
+                BuiltinOp::SleepMs => {
+                    let ms = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.sleep_ms, &[ms])[0]
+                }
             },
         }
     }

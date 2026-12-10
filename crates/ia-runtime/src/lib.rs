@@ -5,14 +5,18 @@
 pub mod fuzz;
 
 use ia_codegen_cranelift::{
-    format_f64_canonical, fs_list_dir_sorted, http_accept_shared, http_close_shared,
-    http_listen_shared, http_local_port_shared, http_req_field_shared, http_request_simple,
-    http_respond_shared, run_jit, run_jit_batch,
+    db_close_shared, db_exec_shared, db_open_shared, db_query_shared, format_f64_canonical,
+    fs_list_dir_sorted, http_accept_shared, http_close_shared, http_listen_shared,
+    http_local_port_shared, http_req_field_shared, http_req_header_shared,
+    http_req_query_param_shared, http_request_full, http_request_simple,
+    http_respond_headers_shared, http_respond_shared, http_upgrade_ws_shared, run_jit,
+    run_jit_batch, time_local_offset_min_shared, ws_close_shared, ws_connect_shared,
+    ws_recv_shared, ws_send_shared,
 };
 use ia_codegen_wasm::compile_wasm;
 use ia_ir::IrModule;
 use std::collections::HashMap;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wasmtime::{Caller, Engine, Linker, Module, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +35,34 @@ struct WasmHostState {
     stdout: String,
     trap: Option<String>,
     storage: HashMap<String, String>,
+}
+
+fn read_wasm_str_list(caller: &mut Caller<'_, WasmHostState>, ptr: i64) -> Vec<String> {
+    let Some(wasmtime::Extern::Memory(mem)) = caller.get_export("memory") else {
+        return Vec::new();
+    };
+    let (len, data_ptr) = {
+        let data = mem.data(&*caller);
+        let addr = ptr as usize;
+        if ptr <= 0 || addr + 24 > data.len() {
+            return Vec::new();
+        }
+        let len = i64::from_le_bytes(data[addr..addr + 8].try_into().unwrap()) as usize;
+        let data_ptr = i64::from_le_bytes(data[addr + 16..addr + 24].try_into().unwrap()) as usize;
+        (len, data_ptr)
+    };
+    let mut ptrs = Vec::with_capacity(len);
+    {
+        let data = mem.data(&*caller);
+        if data_ptr + len * 8 > data.len() {
+            return Vec::new();
+        }
+        for i in 0..len {
+            let p = i64::from_le_bytes(data[data_ptr + i * 8..data_ptr + (i + 1) * 8].try_into().unwrap());
+            ptrs.push(p);
+        }
+    }
+    ptrs.into_iter().map(|p| read_wasm_str(caller, p)).collect()
 }
 
 fn read_wasm_str(caller: &mut Caller<'_, WasmHostState>, ptr: i64) -> String {
@@ -405,6 +437,303 @@ fn build_wasm_linker(engine: &Engine) -> Result<Linker<WasmHostState>, String> {
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0)
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "time_local_offset_min", || -> i64 {
+            time_local_offset_min_shared()
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "sleep_ms", |ms: i64| -> i64 {
+            if ms > 0 {
+                std::thread::sleep(Duration::from_millis(ms as u64));
+            }
+            0
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "net_http_put",
+            |mut c: Caller<'_, WasmHostState>, url_ptr: i64, body_ptr: i64, ct_ptr: i64| -> i64 {
+                let url = read_wasm_str(&mut c, url_ptr);
+                let body = read_wasm_str(&mut c, body_ptr);
+                let ct = read_wasm_str(&mut c, ct_ptr);
+                match http_request_simple("PUT", &url, Some(&body), Some(&ct)) {
+                    Ok(resp) => {
+                        let sptr = write_wasm_str(&mut c, &resp);
+                        write_wasm_tagged_1(&mut c, 0, sptr)
+                    }
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "net_http_patch",
+            |mut c: Caller<'_, WasmHostState>, url_ptr: i64, body_ptr: i64, ct_ptr: i64| -> i64 {
+                let url = read_wasm_str(&mut c, url_ptr);
+                let body = read_wasm_str(&mut c, body_ptr);
+                let ct = read_wasm_str(&mut c, ct_ptr);
+                match http_request_simple("PATCH", &url, Some(&body), Some(&ct)) {
+                    Ok(resp) => {
+                        let sptr = write_wasm_str(&mut c, &resp);
+                        write_wasm_tagged_1(&mut c, 0, sptr)
+                    }
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "net_http_delete", |mut c: Caller<'_, WasmHostState>, url_ptr: i64| -> i64 {
+            let url = read_wasm_str(&mut c, url_ptr);
+            match http_request_simple("DELETE", &url, None, None) {
+                Ok(resp) => {
+                    let sptr = write_wasm_str(&mut c, &resp);
+                    write_wasm_tagged_1(&mut c, 0, sptr)
+                }
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "net_http_request",
+            |mut c: Caller<'_, WasmHostState>, m_ptr: i64, url_ptr: i64, h_ptr: i64, b_ptr: i64| -> i64 {
+                let method = read_wasm_str(&mut c, m_ptr);
+                let url = read_wasm_str(&mut c, url_ptr);
+                let headers = read_wasm_str(&mut c, h_ptr);
+                let body = read_wasm_str(&mut c, b_ptr);
+                let body_opt = if body.is_empty() { None } else { Some(body.as_str()) };
+                match http_request_full(&method, &url, &headers, body_opt, None) {
+                    Ok(resp) => {
+                        let sptr = write_wasm_str(&mut c, &resp);
+                        write_wasm_tagged_1(&mut c, 0, sptr)
+                    }
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "http_req_header",
+            |mut c: Caller<'_, WasmHostState>, req: i64, name_ptr: i64| -> i64 {
+                let name = read_wasm_str(&mut c, name_ptr);
+                match http_req_header_shared(req, &name) {
+                    Some(v) => {
+                        let sptr = write_wasm_str(&mut c, &v);
+                        write_wasm_tagged_1(&mut c, 0, sptr)
+                    }
+                    None => write_wasm_none(&mut c),
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_req_query", |mut c: Caller<'_, WasmHostState>, req: i64| -> i64 {
+            let q = http_req_field_shared(req, 3);
+            write_wasm_str(&mut c, &q)
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "http_req_query_param",
+            |mut c: Caller<'_, WasmHostState>, req: i64, key_ptr: i64| -> i64 {
+                let key = read_wasm_str(&mut c, key_ptr);
+                match http_req_query_param_shared(req, &key) {
+                    Some(v) => {
+                        let sptr = write_wasm_str(&mut c, &v);
+                        write_wasm_tagged_1(&mut c, 0, sptr)
+                    }
+                    None => write_wasm_none(&mut c),
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "http_respond_headers",
+            |mut c: Caller<'_, WasmHostState>, req: i64, status: i64, h_ptr: i64, body_ptr: i64| -> i64 {
+                let hdrs = read_wasm_str(&mut c, h_ptr);
+                let body = read_wasm_str(&mut c, body_ptr);
+                match http_respond_headers_shared(req, status, &hdrs, &body) {
+                    Ok(()) => write_wasm_tagged_1(&mut c, 0, 0),
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "ws_connect", |mut c: Caller<'_, WasmHostState>, url_ptr: i64| -> i64 {
+            let url = read_wasm_str(&mut c, url_ptr);
+            match ws_connect_shared(&url) {
+                Ok(id) => write_wasm_tagged_1(&mut c, 0, id),
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "ws_send",
+            |mut c: Caller<'_, WasmHostState>, ws: i64, msg_ptr: i64| -> i64 {
+                let msg = read_wasm_str(&mut c, msg_ptr);
+                match ws_send_shared(ws, &msg) {
+                    Ok(()) => write_wasm_tagged_1(&mut c, 0, 0),
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "ws_recv", |mut c: Caller<'_, WasmHostState>, ws: i64| -> i64 {
+            match ws_recv_shared(ws) {
+                Ok(msg) => {
+                    let sptr = write_wasm_str(&mut c, &msg);
+                    write_wasm_tagged_1(&mut c, 0, sptr)
+                }
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "ws_close", |ws: i64| -> i64 {
+            ws_close_shared(ws);
+            0
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_upgrade_ws", |mut c: Caller<'_, WasmHostState>, req: i64| -> i64 {
+            match http_upgrade_ws_shared(req) {
+                Ok(id) => write_wasm_tagged_1(&mut c, 0, id),
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "db_open", |mut c: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let path = read_wasm_str(&mut c, path_ptr);
+            match db_open_shared(&path) {
+                Ok(id) => write_wasm_tagged_1(&mut c, 0, id),
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "db_exec",
+            |mut c: Caller<'_, WasmHostState>, db: i64, sql_ptr: i64| -> i64 {
+                let sql = read_wasm_str(&mut c, sql_ptr);
+                match db_exec_shared(db, &sql, &[]) {
+                    Ok(n) => write_wasm_tagged_1(&mut c, 0, n),
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "db_exec_params",
+            |mut c: Caller<'_, WasmHostState>, db: i64, sql_ptr: i64, params_ptr: i64| -> i64 {
+                let sql = read_wasm_str(&mut c, sql_ptr);
+                let params = read_wasm_str_list(&mut c, params_ptr);
+                match db_exec_shared(db, &sql, &params) {
+                    Ok(n) => write_wasm_tagged_1(&mut c, 0, n),
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "db_query",
+            |mut c: Caller<'_, WasmHostState>, db: i64, sql_ptr: i64| -> i64 {
+                let sql = read_wasm_str(&mut c, sql_ptr);
+                match db_query_shared(db, &sql, &[]) {
+                    Ok(json) => {
+                        let sptr = write_wasm_str(&mut c, &json);
+                        write_wasm_tagged_1(&mut c, 0, sptr)
+                    }
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "db_query_params",
+            |mut c: Caller<'_, WasmHostState>, db: i64, sql_ptr: i64, params_ptr: i64| -> i64 {
+                let sql = read_wasm_str(&mut c, sql_ptr);
+                let params = read_wasm_str_list(&mut c, params_ptr);
+                match db_query_shared(db, &sql, &params) {
+                    Ok(json) => {
+                        let sptr = write_wasm_str(&mut c, &json);
+                        write_wasm_tagged_1(&mut c, 0, sptr)
+                    }
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "db_close", |db: i64| -> i64 {
+            db_close_shared(db);
+            0
         })
         .map_err(|e| e.to_string())?;
 

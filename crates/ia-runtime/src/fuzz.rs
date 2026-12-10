@@ -626,6 +626,10 @@ pub fn fuzz_contracts(
                 exported: true,
                 params: vec![],
                 locals: wb.locals,
+                stack_slots: Vec::new(),
+                source_file: String::new(),
+                source_line: 0,
+                source_col: 0,
                 ret_ty: IrType::Void,
                 body: wb.body,
             });

@@ -33,6 +33,10 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
             let es: Vec<String> = elems.iter().map(format_type_expr).collect();
             format!("({})", es.join(", "))
         }
+        TypeExprKind::DynTrait(tr) => format!("dyn {tr}"),
+        TypeExprKind::AssocType { base, name } => format!("{base}::{name}"),
+        TypeExprKind::Array { elem, len } => format!("[{}; {len}]", format_type_expr(elem)),
+        TypeExprKind::Slice(elem) => format!("[{}]", format_type_expr(elem)),
         TypeExprKind::Unit => "unit".to_string(),
     }
 }
@@ -124,8 +128,15 @@ fn format_item(item: &Item, out: &mut String) {
             out.push_str(&tr.name);
             format_type_params(&tr.type_params, out);
             out.push_str(" {\n");
+            for at in &tr.assoc_types {
+                out.push_str(&format!("    type {at}\n"));
+            }
             for m in &tr.methods {
-                out.push_str("    fn ");
+                out.push_str("    ");
+                if m.is_async {
+                    out.push_str("async ");
+                }
+                out.push_str("fn ");
                 out.push_str(&m.name);
                 out.push('(');
                 format_fn_params(&m.params, out);
@@ -154,6 +165,9 @@ fn format_item(item: &Item, out: &mut String) {
             }
             out.push_str(&format_type_expr(&imp.target_type));
             out.push_str(" {\n");
+            for (aname, aty) in &imp.assoc_types {
+                out.push_str(&format!("    type {aname} = {}\n", format_type_expr(aty)));
+            }
             for (i, m) in imp.methods.iter().enumerate() {
                 if i > 0 {
                     out.push('\n');
@@ -216,6 +230,9 @@ fn format_fn_with_indent(f: &FnDecl, indent: usize, out: &mut String) {
     out.push_str(&pad);
     if f.is_pub {
         out.push_str("pub ");
+    }
+    if f.is_async {
+        out.push_str("async ");
     }
     out.push_str("fn ");
     out.push_str(&f.name);
@@ -378,6 +395,18 @@ fn format_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
         StmtKind::While { cond, body } => {
             out.push_str("while ");
             format_expr(cond, indent, out);
+            out.push(' ');
+            format_block(body, indent, out);
+        }
+        StmtKind::WhileLet {
+            pattern,
+            value,
+            body,
+        } => {
+            out.push_str("while let ");
+            format_pattern(pattern, out);
+            out.push_str(" = ");
+            format_expr(value, indent, out);
             out.push(' ');
             format_block(body, indent, out);
         }
@@ -652,9 +681,13 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
             out.push('}');
         }
         ExprKind::Block(b) => format_block(b, indent, out),
-        ExprKind::Range { start, end } => {
+        ExprKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
             format_expr(start, indent, out);
-            out.push_str("..");
+            out.push_str(if *inclusive { "..=" } else { ".." });
             format_expr(end, indent, out);
         }
         ExprKind::ListLit(items) => {
@@ -666,6 +699,15 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
                 format_expr(item, indent, out);
             }
             out.push(']');
+        }
+        ExprKind::ArrayRepeat { value, len } => {
+            out.push('[');
+            format_expr(value, indent, out);
+            out.push_str(&format!("; {len}]"));
+        }
+        ExprKind::Await(inner) => {
+            out.push_str("await ");
+            format_expr(inner, indent, out);
         }
     }
 }
@@ -732,6 +774,24 @@ fn format_pattern(pat: &Pattern, out: &mut String) {
                 format_pattern(e, out);
             }
             out.push(')');
+        }
+        PatternKind::Or(alts) => {
+            for (i, p) in alts.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                format_pattern(p, out);
+            }
+        }
+        PatternKind::Range {
+            start,
+            end,
+            inclusive,
+        } => {
+            out.push_str(&format!(
+                "{start}{}{end}",
+                if *inclusive { "..=" } else { ".." }
+            ));
         }
     }
 }

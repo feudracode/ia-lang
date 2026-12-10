@@ -153,6 +153,7 @@ pub struct Param {
 pub struct FnDecl {
     pub attrs: Vec<Attr>,
     pub is_pub: bool,
+    pub is_async: bool,
     pub name: String,
     pub type_params: Vec<String>,
     pub type_param_bounds: Vec<(String, Vec<String>)>,
@@ -168,6 +169,7 @@ pub struct FnDecl {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TraitMethod {
+    pub is_async: bool,
     pub name: String,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
@@ -184,6 +186,7 @@ pub struct TraitDecl {
     pub is_pub: bool,
     pub name: String,
     pub type_params: Vec<String>,
+    pub assoc_types: Vec<String>,
     pub methods: Vec<TraitMethod>,
     pub span: Span,
 }
@@ -194,6 +197,7 @@ pub struct ImplDecl {
     pub type_param_bounds: Vec<(String, Vec<String>)>,
     pub trait_name: Option<String>,
     pub target_type: TypeExpr,
+    pub assoc_types: Vec<(String, TypeExpr)>,
     pub methods: Vec<FnDecl>,
     pub span: Span,
 }
@@ -290,6 +294,16 @@ pub enum TypeExprKind {
         effects: EffectSet,
     },
     Tuple(Vec<TypeExpr>),
+    DynTrait(String),
+    AssocType {
+        base: String,
+        name: String,
+    },
+    Array {
+        elem: Box<TypeExpr>,
+        len: usize,
+    },
+    Slice(Box<TypeExpr>),
     Unit,
 }
 
@@ -331,6 +345,11 @@ pub enum StmtKind {
     },
     While {
         cond: Expr,
+        body: Block,
+    },
+    WhileLet {
+        pattern: Pattern,
+        value: Expr,
         body: Block,
     },
     Break,
@@ -440,6 +459,12 @@ pub enum PatternKind {
         fields: Vec<(String, Pattern)>,
     },
     Tuple(Vec<Pattern>),
+    Or(Vec<Pattern>),
+    Range {
+        start: i64,
+        end: i64,
+        inclusive: bool,
+    },
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -531,6 +556,12 @@ pub enum ExprKind {
     Range {
         start: Box<Expr>,
         end: Box<Expr>,
+        inclusive: bool,
     },
     ListLit(Vec<Expr>),
+    ArrayRepeat {
+        value: Box<Expr>,
+        len: usize,
+    },
+    Await(Box<Expr>),
 }

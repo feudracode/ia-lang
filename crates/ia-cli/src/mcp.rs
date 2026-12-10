@@ -263,6 +263,17 @@ fn tool_definitions() -> Value {
                     "write": { "type": "boolean", "description": "When true and `file` is given, write the fixed source back to disk", "default": false }
                 }
             }
+        },
+        {
+            "name": "ia_verify",
+            "description": "Statically prove `requires`/`ensures` contracts, division safety, and fixed-array bounds using the built-in QF_LIA symbolic prover, returning PROVED/REFUTED/UNKNOWN with counterexamples and SMT-LIB2 scripts.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to a .ia source file" },
+                    "source": { "type": "string", "description": "Inline IA source code (alternative to file)" }
+                }
+            }
         }
     ])
 }
@@ -353,7 +364,7 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
 
     if !matches!(
         name,
-        "ia_check" | "ia_surface" | "ia_test" | "ia_fuzz" | "ia_run"
+        "ia_check" | "ia_surface" | "ia_test" | "ia_fuzz" | "ia_run" | "ia_verify"
     ) {
         return (
             true,
@@ -567,6 +578,46 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 Err(e) => (true, json!({ "ok": false, "error": e })),
             }
         }
+        "ia_verify" => {
+            let mut diags = loaded.diagnostics;
+            let checked = ia_typeck::check(
+                &loaded.program,
+                &loaded.entry_source,
+                &loaded.entry_file,
+            );
+            diags.extend(checked.diagnostics.clone());
+            if diags.iter().any(|d| d.severity == Severity::Error) {
+                let report = DiagnosticReport::from_diagnostics(diags);
+                return (true, serde_json::to_value(report).unwrap());
+            }
+            let report = ia_ir::verify::verify_program(&loaded.program, &checked);
+            let obligations: Vec<Value> = report
+                .obligations
+                .iter()
+                .map(|o| {
+                    json!({
+                        "function": o.function,
+                        "kind": o.kind,
+                        "line": o.line,
+                        "description": o.description,
+                        "status": o.status.as_str(),
+                        "counterexample": o.counterexample,
+                        "note": o.note,
+                    })
+                })
+                .collect();
+            let ok = !report.has_refuted();
+            (
+                !ok,
+                json!({
+                    "ok": ok,
+                    "proved": report.proved,
+                    "refuted": report.refuted,
+                    "unknown": report.unknown,
+                    "obligations": obligations,
+                }),
+            )
+        }
         other => (true, json!({ "ok": false, "error": format!("unknown tool `{other}`") })),
     }
 }
@@ -642,7 +693,8 @@ mod tests {
                 "ia_test",
                 "ia_fuzz",
                 "ia_run",
-                "ia_fix"
+                "ia_fix",
+                "ia_verify"
             ]
         );
     }
@@ -768,5 +820,29 @@ pub fn bad_abs(x: i64) -> i64 [pure]
         assert!(fix_payload["patches_applied"].as_u64().unwrap() >= 2);
         assert!(fix_payload["fixed_source"].as_str().unwrap().contains("fn demo("));
         assert!(fix_payload["fixed_source"].as_str().unwrap().contains("[io]"));
+
+        // 7. ia_verify proves valid contracts and refutes buggy ones with counterexamples
+        let ver_ok = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": { "name": "ia_verify", "arguments": { "source": src } }
+        }))
+        .unwrap();
+        assert_eq!(ver_ok["result"]["isError"], false);
+        let ver_ok_payload: Value =
+            serde_json::from_str(ver_ok["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ver_ok_payload["ok"], true);
+        assert!(ver_ok_payload["proved"].as_u64().unwrap() >= 1);
+        assert_eq!(ver_ok_payload["refuted"], 0);
+
+        let ver_bad = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 10, "method": "tools/call",
+            "params": { "name": "ia_verify", "arguments": { "source": buggy } }
+        }))
+        .unwrap();
+        assert_eq!(ver_bad["result"]["isError"], true);
+        let ver_bad_payload: Value =
+            serde_json::from_str(ver_bad["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(ver_bad_payload["ok"], false);
+        assert!(ver_bad_payload["refuted"].as_u64().unwrap() >= 1);
     }
 }

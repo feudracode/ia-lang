@@ -215,6 +215,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             exported: false,
             params: ir_params,
             locals: helper_fb.locals,
+            stack_slots: Vec::new(),
+            source_file: String::new(),
+            source_line: 0,
+            source_col: 0,
             ret_ty,
             body,
         };

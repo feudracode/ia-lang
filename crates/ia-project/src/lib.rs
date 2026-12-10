@@ -3,6 +3,12 @@
 //! Filesystem I/O lives in this crate (outside the 8 OS-free compiler crates so
 //! the browser WASM Playground remains 100% OS-independent).
 
+pub mod pkg;
+pub use pkg::{
+    fetch_git_dependency, install_dependencies, is_semver_constraint, parse_dependency_specs,
+    select_best_semver_tag, semver_matches, DepSpec, ResolvedGitDep, SemVer,
+};
+
 use ia_ast::*;
 use ia_diagnostics::{closest_matches, Diagnostic, DiagnosticCategory};
 use std::collections::{HashMap, HashSet};
@@ -631,6 +637,10 @@ fn rewrite_module_calls_in_block(block: &mut Block, aliases: &HashMap<String, Ha
                 rewrite_module_calls_in_expr(cond, aliases);
                 rewrite_module_calls_in_block(body, aliases);
             }
+            StmtKind::WhileLet { value, body, .. } => {
+                rewrite_module_calls_in_expr(value, aliases);
+                rewrite_module_calls_in_block(body, aliases);
+            }
             StmtKind::Assert { cond, .. } => rewrite_module_calls_in_expr(cond, aliases),
             StmtKind::Expr(e) => rewrite_module_calls_in_expr(e, aliases),
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
@@ -676,7 +686,11 @@ fn rewrite_module_calls_in_expr(expr: &mut Expr, aliases: &HashMap<String, HashS
         | ExprKind::Ok(operand)
         | ExprKind::Err(operand)
         | ExprKind::Some(operand)
-        | ExprKind::Try(operand) => rewrite_module_calls_in_expr(operand, aliases),
+        | ExprKind::Try(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::ArrayRepeat { value: operand, .. } => {
+            rewrite_module_calls_in_expr(operand, aliases)
+        }
         ExprKind::Call { callee, args, .. } => {
             rewrite_module_calls_in_expr(callee, aliases);
             for a in args {
@@ -729,7 +743,7 @@ fn rewrite_module_calls_in_expr(expr: &mut Expr, aliases: &HashMap<String, HashS
             }
         }
         ExprKind::Block(b) => rewrite_module_calls_in_block(b, aliases),
-        ExprKind::Range { start, end } => {
+        ExprKind::Range { start, end, .. } => {
             rewrite_module_calls_in_expr(start, aliases);
             rewrite_module_calls_in_expr(end, aliases);
         }
@@ -799,6 +813,9 @@ fn rename_item_decls_and_refs(item: &mut Item, map: &HashMap<String, String>) {
                 *tr = new.clone();
             }
             rename_type_expr(&mut imp.target_type, map);
+            for (_, aty) in &mut imp.assoc_types {
+                rename_type_expr(aty, map);
+            }
             for m in &mut imp.methods {
                 rename_fn_decl(m, map);
             }
@@ -872,6 +889,19 @@ fn rename_type_expr(ty: &mut TypeExpr, map: &HashMap<String, String>) {
                 rename_type_expr(e, map);
             }
         }
+        TypeExprKind::DynTrait(tr) => {
+            if let Some(new) = map.get(tr) {
+                *tr = new.clone();
+            }
+        }
+        TypeExprKind::AssocType { base, .. } => {
+            if let Some(new) = map.get(base) {
+                *base = new.clone();
+            }
+        }
+        TypeExprKind::Array { elem, .. } | TypeExprKind::Slice(elem) => {
+            rename_type_expr(elem, map);
+        }
         TypeExprKind::Unit => {}
     }
 }
@@ -919,6 +949,16 @@ fn rename_block(block: &mut Block, map: &HashMap<String, String>, outer_locals: 
                 rename_expr(cond, map, &locals);
                 rename_block(body, map, &locals);
             }
+            StmtKind::WhileLet {
+                pattern,
+                value,
+                body,
+            } => {
+                rename_expr(value, map, &locals);
+                let mut wl = locals.clone();
+                rename_pattern(pattern, map, &mut wl);
+                rename_block(body, map, &wl);
+            }
             StmtKind::Assert { cond, .. } => rename_expr(cond, map, &locals),
             StmtKind::Expr(e) => rename_expr(e, map, &locals),
             StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => {}
@@ -946,7 +986,9 @@ fn rename_expr(expr: &mut Expr, map: &HashMap<String, String>, locals: &HashSet<
         | ExprKind::Ok(operand)
         | ExprKind::Err(operand)
         | ExprKind::Some(operand)
-        | ExprKind::Try(operand) => rename_expr(operand, map, locals),
+        | ExprKind::Try(operand)
+        | ExprKind::Await(operand)
+        | ExprKind::ArrayRepeat { value: operand, .. } => rename_expr(operand, map, locals),
         ExprKind::Call {
             callee,
             type_args,
@@ -1048,7 +1090,7 @@ fn rename_expr(expr: &mut Expr, map: &HashMap<String, String>, locals: &HashSet<
             }
         }
         ExprKind::Block(b) => rename_block(b, map, locals),
-        ExprKind::Range { start, end } => {
+        ExprKind::Range { start, end, .. } => {
             rename_expr(start, map, locals);
             rename_expr(end, map, locals);
         }
@@ -1094,7 +1136,7 @@ fn rename_pattern(pat: &mut Pattern, map: &HashMap<String, String>, locals: &mut
                 rename_pattern(fp, map, locals);
             }
         }
-        PatternKind::Tuple(elems) => {
+        PatternKind::Tuple(elems) | PatternKind::Or(elems) => {
             for ep in elems {
                 rename_pattern(ep, map, locals);
             }
@@ -1301,21 +1343,26 @@ fn compute_dep_checksum(project_root: &Path, dep_key: &str, source_spec: &str, d
     fnv1a_64_hex(&material)
 }
 
-fn parse_existing_lockfile(lock_text: &str) -> std::collections::BTreeMap<String, (String, String)> {
+fn parse_existing_lockfile(
+    lock_text: &str,
+) -> std::collections::BTreeMap<String, (String, Option<String>, String)> {
     let mut map = std::collections::BTreeMap::new();
     let mut cur_name: Option<String> = None;
     let mut cur_source: Option<String> = None;
+    let mut cur_commit: Option<String> = None;
     let mut cur_checksum: Option<String> = None;
 
-    let flush = |map: &mut std::collections::BTreeMap<String, (String, String)>,
+    let flush = |map: &mut std::collections::BTreeMap<String, (String, Option<String>, String)>,
                  name: &mut Option<String>,
                  source: &mut Option<String>,
+                 commit: &mut Option<String>,
                  checksum: &mut Option<String>| {
         if let (Some(n), Some(s), Some(c)) = (name.take(), source.take(), checksum.take()) {
-            map.insert(n, (s, c));
+            map.insert(n, (s, commit.take(), c));
         } else {
             *name = None;
             *source = None;
+            *commit = None;
             *checksum = None;
         }
     };
@@ -1326,7 +1373,13 @@ fn parse_existing_lockfile(lock_text: &str) -> std::collections::BTreeMap<String
             continue;
         }
         if line == "[[package]]" {
-            flush(&mut map, &mut cur_name, &mut cur_source, &mut cur_checksum);
+            flush(
+                &mut map,
+                &mut cur_name,
+                &mut cur_source,
+                &mut cur_commit,
+                &mut cur_checksum,
+            );
             continue;
         }
         if let Some((k, v)) = line.split_once('=')
@@ -1335,12 +1388,19 @@ fn parse_existing_lockfile(lock_text: &str) -> std::collections::BTreeMap<String
             match k.trim() {
                 "name" => cur_name = Some(val),
                 "source" => cur_source = Some(val),
+                "commit" => cur_commit = Some(val),
                 "checksum" => cur_checksum = Some(val),
                 _ => {}
             }
         }
     }
-    flush(&mut map, &mut cur_name, &mut cur_source, &mut cur_checksum);
+    flush(
+        &mut map,
+        &mut cur_name,
+        &mut cur_source,
+        &mut cur_commit,
+        &mut cur_checksum,
+    );
     map
 }
 
@@ -1352,6 +1412,18 @@ pub fn add_dependency(
     git_url: Option<&str>,
     rev: Option<&str>,
 ) -> Result<PathBuf, String> {
+    add_dependency_with_version(project_root, name, dep_path, git_url, rev, None)
+}
+
+/// Add or update a dependency in `ia.toml` (cloning/resolving Git + SemVer tags) and write `ia.lock`.
+pub fn add_dependency_with_version(
+    project_root: &Path,
+    name: &str,
+    dep_path: Option<&Path>,
+    git_url: Option<&str>,
+    rev: Option<&str>,
+    version_req: Option<&str>,
+) -> Result<PathBuf, String> {
     let manifest_path = project_root.join("ia.toml");
     let manifest_src = fs::read_to_string(&manifest_path)
         .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
@@ -1360,19 +1432,29 @@ pub fn add_dependency(
         return Err("expected either `--path <dir>` or `--git <url>`".to_string());
     }
 
-    let (toml_rhs, lock_source) = if let Some(p) = dep_path {
+    let (toml_rhs, lock_source, lock_commit, checksum_path): (
+        String,
+        String,
+        Option<String>,
+        Option<PathBuf>,
+    ) = if let Some(p) = dep_path {
         let p_norm = p.to_string_lossy().replace('\\', "/");
         (
             format!("{{ path = \"{p_norm}\" }}"),
             format!("path:{p_norm}"),
+            None,
+            Some(p.to_path_buf()),
         )
     } else {
         let g = git_url.unwrap();
-        let r = rev.unwrap_or("main");
-        (
-            format!("{{ git = \"{g}\", rev = \"{r}\" }}"),
-            format!("git:{g}#{r}"),
-        )
+        let resolved = pkg::fetch_git_dependency(project_root, name, g, rev, version_req)?;
+        let rhs = if let Some(vreq) = version_req {
+            format!("{{ git = \"{g}\", version = \"{vreq}\" }}")
+        } else {
+            format!("{{ git = \"{g}\", rev = \"{}\" }}", resolved.resolved_ref)
+        };
+        let src = format!("git:{g}#{}", resolved.resolved_ref);
+        (rhs, src, Some(resolved.commit_sha), Some(resolved.checkout_dir))
     };
     let entry_line = format!("{name} = {toml_rhs}");
 
@@ -1424,14 +1506,27 @@ pub fn add_dependency(
     } else {
         std::collections::BTreeMap::new()
     };
-    let checksum = compute_dep_checksum(project_root, name, &lock_source, dep_path);
-    packages.insert(name.to_string(), (lock_source, checksum));
+    let sum_material = match &lock_commit {
+        Some(sha) => format!("{lock_source}@{sha}"),
+        None => lock_source.clone(),
+    };
+    let checksum = compute_dep_checksum(
+        project_root,
+        name,
+        &sum_material,
+        checksum_path.as_deref(),
+    );
+    packages.insert(name.to_string(), (lock_source, lock_commit, checksum));
 
     let mut lock_out = String::from("# Auto-generated by `ia add` — do not edit manually\n");
-    for (pkg_name, (src, sum)) in packages {
+    for (pkg_name, (src, commit, sum)) in packages {
         lock_out.push_str(&format!(
-            "\n[[package]]\nname = \"{pkg_name}\"\nsource = \"{src}\"\nchecksum = \"{sum}\"\n"
+            "\n[[package]]\nname = \"{pkg_name}\"\nsource = \"{src}\"\n"
         ));
+        if let Some(sha) = commit {
+            lock_out.push_str(&format!("commit = \"{sha}\"\n"));
+        }
+        lock_out.push_str(&format!("checksum = \"{sum}\"\n"));
     }
     fs::write(&lock_path, lock_out).map_err(|e| e.to_string())?;
     Ok(lock_path)

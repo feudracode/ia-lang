@@ -12,3 +12,10 @@ cranelift-module.workspace = true
 cranelift-jit.workspace = true
 cranelift-object.workspace = true
 cranelift-native.workspace = true
+target-lexicon = "0.13"
+gimli = "0.33"
+object = { version = "0.40", features = ["read", "write"] }
+base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+rusqlite = { version = "0.32", features = ["bundled"] }

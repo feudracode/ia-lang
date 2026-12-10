@@ -2000,3 +2000,41 @@ fn parity_v3_all_eleven_new_examples() {
     }
 }
 
+
+#[test]
+fn parity_v4_fresh_strings_are_freed_and_aliases_survive() {
+    let out = eval_parity(
+        r#"
+fn mk(i: i64) -> str {
+    let s = f"r{i}"
+    s
+}
+pub fn main() [io] {
+    let base = heap_live_allocs()
+    for i in 0..50 {
+        let s = f"item-{i}"
+        let c = "a" + s
+        let t = i64_to_str(i)
+        let n = s.len() + str_len(c) + t.len()
+        println(f"n={n}")
+    }
+    println(heap_live_allocs() - base)
+    let xs: List<str> = []
+    let mut last = "none"
+    for i in 0..3 {
+        let s = f"a{i}"
+        let t = s
+        list_push(xs, t)
+        let u = f"b{i}"
+        last = u
+    }
+    let a2 = list_get(xs, 2).unwrap_or("?")
+    println(f"{a2}|{last}|{mk(7)}")
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    let lines: Vec<&str> = out.stdout.lines().collect();
+    assert_eq!(lines[50], "0", "string temporaries leaked: {out:?}");
+    assert_eq!(lines[51], "a2|b2|r7");
+}
