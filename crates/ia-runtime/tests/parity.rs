@@ -1811,6 +1811,7 @@ pub fn main() [io] {
 #[test]
 fn parity_v3_storage_fs_list_dir_and_loopback_http_server() {
     let _guard = spawn_lock();
+    use ia_runtime::{run_module, Target};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
@@ -1827,9 +1828,39 @@ fn parity_v3_storage_fs_list_dir_and_loopback_http_server() {
     let host_srv_thread = std::thread::spawn(move || {
         for _ in 0..2 {
             if let Ok((mut sock, _)) = host_srv.accept() {
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+                let mut raw = Vec::new();
                 let mut buf = [0u8; 1024];
-                let n = sock.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let mut expected_total: Option<usize> = None;
+                while let Ok(n) = sock.read(&mut buf) {
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if expected_total.is_none()
+                        && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let hdr = String::from_utf8_lossy(&raw[..pos]);
+                        let cl = hdr
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    v.trim().parse::<usize>().ok()
+                                } else {
+                                    None
+                                }
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + cl);
+                    }
+                    if let Some(tot) = expected_total
+                        && raw.len() >= tot
+                    {
+                        break;
+                    }
+                }
+                let req = String::from_utf8_lossy(&raw);
                 let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
                 let resp_body = format!("posted:{body}");
                 let msg = format!(
@@ -1841,16 +1872,16 @@ fn parity_v3_storage_fs_list_dir_and_loopback_http_server() {
         }
     });
 
-    // Dedicated ephemeral port for IA's built-in `http_listen` server (tested on both WASM & Cranelift JIT)
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let ia_port = probe.local_addr().unwrap().port();
-    drop(probe);
+    // Run WASM and Cranelift JIT sequentially, each on its own dedicated ephemeral port so
+    // the second client can never race into the first listener's still-closing TCP backlog.
+    let run_backend_check = |target: Target, run_idx: usize| -> (ia_runtime::RunOutcome, String) {
+        let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ia_port = probe.local_addr().unwrap().port();
+        drop(probe);
 
-    let client_thread = std::thread::spawn(move || {
-        let mut replies = Vec::new();
-        for run_idx in 0..2 {
+        let client_thread = std::thread::spawn(move || {
             let mut connected = None;
-            for _ in 0..200 {
+            for _ in 0..1000 {
                 if let Ok(stream) = TcpStream::connect(("127.0.0.1", ia_port)) {
                     connected = Some(stream);
                     break;
@@ -1858,6 +1889,7 @@ fn parity_v3_storage_fs_list_dir_and_loopback_http_server() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
             let mut sock = connected.expect("IA http_listen did not accept connection in time");
+            let _ = sock.set_read_timeout(Some(std::time::Duration::from_secs(10)));
             let body = format!("req-{run_idx}");
             let raw_req = format!(
                 "POST /items HTTP/1.1\r\nHost: 127.0.0.1:{ia_port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -1866,13 +1898,11 @@ fn parity_v3_storage_fs_list_dir_and_loopback_http_server() {
             sock.write_all(raw_req.as_bytes()).unwrap();
             let mut resp = String::new();
             sock.read_to_string(&mut resp).unwrap();
-            replies.push(resp);
-        }
-        replies
-    });
+            resp
+        });
 
-    let src = format!(
-        r#"
+        let src = format!(
+            r#"
 pub fn main() [io, fs, net] {{
     storage_set("theme", "dark")
     let t1 = match storage_get("theme") {{ some(v) => v, none => "miss" }}
@@ -1901,21 +1931,27 @@ pub fn main() [io, fs, net] {{
     println(f"{{t1}}|{{t2}}|{{e0}},{{e1}}|{{post_resp}}|{{m}}:{{p}}")
 }}
 "#
-    );
+        );
 
-    let (prog, checked, diags) = check_source(&src);
-    assert!(diags.is_empty(), "diags: {diags:#?}");
-    let ir = ia_ir::lower(&prog, &checked);
-    let out = run_parity(&ir, "main").unwrap();
+        let (prog, checked, diags) = check_source(&src);
+        assert!(diags.is_empty(), "diags: {diags:#?}");
+        let ir = ia_ir::lower(&prog, &checked);
+        let out = run_module(&ir, "main", target).unwrap();
+        let reply = client_thread.join().unwrap();
+        (out, reply)
+    };
+
+    let (wasm_out, wasm_reply) = run_backend_check(Target::Wasm, 0);
+    let (native_out, native_reply) = run_backend_check(Target::Native, 1);
     host_srv_thread.join().unwrap();
-    let replies = client_thread.join().unwrap();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 
-    assert!(out.trap.is_none());
-    assert_eq!(out.stdout, "dark|miss|alpha.txt,beta.txt|posted:hello-post|POST:/items\n");
-    assert_eq!(replies.len(), 2);
-    assert!(replies[0].contains("201 Created") && replies[0].ends_with("POST:/items:req-0"));
-    assert!(replies[1].contains("201 Created") && replies[1].ends_with("POST:/items:req-1"));
+    assert!(wasm_out.trap.is_none());
+    assert!(native_out.trap.is_none());
+    assert_eq!(wasm_out.stdout, native_out.stdout);
+    assert_eq!(wasm_out.stdout, "dark|miss|alpha.txt,beta.txt|posted:hello-post|POST:/items\n");
+    assert!(wasm_reply.contains("201 Created") && wasm_reply.ends_with("POST:/items:req-0"));
+    assert!(native_reply.contains("201 Created") && native_reply.ends_with("POST:/items:req-1"));
 }
 
 #[test]
