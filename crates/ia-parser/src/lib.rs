@@ -1240,6 +1240,7 @@ impl<'a> Parser<'a> {
 
     fn infix_op(kind: &TokenKind) -> Option<(BinOp, u8)> {
         match kind {
+            TokenKind::QuestionQuestion => Some((BinOp::Coalesce, 1)),
             TokenKind::PipePipe => Some((BinOp::Or, 2)),
             TokenKind::AmpAmp => Some((BinOp::And, 3)),
             TokenKind::Pipe => Some((BinOp::BitOr, 4)),

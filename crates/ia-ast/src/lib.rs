@@ -363,6 +363,8 @@ pub enum StmtKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BinOp {
+    /// `a ?? b`: the `some`/`ok` payload of `a`, else `b` (evaluated only then).
+    Coalesce,
     Add,
     Sub,
     Mul,
@@ -399,6 +401,7 @@ impl fmt::Display for BinOp {
             BinOp::Ge => ">=",
             BinOp::And => "&&",
             BinOp::Or => "||",
+            BinOp::Coalesce => "??",
             BinOp::BitAnd => "&",
             BinOp::BitOr => "|",
             BinOp::BitXor => "^",

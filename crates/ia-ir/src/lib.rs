@@ -2980,6 +2980,38 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     UnaryOp::Not => IrExpr::BoolNot(Box::new(v)),
                 }
             }
+            ExprKind::Binary { op: BinOp::Coalesce, left, right } => {
+                // `a ?? b`: payload of `some`/`ok`, else `b`, which is only evaluated then.
+                let lt = self.expr_ty(left);
+                let lv = self.lower_expr(left, out);
+                let t = self.alloc_local("__coal_v", IrType::I64);
+                out.push(IrStmt::SetLocal { local: t, value: lv });
+                let res = self.alloc_local("__coal_r", IrType::slot_type(&ty));
+                let load_op = if IrType::slot_type(&ty) == IrType::F64 {
+                    BuiltinOp::LoadF64(8)
+                } else {
+                    BuiltinOp::LoadI64(8)
+                };
+                let mut else_body = Vec::new();
+                let dv = self.lower_expr(right, &mut else_body);
+                else_body.push(IrStmt::SetLocal { local: res, value: dv });
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Eq,
+                        lhs: Box::new(IrExpr::Builtin { op: BuiltinOp::LoadI64(0), args: vec![IrExpr::LocalGet(t)] }),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![IrStmt::SetLocal {
+                        local: res,
+                        value: IrExpr::Builtin { op: load_op, args: vec![IrExpr::LocalGet(t)] },
+                    }],
+                    else_body,
+                });
+                if matches!(lt, Ty::Option(_) | Ty::Result(..)) && self.is_fresh_str_init(left) {
+                    emit_free(IrExpr::LocalGet(t), out);
+                }
+                IrExpr::LocalGet(res)
+            }
             ExprKind::Binary { op, left, right } => {
                 // Short-circuit logical && and ||
                 if *op == BinOp::And {

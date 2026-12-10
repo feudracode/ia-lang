@@ -145,8 +145,11 @@ fn format_item(item: &Item, out: &mut String) {
                     out.push_str(" -> ");
                     out.push_str(&format_type_expr(rt));
                 }
-                out.push(' ');
-                out.push_str(&m.effects.to_string());
+                // Unannotated effects are inferred: printing `[pure]` would freeze them.
+                if m.effects_explicit {
+                    out.push(' ');
+                    out.push_str(&m.effects.to_string());
+                }
                 if let Some(body) = &m.default_body {
                     out.push(' ');
                     format_block(body, 1, out);
@@ -244,8 +247,11 @@ fn format_fn_with_indent(f: &FnDecl, indent: usize, out: &mut String) {
         out.push_str(" -> ");
         out.push_str(&format_type_expr(rt));
     }
-    out.push(' ');
-    out.push_str(&f.effects.to_string());
+    // Unannotated effects are inferred: printing `[pure]` would freeze them.
+    if f.effects_explicit {
+        out.push(' ');
+        out.push_str(&f.effects.to_string());
+    }
     if f.contracts.is_empty() {
         out.push(' ');
     } else {
@@ -798,6 +804,7 @@ fn format_pattern(pat: &Pattern, out: &mut String) {
 
 fn binop_prec(op: BinOp) -> u8 {
     match op {
+        BinOp::Coalesce => 1,
         BinOp::Or => 2,
         BinOp::And => 3,
         BinOp::BitOr => 4,

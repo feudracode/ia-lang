@@ -2272,3 +2272,43 @@ fn parity_hashed_map_matches_reference_and_options_do_not_leak() {
     // Reference values computed with Python dict semantics (see data/map_stress.ia).
     assert_eq!(out.stdout, "225 535453903 87 82235\nleaked=0\n");
 }
+
+#[test]
+fn parity_coalesce_operator_is_lazy_and_leak_free() {
+    let out = eval_parity(
+        r#"
+fn boom() -> i64 {
+    println("evaluated")
+    99
+}
+pub fn main() {
+    let xs = [10, 20]
+    let m: Map<str, str> = map_new()
+    m.set("a", "alpha")
+    println(xs.get(1) ?? boom())
+    println(xs.get(5) ?? boom())
+    println(m.get("a") ?? "none")
+    println(m.get("z") ?? "none")
+    println("x".parse_i64() ?? -1)
+    let b = heap_live_allocs()
+    for i in 0..100 {
+        let v = xs.get(i % 3) ?? 0
+    }
+    println(heap_live_allocs() - b)
+    println(xs.get(0) ?? 1 + 2)
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert_eq!(out.stdout, "20\nevaluated\n99\nalpha\nnone\n-1\n0\n10\n");
+}
+
+#[test]
+fn unannotated_fns_infer_effects_but_explicit_pure_is_enforced() {
+    let (_, _, diags) = check_source(
+        "fn a(x: i64) { println(x) }\nfn b(x: i64) { a(x + 1) }\npub fn main() { b(1) }\n",
+    );
+    assert!(diags.is_empty(), "{diags:#?}");
+    let (_, _, diags) = check_source("fn d(x: i64) [pure] { println(x) }\npub fn main() { d(1) }\n");
+    assert!(diags.iter().any(|d| d.code == "E0302"), "{diags:#?}");
+}

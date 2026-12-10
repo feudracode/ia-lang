@@ -26,7 +26,34 @@ pub struct SurfaceOptions {
     pub include_private: bool,
 }
 
+/// Fns written without an effect annotation get their effects inferred by the type checker:
+/// show those (what an agent must know before calling them), not the `[pure]` placeholder.
+fn with_inferred_effects(program: &Program, module_name: &str) -> Program {
+    let checked = ia_typeck::check(program, "", module_name);
+    let mut program = program.clone();
+    for item in &mut program.items {
+        match item {
+            Item::Fn(f) if !f.effects_explicit => {
+                if let Some(sig) = checked.functions.get(&f.name) {
+                    f.effects = sig.effects.clone();
+                }
+            }
+            Item::Impl(imp) => {
+                let target = format_type_expr(&imp.target_type);
+                for m in imp.methods.iter_mut().filter(|m| !m.effects_explicit) {
+                    if let Some(sig) = checked.functions.get(&format!("{target}__{}", m.name)) {
+                        m.effects = sig.effects.clone();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    program
+}
+
 pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptions) -> String {
+    let program = &with_inferred_effects(program, module_name);
     let mut out = format!("mod {module_name}:\n");
     for item in &program.items {
         match item {

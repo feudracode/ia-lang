@@ -65,6 +65,8 @@ pub enum TokenKind {
     DotDotEq,
     At,
     Question,
+    /// `??`: `opt ?? default`.
+    QuestionQuestion,
     Arrow,    // ->
     FatArrow, // =>
     Underscore,
@@ -305,7 +307,12 @@ impl<'a> Lexer<'a> {
                 }
                 b'?' => {
                     self.advance_char();
-                    TokenKind::Question
+                    if self.peek() == Some(b'?') {
+                        self.advance_char();
+                        TokenKind::QuestionQuestion
+                    } else {
+                        TokenKind::Question
+                    }
                 }
                 b'+' => {
                     self.advance_char();
