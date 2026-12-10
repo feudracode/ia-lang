@@ -9,6 +9,14 @@
 use ia_diagnostics::DiagnosticCategory;
 use ia_runtime::{run_parity, RunOutcome};
 
+/// Windows: sockets bound while the native linker spawns `cmd.exe`/`cl.exe` stay
+/// held by those children, so the loopback HTTP test cannot rebind its port.
+/// Tests that spawn the linker and the socket test must not run concurrently.
+fn spawn_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn check_source(src: &str) -> (ia_ast::Program, ia_typeck::CheckedProgram, Vec<ia_diagnostics::Diagnostic>) {
     let parsed = ia_parser::parse(src, "test.ia");
     let mut diags = parsed.diagnostics;
@@ -547,6 +555,7 @@ fn skill_md_examples_compile_and_pass_parity() {
 
 #[test]
 fn aot_native_binary_matches_wasm_output() {
+    let _guard = spawn_lock();
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap().parent().unwrap();
     let src = std::fs::read_to_string(root.join("examples/transfer.ia")).expect("read transfer.ia");
@@ -787,6 +796,7 @@ pub fn buggy_clamp(x: i64, lo: i64, hi: i64) -> i64 [pure]
 
 #[test]
 fn parity_collections_and_memory_example_and_aot() {
+    let _guard = spawn_lock();
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir.parent().unwrap().parent().unwrap();
     let src = std::fs::read_to_string(root.join("examples/collections_and_memory.ia"))
@@ -1390,6 +1400,7 @@ fn main() [net, io] {{
 
 #[test]
 fn parity_v2_extern_c_ffi_aot_and_unsafe_diagnostic() {
+    let _guard = spawn_lock();
     let src = r#"
 extern "C" fn sqrt(x: f64) -> f64 [unsafe]
 extern "C" fn labs(x: i64) -> i64 [unsafe]
@@ -1799,6 +1810,7 @@ pub fn main() [io] {
 
 #[test]
 fn parity_v3_storage_fs_list_dir_and_loopback_http_server() {
+    let _guard = spawn_lock();
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
 
