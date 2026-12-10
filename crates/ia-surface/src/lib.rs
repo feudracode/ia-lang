@@ -33,13 +33,18 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
             Item::Struct(s) if opts.include_private || s.is_pub => {
                 let attrs = format_attr_prefix(&s.attrs);
                 let vis = if s.is_pub { "pub " } else { "" };
+                let tp = if s.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", s.type_params.join(", "))
+                };
                 let fields: Vec<String> = s
                     .fields
                     .iter()
                     .map(|f| format!("{}: {}", f.name, format_type_expr(&f.ty)))
                     .collect();
                 out.push_str(&format!(
-                    "  {attrs}{vis}struct {} {{ {} }}\n",
+                    "  {attrs}{vis}struct {}{tp} {{ {} }}\n",
                     s.name,
                     fields.join(", ")
                 ));
@@ -47,6 +52,11 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
             Item::Enum(e) if opts.include_private || e.is_pub => {
                 let attrs = format_attr_prefix(&e.attrs);
                 let vis = if e.is_pub { "pub " } else { "" };
+                let tp = if e.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", e.type_params.join(", "))
+                };
                 let variants: Vec<String> = e
                     .variants
                     .iter()
@@ -60,7 +70,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                     })
                     .collect();
                 out.push_str(&format!(
-                    "  {attrs}{vis}enum {} {{ {} }}\n",
+                    "  {attrs}{vis}enum {}{tp} {{ {} }}\n",
                     e.name,
                     variants.join(" | ")
                 ));
@@ -73,9 +83,111 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                     format_type_expr(&t.target)
                 ));
             }
+            Item::Trait(tr) if opts.include_private || tr.is_pub => {
+                let attrs = format_attr_prefix(&tr.attrs);
+                let vis = if tr.is_pub { "pub " } else { "" };
+                let tp = if tr.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", tr.type_params.join(", "))
+                };
+                out.push_str(&format!("  {attrs}{vis}trait {}{tp} {{\n", tr.name));
+                for m in &tr.methods {
+                    let params: Vec<String> = m
+                        .params
+                        .iter()
+                        .map(|p| {
+                            if p.name == "self" {
+                                "self".into()
+                            } else {
+                                format!("{}: {}", p.name, format_type_expr(&p.ty))
+                            }
+                        })
+                        .collect();
+                    let ret = m
+                        .return_type
+                        .as_ref()
+                        .map(|r| format!(" -> {}", format_type_expr(r)))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "    fn {}({}){ret} {}\n",
+                        m.name,
+                        params.join(", "),
+                        m.effects
+                    ));
+                }
+                out.push_str("  }\n");
+            }
+            Item::Impl(imp) if opts.include_private || imp.methods.iter().any(|m| m.is_pub) => {
+                let tp = if imp.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", imp.type_params.join(", "))
+                };
+                let head = match &imp.trait_name {
+                    Some(t) => format!("impl{tp} {t} for {}", format_type_expr(&imp.target_type)),
+                    None => format!("impl{tp} {}", format_type_expr(&imp.target_type)),
+                };
+                out.push_str(&format!("  {head} {{\n"));
+                for m in &imp.methods {
+                    if !opts.include_private && !m.is_pub && imp.trait_name.is_none() {
+                        continue;
+                    }
+                    let vis = if m.is_pub { "pub " } else { "" };
+                    let params: Vec<String> = m
+                        .params
+                        .iter()
+                        .map(|p| {
+                            if p.name == "self" {
+                                "self".into()
+                            } else {
+                                format!("{}: {}", p.name, format_type_expr(&p.ty))
+                            }
+                        })
+                        .collect();
+                    let ret = m
+                        .return_type
+                        .as_ref()
+                        .map(|r| format!(" -> {}", format_type_expr(r)))
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "    {vis}fn {}({}){ret} {}\n",
+                        m.name,
+                        params.join(", "),
+                        m.effects
+                    ));
+                }
+                out.push_str("  }\n");
+            }
+            Item::ExternFn(ef) if opts.include_private || ef.is_pub => {
+                let attrs = format_attr_prefix(&ef.attrs);
+                let vis = if ef.is_pub { "pub " } else { "" };
+                let params: Vec<String> = ef
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
+                    .collect();
+                let ret = ef
+                    .return_type
+                    .as_ref()
+                    .map(|r| format!(" -> {}", format_type_expr(r)))
+                    .unwrap_or_default();
+                out.push_str(&format!(
+                    "  {attrs}{vis}extern \"{}\" fn {}({}){ret} {}\n",
+                    ef.abi,
+                    ef.name,
+                    params.join(", "),
+                    ef.effects
+                ));
+            }
             Item::Fn(f) if opts.include_private || f.is_pub => {
                 let attrs = format_attr_prefix(&f.attrs);
                 let vis = if f.is_pub { "pub " } else { "" };
+                let tp = if f.type_params.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", f.type_params.join(", "))
+                };
                 let params: Vec<String> = f
                     .params
                     .iter()
@@ -87,7 +199,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                     .map(|r| format!(" -> {}", format_type_expr(r)))
                     .unwrap_or_default();
                 out.push_str(&format!(
-                    "  {attrs}{vis}fn {}({}){ret} {}\n",
+                    "  {attrs}{vis}fn {}{tp}({}){ret} {}\n",
                     f.name,
                     params.join(", "),
                     f.effects

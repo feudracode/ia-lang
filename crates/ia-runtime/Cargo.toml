@@ -16,4 +16,5 @@ serde.workspace = true
 [dev-dependencies]
 ia-diagnostics.workspace = true
 ia-parser.workspace = true
+ia-project.workspace = true
 ia-surface.workspace = true

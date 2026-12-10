@@ -1,0 +1,139 @@
+// IA v0.2 Systems Showcase:
+// - User generics & trait bounds
+// - Traits, default methods, inherent methods & Drop RAII
+// - First-class closures & higher-order List pipelines (list_map, list_filter, list_fold)
+// - f"..." string interpolation & pure string stdlib
+// - Match guards & struct destructuring patterns
+// - C FFI via `extern "C" fn` in `[unsafe]`
+// - Zero-leak deterministic heap reclamation verified by `heap_live_allocs()`
+
+extern "C" fn sqrt(x: f64) -> f64 [unsafe]
+extern "C" fn labs(x: i64) -> i64 [unsafe]
+
+pub trait Summarizable {
+    fn summary(self) -> str [pure]
+    fn badge(self) -> str [pure] {
+        f"[{self.summary()}]"
+    }
+}
+
+pub struct Pair<A, B> {
+    first: A,
+    second: B,
+}
+
+pub fn make_pair<A, B>(a: A, b: B) -> Pair<A, B> [pure] {
+    Pair<A, B> { first: a, second: b }
+}
+
+pub fn describe<T: Summarizable>(item: T) -> str [pure] {
+    item.badge()
+}
+
+pub struct Metric {
+    name: str,
+    value: i64,
+}
+
+impl Summarizable for Metric {
+    fn summary(self) -> str [pure] {
+        f"{self.name}={self.value}"
+    }
+}
+
+impl Metric {
+    fn scaled(self, factor: i64) -> i64 [pure] {
+        self.value * factor
+    }
+}
+
+struct ScopedScratch {
+    id: i64,
+    buf: Buffer,
+}
+
+impl Drop for ScopedScratch {
+    fn drop(self) [pure] {
+        buf_free(self.buf)
+    }
+}
+
+pub fn clamp_score(x: i64) -> i64 [pure]
+    requires(x >= -1000 && x <= 1000)
+    ensures(res => res >= 0 && res <= 100)
+{
+    match x {
+        n if n < 0 => 0,
+        n if n > 100 => 100,
+        n => n,
+    }
+}
+
+pub fn classify_pair(p: Pair<i64, i64>) -> str [pure] {
+    match p {
+        Pair { first: 0, second: 0 } => "origin",
+        Pair { first: x, second: y } if x == y => f"diag:{x}",
+        Pair { first: x, second: y } => f"{x},{y}",
+    }
+}
+
+pub fn parse_and_sum_csv(csv: str) -> i64 [pure] {
+    let parts = str_split(str_trim(csv), ",")
+    let nums = list_map(parts, |s: str| match str_parse_i64(str_trim(s)) {
+        ok(n) => n,
+        err(_) => 0,
+    })
+    let positives = list_filter(nums, |n: i64| n > 0)
+    list_fold(positives, 0, |acc: i64, n: i64| acc + n)
+}
+
+pub fn zero_leak_loop_delta() -> i64 [pure] {
+    let before = heap_live_allocs()
+    for i in 0..2000 {
+        let b = buf_new(64)
+        buf_set_i64(b, 0, i)
+        let xs = [i, i + 1, i + 2]
+        let m: Map<i64, i64> = map_new()
+        map_set(m, 1, list_len(xs))
+        let a = arena_new(64)
+        let _ = arena_used(a)
+    }
+    let after = heap_live_allocs()
+    after - before
+}
+
+pub fn hypotenuse_and_abs(a: f64, b: f64, signed_v: i64) -> str [unsafe] {
+    let h = sqrt(a * a + b * b)
+    let mag = labs(signed_v)
+    f"h={f64_to_str(h)},abs={mag}"
+}
+
+pub fn main() [io, unsafe] {
+    let p = make_pair::<i64, str>(7, "seven")
+    let m = Metric { name: "hits", value: 42 }
+    println(f"pair=({p.first},{p.second}) {describe(m)} scaled={m.scaled(2)}")
+    println(f"csv_sum={parse_and_sum_csv(" 10, -3 , 25, bad, 5 ")}")
+    println(f"class={classify_pair(make_pair::<i64, i64>(4, 4))}")
+    println(f"ffi={hypotenuse_and_abs(3.0, 4.0, -99)}")
+    println(f"leak_delta={zero_leak_loop_delta()}")
+}
+
+test "generics, traits, closures, fstrings and zero leak parity" {
+    let m = Metric { name: "ok", value: 5 }
+    assert describe(m) == "[ok=5]"
+    assert m.scaled(3) == 15
+    assert parse_and_sum_csv(" 4, -1, 6, 10 ") == 20
+    assert classify_pair(make_pair::<i64, i64>(0, 0)) == "origin"
+    assert classify_pair(make_pair::<i64, i64>(9, 9)) == "diag:9"
+    assert zero_leak_loop_delta() == 0
+
+    let b0 = heap_live_allocs()
+    let sc = ScopedScratch { id: 1, buf: buf_new(32) }
+    assert buf_len(sc.buf) == 32
+    assert sc.id == 1
+    assert heap_live_allocs() >= b0 + 1
+}
+
+test "extern C ffi math" {
+    assert hypotenuse_and_abs(3.0, 4.0, -12) == "h=5.0,abs=12"
+}

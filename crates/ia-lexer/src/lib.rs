@@ -16,6 +16,9 @@ pub enum TokenKind {
     Enum,
     Pub,
     Use,
+    Trait,
+    Impl,
+    Extern,
     If,
     Else,
     Match,
@@ -41,6 +44,7 @@ pub enum TokenKind {
     IntLit(i64),
     FloatLit(f64),
     StrLit(String),
+    FStrLit(String),
 
     // Punctuation & Delimiters
     LParen,
@@ -401,6 +405,9 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'"' => self.lex_string(start, start_line, start_col),
+                b'f' if self.peek_next() == Some(b'"') => {
+                    self.lex_fstring(start, start_line, start_col)
+                }
                 b'0'..=b'9' => self.lex_number(start, start_line, start_col),
                 b'a'..=b'z' | b'A'..=b'Z' | b'_' => self.lex_ident_or_keyword(start),
                 _ => {
@@ -475,6 +482,87 @@ impl<'a> Lexer<'a> {
             }
         }
         TokenKind::StrLit(out)
+    }
+
+    fn lex_fstring(&mut self, start: usize, start_line: usize, start_col: usize) -> TokenKind {
+        self.advance_char(); // `f`
+        self.advance_char(); // opening `"`
+        let mut out = String::new();
+        let mut brace_depth = 0usize;
+        let mut in_inner_str = false;
+        loop {
+            match self.advance_char() {
+                Some('"') if brace_depth == 0 => break,
+                Some('"') => {
+                    in_inner_str = !in_inner_str;
+                    out.push('"');
+                }
+                Some('\\') if brace_depth == 0 => match self.advance_char() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('0') => out.push('\0'),
+                    Some(other) => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0003",
+                            DiagnosticCategory::Lexer,
+                            &self.file,
+                            Span::new(start, self.pos, start_line, start_col, self.line, self.col),
+                            format!("unknown escape sequence `\\{other}`"),
+                        ));
+                        out.push(other);
+                    }
+                    None => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0004",
+                            DiagnosticCategory::Lexer,
+                            &self.file,
+                            Span::new(start, self.pos, start_line, start_col, self.line, self.col),
+                            "unterminated format string literal",
+                        ));
+                        break;
+                    }
+                },
+                Some('\\') => {
+                    out.push('\\');
+                    if let Some(next_ch) = self.advance_char() {
+                        out.push(next_ch);
+                    }
+                }
+                Some('{') if !in_inner_str => {
+                    if brace_depth == 0 && self.peek() == Some(b'{') {
+                        self.advance_char();
+                        out.push_str("{{");
+                    } else {
+                        brace_depth += 1;
+                        out.push('{');
+                    }
+                }
+                Some('}') if !in_inner_str => {
+                    if brace_depth == 0 && self.peek() == Some(b'}') {
+                        self.advance_char();
+                        out.push_str("}}");
+                    } else {
+                        brace_depth = brace_depth.saturating_sub(1);
+                        out.push('}');
+                    }
+                }
+                Some(ch) => out.push(ch),
+                None => {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0004",
+                        DiagnosticCategory::Lexer,
+                        &self.file,
+                        Span::new(start, self.pos, start_line, start_col, self.line, self.col),
+                        "unterminated format string literal",
+                    ));
+                    break;
+                }
+            }
+        }
+        TokenKind::FStrLit(out)
     }
 
     fn lex_number(&mut self, start: usize, start_line: usize, start_col: usize) -> TokenKind {
@@ -578,6 +666,9 @@ impl<'a> Lexer<'a> {
             "enum" => TokenKind::Enum,
             "pub" => TokenKind::Pub,
             "use" => TokenKind::Use,
+            "trait" => TokenKind::Trait,
+            "impl" => TokenKind::Impl,
+            "extern" => TokenKind::Extern,
             "if" => TokenKind::If,
             "else" => TokenKind::Else,
             "match" => TokenKind::Match,
@@ -630,5 +721,18 @@ pub fn add(a: i64, b: i64) -> i64 [pure]
         assert_eq!(res.tokens[1].kind, TokenKind::DotDot);
         assert_eq!(res.tokens[2].kind, TokenKind::IntLit(10));
         assert_eq!(res.tokens[3].kind, TokenKind::FloatLit(3.14));
+    }
+
+    #[test]
+    fn lexes_fstring_and_v2_keywords() {
+        let res = lex("trait impl extern f\"hi {name} {{ok}}\"", "v2.ia");
+        assert!(res.diagnostics.is_empty());
+        assert_eq!(res.tokens[0].kind, TokenKind::Trait);
+        assert_eq!(res.tokens[1].kind, TokenKind::Impl);
+        assert_eq!(res.tokens[2].kind, TokenKind::Extern);
+        assert_eq!(
+            res.tokens[3].kind,
+            TokenKind::FStrLit("hi {name} {{ok}}".to_string())
+        );
     }
 }

@@ -728,6 +728,7 @@ dependencies = [
  "ia-diagnostics",
  "ia-ir",
  "ia-parser",
+ "ia-project",
  "ia-runtime",
  "ia-surface",
  "ia-typeck",
@@ -770,6 +771,7 @@ name = "ia-ir"
 version = "0.1.0"
 dependencies = [
  "ia-ast",
+ "ia-diagnostics",
  "ia-typeck",
 ]
 
@@ -805,6 +807,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ia-project"
+version = "0.1.0"
+dependencies = [
+ "ia-ast",
+ "ia-diagnostics",
+ "ia-parser",
+]
+
+[[package]]
 name = "ia-runtime"
 version = "0.1.0"
 dependencies = [
@@ -814,6 +825,7 @@ dependencies = [
  "ia-diagnostics",
  "ia-ir",
  "ia-parser",
+ "ia-project",
  "ia-surface",
  "ia-typeck",
  "serde",

@@ -43,7 +43,8 @@ Modern AI coding agents rarely fail on basic syntax. They fail on **hidden side 
 | **Painful error-fix loops** | `ia check --json` emits machine-readable diagnostics with Levenshtein `in_scope_alternatives`, exact `suggested_patches`, and `SKILL.md` references. |
 | **Context window bloat** | `ia surface` strips function bodies and outputs only public types, signatures, effects, and contracts (**-73.5%** smaller on `transfer.ia`). |
 | **Token waste vs. readability** | Familiar Rust/TypeScript syntax with `{ ... }` blocks (safe for AI diffs), 1-token BPE keywords, local type inference, and zero mandatory `;`. |
-| **High-level vs. low-level split** | Safe `List<T>` / `Map<K, V>` / deterministic `Rc<T>` / zero-GC `Arena` / bounds-checked `Buffer` — plus raw pointers & `mem_copy` isolated inside `[unsafe]`. |
+| **High-level vs. low-level split** | Safe `List<T>` / `Map<K, V>` / deterministic `Rc<T>` / `Drop` RAII / zero-GC `Arena` / free-list zero-leak `Buffer` — plus raw pointers, `mem_copy`, and `extern "C"` FFI isolated inside `[unsafe]`. |
+| **Expressive abstraction** | Monomorphized generics + trait bounds, `trait` / `impl` blocks & default methods, capturing closures (`list_map`/`filter`/`fold`), `f"..."` strings, match guards & struct patterns, and multi-file `ia.toml` projects (`ia new`). |
 | **Platform lock-in** | Single `TypedIR` compiles to both **WebAssembly** (`wasm-encoder` + `wasmparser` + `wasmtime`) and **native binaries** (`cranelift-jit` / `cranelift-object`). |
 
 ---
@@ -351,22 +352,23 @@ flowchart LR
     RT --> CLI["ia-cli (ia)"]
 ```
 
-### Workspace Crates (12 Pure-Rust Crates, Edition 2024)
+### Workspace Crates (13 Pure-Rust Crates, Edition 2024)
 
 | Crate | Responsibility |
 | :--- | :--- |
-| [`ia-diagnostics`](crates/ia-diagnostics) | Structured `--json` & human diagnostics, error codes (`E0001–E0499`), Levenshtein suggestions, auto-patches |
+| [`ia-diagnostics`](crates/ia-diagnostics) | Structured `--json` & human diagnostics, error codes (`E0001–E0504`), Levenshtein suggestions, auto-patches |
 | [`ia-ast`](crates/ia-ast) | AST nodes, effect-set algebra, and precedence-preserving canonical formatter (`ia fmt`) |
-| [`ia-lexer`](crates/ia-lexer) | Zero-copy newline-aware tokenizer with nested block comments and numeric/string literals |
-| [`ia-parser`](crates/ia-parser) | Recursive-descent + Pratt parser with error recovery and AI syntax-fix patches (`function`→`fn`, `null`→`none`) |
-| [`ia-typeck`](crates/ia-typeck) | Bidirectional type checker, static effect verifier, exhaustive `match` checker, pure contract & `@hot_reload` validator |
+| [`ia-lexer`](crates/ia-lexer) | Zero-copy newline-aware tokenizer with nested block comments, `f"..."` format strings, and numeric/string literals |
+| [`ia-parser`](crates/ia-parser) | Recursive-descent + Pratt parser with generics, `trait`/`impl`, `extern "C"`, closures, struct patterns, and AI patches |
+| [`ia-project`](crates/ia-project) | `ia.toml` manifest loader, `use` dependency graph, private symbol mangling, and `ia new` project scaffolding |
+| [`ia-typeck`](crates/ia-typeck) | Bidirectional type checker, monomorphization + trait bounds, `Drop`, closures, static effects (`[fs]`/`[net]`/`[io]`/`[unsafe]`), exhaustive `match`, and contracts |
 | [`ia-surface`](crates/ia-surface) | Compact public API & contract outline extractor for LLM context efficiency |
-| [`ia-ir`](crates/ia-ir) | Backend-agnostic Structured `TypedIR` (uniform 64-bit slots, `?`, `match`, collections, RC/Arena, HTML DSL, MVU bridges) |
-| [`ia-codegen-wasm`](crates/ia-codegen-wasm) | Pure-Rust WebAssembly codegen (`wasm-encoder`) self-validated by `wasmparser::Validator` |
-| [`ia-codegen-cranelift`](crates/ia-codegen-cranelift) | Native x86_64/ARM64 codegen via Cranelift (UB-free JIT + cross-platform AOT linker for Linux/macOS/Windows) |
+| [`ia-ir`](crates/ia-ir) | Backend-agnostic Structured `TypedIR` + IR optimization passes (constant folding, algebraic identities, dead-branch & reachable-fn DCE) |
+| [`ia-codegen-wasm`](crates/ia-codegen-wasm) | Pure-Rust WebAssembly codegen (`wasm-encoder`), free-list zero-leak allocator, indirect call table, `wasmparser` validation |
+| [`ia-codegen-cranelift`](crates/ia-codegen-cranelift) | Native x86_64/ARM64 codegen via Cranelift (JIT + AOT linker with C shim, `[fs]`/`[net]` HTTP, C FFI) |
 | [`ia-runtime`](crates/ia-runtime) | Unified `wasmtime` + `cranelift-jit` runner, dual-backend parity verifier, and property-based contract fuzzer |
 | [`ia-playground-wasm`](crates/ia-playground-wasm) | Zero-OS-dependency `wasm32-unknown-unknown` compiler bundle for the zero-backend Browser Playground |
-| [`ia-cli`](crates/ia-cli) | `ia` CLI (`check`, `run`, `build`, `test`, `fuzz`, `dev`, `mcp`, `lsp`, `fmt`, `surface`, `ir`) |
+| [`ia-cli`](crates/ia-cli) | `ia` CLI (`new`, `check`, `run`, `build`, `test`, `fuzz`, `dev`, `mcp`, `lsp`, `fmt`, `surface`, `ir`) |
 
 ---
 
@@ -396,6 +398,11 @@ cargo run -p ia-cli -- test --target both --fuzz 64 examples/transfer.ia
 cargo run -p ia-cli -- test --target both --fuzz 64 examples/shapes_and_fib.ia
 cargo run -p ia-cli -- test --target both --fuzz 64 examples/collections_and_memory.ia
 cargo run -p ia-cli -- test --target both --fuzz 64 examples/counter_mvu.ia
+cargo run -p ia-cli -- test --target both --fuzz 64 examples/systems_v2.ia
+cargo run -p ia-cli -- test --target both examples/multi_file_app
+
+# Scaffold a new multi-file IA project (`ia.toml` + `src/`)
+cargo run -p ia-cli -- new my_ia_app
 
 # Emit a standalone .wasm binary or native executable (Linux/macOS/Windows)
 cargo run -p ia-cli -- build --target wasm examples/transfer.ia -o transfer.wasm
@@ -418,6 +425,7 @@ python benchmarks/run_all.py
 - [x] **Milestone 3 — Web Elm/MVU, `<20ms` WASM Hot Reload & Browser Playground**: Pure strings/conversions, XSS-safe HTML DSL (`el`, `div`, `btn`, `text`, `on_click`), `@hot_reload` schema-preserving MVU runtime, built-in HTTP/SSE dev server (`ia dev`), and zero-backend GitHub Pages Playground (`crates/ia-playground-wasm` + `web/playground/`).
 - [x] **Milestone 4 — Native AI Ecosystem**: Built-in MCP server (`ia mcp`), LSP 3.17 server (`ia lsp`), and VS Code extension (`editors/vscode/`).
 - [x] **Milestone 5 — Empirical Benchmarks**: Reproducible BPE token efficiency, WASM/Cranelift vs. Rust/Node.js/Python speed benchmarks, and AI self-healing verification suite (`benchmarks/`).
+- [x] **v0.2 — Systems Language Upgrade**: Multi-file `use` + `ia.toml` + `ia new`, generics & trait bounds (monomorphization), `trait`/`impl`/default methods/`Drop` RAII, capturing closures & `list_map`/`filter`/`fold`, match guards & struct patterns, `f"..."` strings + pure string/`[fs]`/`[net]`/`[io]` stdlib, `extern "C"` FFI, free-list zero-leak reclamation (`heap_live_allocs()`), and IR optimization passes (`ia-ir/src/opt.rs`).
 
 ---
 

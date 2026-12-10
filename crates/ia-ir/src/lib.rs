@@ -7,7 +7,10 @@
 //! - Enums / `Option` / `Result` store `tag: i64` at offset `0` and payload field `i` at `8 * (i + 1)`.
 //!   For `Option` and `Result`, `tag == 0` always denotes success (`some`/`ok`) and `tag == 1` denotes `none`/`err`.
 
+pub mod opt;
+
 use ia_ast::*;
+use ia_diagnostics::Span;
 use ia_typeck::{CheckedProgram, Ty};
 use std::collections::HashMap;
 use std::fmt;
@@ -91,6 +94,9 @@ pub enum BuiltinOp {
     PrintStr,
     PrintNewline,
     Alloc,
+    Free,
+    HeapLiveAllocs,
+    HeapLiveBytes,
     LoadI64(i32),
     LoadF64(i32),
     LoadU8,
@@ -99,6 +105,16 @@ pub enum BuiltinOp {
     AbsI64,
     MinI64,
     MaxI64,
+    F64ToStr,
+    FsRead,
+    FsWrite,
+    FsExists,
+    FsRemove,
+    NetHttpGet,
+    EnvGet,
+    ArgsLen,
+    ArgsGet,
+    ClockMs,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +133,17 @@ pub enum IrExpr {
     BoolNot(Box<IrExpr>),
     Call {
         fn_id: FnId,
+        args: Vec<IrExpr>,
+        ret_ty: IrType,
+    },
+    CallIndirect {
+        fn_idx: Box<IrExpr>,
+        args: Vec<IrExpr>,
+        param_tys: Vec<IrType>,
+        ret_ty: IrType,
+    },
+    CallExtern {
+        extern_id: u32,
         args: Vec<IrExpr>,
         ret_ty: IrType,
     },
@@ -194,19 +221,44 @@ pub struct IrTestEntry {
 }
 
 #[derive(Debug, Clone)]
+pub struct IrExternFn {
+    pub id: u32,
+    pub name: String,
+    pub link_name: String,
+    pub params: Vec<IrType>,
+    pub ret_ty: IrType,
+}
+
+#[derive(Debug, Clone)]
 pub struct IrModule {
     pub strings: Vec<String>,
     pub functions: Vec<IrFunction>,
     pub tests: Vec<IrTestEntry>,
+    pub fn_table: Vec<FnId>,
+    pub extern_fns: Vec<IrExternFn>,
     pub main_fn: Option<FnId>,
     pub has_mvu: bool,
 }
 
 impl fmt::Display for IrModule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(f, "; IA TypedIR Module ({} strings, {} functions)", self.strings.len(), self.functions.len())?;
+        writeln!(
+            f,
+            "; IA TypedIR Module ({} strings, {} functions, {} externs, {} indirect table entries)",
+            self.strings.len(),
+            self.functions.len(),
+            self.extern_fns.len(),
+            self.fn_table.len()
+        )?;
         for (i, s) in self.strings.iter().enumerate() {
             writeln!(f, "  str#{i} = {:?}", s)?;
+        }
+        for ext in &self.extern_fns {
+            writeln!(
+                f,
+                "  extern #{} {} (\"{}\") -> {:?}",
+                ext.id, ext.name, ext.link_name, ext.ret_ty
+            )?;
         }
         for func in &self.functions {
             let exp = if func.exported { "export " } else { "" };
@@ -235,13 +287,26 @@ impl fmt::Display for IrModule {
 pub fn lower(program: &Program, checked: &CheckedProgram) -> IrModule {
     let mut lowerer = Lowerer::new(checked);
     lowerer.lower_program(program);
-    IrModule {
+    let mut module = IrModule {
         strings: lowerer.strings,
         functions: lowerer.functions,
         tests: lowerer.tests,
+        fn_table: lowerer.fn_table,
+        extern_fns: lowerer.extern_fns,
         main_fn: lowerer.main_fn,
         has_mvu: lowerer.has_mvu,
-    }
+    };
+    opt::optimize(&mut module);
+    module
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DropAction {
+    UserDrop(FnId),
+    FreeBuffer,
+    FreeArena,
+    FreeList,
+    FreeMap,
 }
 
 struct Lowerer<'a> {
@@ -249,7 +314,14 @@ struct Lowerer<'a> {
     strings: Vec<String>,
     string_map: HashMap<String, StrId>,
     fn_ids: HashMap<String, FnId>,
+    extern_ids: HashMap<String, u32>,
+    extern_fns: Vec<IrExternFn>,
+    fn_table: Vec<FnId>,
+    trampolines: HashMap<String, i64>,
     functions: Vec<IrFunction>,
+    extra_functions: Vec<IrFunction>,
+    next_fn_id: u32,
+    closure_counter: u32,
     tests: Vec<IrTestEntry>,
     main_fn: Option<FnId>,
     has_mvu: bool,
@@ -257,8 +329,11 @@ struct Lowerer<'a> {
 
 struct FnBuilder<'a, 'b> {
     lowerer: &'a mut Lowerer<'b>,
+    fn_name: String,
     locals: Vec<IrLocal>,
     scopes: Vec<HashMap<String, (LocalId, Ty)>>,
+    scope_drops: Vec<Vec<(String, LocalId, DropAction)>>,
+    loop_scope_depths: Vec<usize>,
     next_local: u32,
     ret_ty: Ty,
     ensures: Vec<(Option<String>, Expr)>,
@@ -272,11 +347,33 @@ impl<'a> Lowerer<'a> {
             strings: Vec::new(),
             string_map: HashMap::new(),
             fn_ids: HashMap::new(),
+            extern_ids: HashMap::new(),
+            extern_fns: Vec::new(),
+            fn_table: Vec::new(),
+            trampolines: HashMap::new(),
             functions: Vec::new(),
+            extra_functions: Vec::new(),
+            next_fn_id: 0,
+            closure_counter: 0,
             tests: Vec::new(),
             main_fn: None,
             has_mvu: false,
         }
+    }
+
+    fn alloc_extra_fn_id(&mut self) -> FnId {
+        let id = FnId(self.next_fn_id);
+        self.next_fn_id += 1;
+        id
+    }
+
+    fn register_fn_table(&mut self, fid: FnId) -> i64 {
+        if let Some(pos) = self.fn_table.iter().position(|x| *x == fid) {
+            return pos as i64;
+        }
+        let idx = self.fn_table.len() as i64;
+        self.fn_table.push(fid);
+        idx
     }
 
     fn intern_str(&mut self, s: &str) -> StrId {
@@ -289,19 +386,92 @@ impl<'a> Lowerer<'a> {
         id
     }
 
+    fn impl_target_name(te: &TypeExpr) -> Option<String> {
+        match &te.kind {
+            TypeExprKind::Named(n) => Some(n.clone()),
+            TypeExprKind::Generic { name, args } => {
+                let segs: Vec<String> = args
+                    .iter()
+                    .map(|a| match &a.kind {
+                        TypeExprKind::Named(n) => match n.as_str() {
+                            "i8" | "i16" | "i32" | "i64" | "int" => "i64".into(),
+                            "u8" | "u16" | "u32" | "u64" => "u64".into(),
+                            "f32" | "f64" | "float" => "f64".into(),
+                            other => other.into(),
+                        },
+                        TypeExprKind::Unit => "unit".into(),
+                        _ => Self::impl_target_name(a).unwrap_or_else(|| "unknown".into()),
+                    })
+                    .collect();
+                Some(format!("{name}__{}", segs.join("__")))
+            }
+            _ => None,
+        }
+    }
+
     fn lower_program(&mut self, program: &Program) {
-        // Assign FnIds to all user functions and tests first
-        let mut next_id = 0u32;
+        // 0. Collect extern "C" functions
         for item in &program.items {
-            if let Item::Fn(f) = item {
-                let fid = FnId(next_id);
-                next_id += 1;
-                self.fn_ids.insert(f.name.clone(), fid);
-                if f.name == "main" {
-                    self.main_fn = Some(fid);
-                }
+            if let Item::ExternFn(ef) = item {
+                let id = self.extern_fns.len() as u32;
+                let sig = &self.checked.extern_fns[&ef.name];
+                self.extern_ids.insert(ef.name.clone(), id);
+                self.extern_fns.push(IrExternFn {
+                    id,
+                    name: ef.name.clone(),
+                    link_name: ef.link_name.clone(),
+                    params: sig.params.iter().map(|(_, t)| IrType::slot_type(t)).collect(),
+                    ret_ty: IrType::from_ty(&sig.ret),
+                });
             }
         }
+
+        // 1. Pre-assign FnIds to concrete user functions, concrete impl methods,
+        // monomorphized generic functions, and tests in exact lowering order.
+        let mut next_id = 0u32;
+        let mut concrete_impl_methods: Vec<FnDecl> = Vec::new();
+        for item in &program.items {
+            match item {
+                Item::Fn(f) if f.type_params.is_empty() => {
+                    let fid = FnId(next_id);
+                    next_id += 1;
+                    self.fn_ids.insert(f.name.clone(), fid);
+                    if f.name == "main" {
+                        self.main_fn = Some(fid);
+                    }
+                }
+                Item::Impl(imp) if imp.type_params.is_empty() => {
+                    if let Some(target_name) = Self::impl_target_name(&imp.target_type) {
+                        for m in &imp.methods {
+                            let full_name = format!("{target_name}__{}", m.name);
+                            if !self.fn_ids.contains_key(&full_name) {
+                                let fid = FnId(next_id);
+                                next_id += 1;
+                                self.fn_ids.insert(full_name.clone(), fid);
+                                let mut renamed = m.clone();
+                                renamed.name = full_name;
+                                concrete_impl_methods.push(renamed);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mono_fns: Vec<FnDecl> = self
+            .checked
+            .monomorphized_fns
+            .iter()
+            .filter(|mf| !self.fn_ids.contains_key(&mf.name) && self.checked.functions.contains_key(&mf.name))
+            .cloned()
+            .collect();
+        for mf in &mono_fns {
+            let fid = FnId(next_id);
+            next_id += 1;
+            self.fn_ids.insert(mf.name.clone(), fid);
+        }
+
         let mut test_entries = Vec::new();
         for (idx, item) in program.items.iter().enumerate() {
             if let Item::Test(t) = item {
@@ -311,16 +481,33 @@ impl<'a> Lowerer<'a> {
                 test_entries.push((idx, t.name.clone(), export_name, fid));
             }
         }
+        self.next_fn_id = next_id;
 
-        // Lower all user functions
+        // 2. Lower concrete top-level functions
         for item in &program.items {
-            if let Item::Fn(f) = item {
+            if let Item::Fn(f) = item
+                && f.type_params.is_empty()
+            {
                 let ir_fn = self.lower_fn(f);
                 self.functions.push(ir_fn);
             }
         }
 
-        // Lower all tests
+        // 3. Lower concrete impl methods
+        for m in &concrete_impl_methods {
+            let ir_fn = self.lower_fn(m);
+            self.functions.push(ir_fn);
+        }
+
+        // 4. Lower monomorphized generic functions & default trait methods
+        for mf in &mono_fns {
+            if self.checked.functions.contains_key(&mf.name) {
+                let ir_fn = self.lower_fn(mf);
+                self.functions.push(ir_fn);
+            }
+        }
+
+        // 5. Lower all tests
         for (item_idx, display_name, export_name, fid) in test_entries {
             if let Item::Test(t) = &program.items[item_idx] {
                 let ir_fn = self.lower_test(t, &export_name, fid);
@@ -333,7 +520,12 @@ impl<'a> Lowerer<'a> {
             }
         }
 
-        // Synthesize Elm/MVU & @hot_reload bridge exports when `init`, `update`, `view` are present
+        // 6. Append dynamically synthesized closures & function trampolines and ensure dense `FnId` order
+        let extras = std::mem::take(&mut self.extra_functions);
+        self.functions.extend(extras);
+        self.functions.sort_by_key(|f| f.id.0);
+
+        // 7. Synthesize Elm/MVU & @hot_reload bridge exports when `init`, `update`, `view` are present
         self.synthesize_mvu_bridges();
     }
 
@@ -720,8 +912,11 @@ impl<'a> Lowerer<'a> {
 
         let mut fb = FnBuilder {
             lowerer: self,
+            fn_name: f.name.clone(),
             locals: Vec::new(),
             scopes: vec![scope],
+            scope_drops: vec![Vec::new()],
+            loop_scope_depths: Vec::new(),
             next_local: params.len() as u32,
             ret_ty: sig.ret.clone(),
             ensures,
@@ -732,30 +927,38 @@ impl<'a> Lowerer<'a> {
 
         // Emit precondition checks at function entry
         for c in &f.contracts {
-            if let Contract::Requires { expr, .. } = c {
+            if let Contract::Requires { expr, span } = c {
                 let cond = fb.lower_expr(expr, &mut body);
-                let msg = fb
-                    .lowerer
-                    .intern_str(&format!("precondition failed in `{}`", f.name));
+                let msg = fb.lowerer.intern_str(&format!(
+                    "precondition failed in `{}` (line {})",
+                    f.name, span.line
+                ));
                 body.push(IrStmt::TrapIfFalse { cond, msg });
             }
         }
 
         let tail_val = fb.lower_block_stmts(&f.body, &mut body);
+        let moved_tail = f.body.tail_expr.as_deref().and_then(|e| match &e.kind {
+            ExprKind::Ident(n) => Some(n.as_str()),
+            _ => None,
+        });
 
         if sig.ret == Ty::Unit {
+            fb.emit_scope_drops_for_level(0, None, &mut body);
             if !fb.ensures.is_empty() {
                 fb.emit_ensures_checks(None, &mut body);
             }
             body.push(IrStmt::Return(None));
         } else if let Some(val) = tail_val {
-            fb.emit_return_with_ensures(Some(val), &mut body);
+            fb.emit_return_with_ensures_moved(Some(val), moved_tail, &mut body);
+        } else {
+            fb.emit_scope_drops_for_level(0, None, &mut body);
         }
 
         IrFunction {
             id: fid,
             name: f.name.clone(),
-            exported: f.is_pub || f.name == "main",
+            exported: f.is_pub || f.name == "main" || (!f.contracts.is_empty() && f.effects.is_pure()),
             params,
             locals: fb.locals,
             ret_ty: IrType::from_ty(&sig.ret),
@@ -766,8 +969,11 @@ impl<'a> Lowerer<'a> {
     fn lower_test(&mut self, t: &TestDecl, export_name: &str, fid: FnId) -> IrFunction {
         let mut fb = FnBuilder {
             lowerer: self,
+            fn_name: format!("test \"{}\"", t.name),
             locals: Vec::new(),
             scopes: vec![HashMap::new()],
+            scope_drops: vec![Vec::new()],
+            loop_scope_depths: Vec::new(),
             next_local: 0,
             ret_ty: Ty::Unit,
             ensures: Vec::new(),
@@ -775,6 +981,7 @@ impl<'a> Lowerer<'a> {
         };
         let mut body = Vec::new();
         fb.lower_block_stmts(&t.body, &mut body);
+        fb.emit_scope_drops_for_level(0, None, &mut body);
         body.push(IrStmt::Return(None));
         IrFunction {
             id: fid,
@@ -803,10 +1010,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
 
     fn push_scope(&mut self) {
         self.scopes.push(HashMap::new());
+        self.scope_drops.push(Vec::new());
     }
 
     fn pop_scope(&mut self) {
         self.scopes.pop();
+        self.scope_drops.pop();
     }
 
     fn bind_var(&mut self, name: String, id: LocalId, ty: Ty) {
@@ -825,12 +1034,264 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn expr_ty(&self, expr: &Expr) -> Ty {
+        let key = (expr.span.start, expr.span.end);
         self.lowerer
             .checked
-            .expr_types
-            .get(&(expr.span.start, expr.span.end))
+            .fn_expr_types
+            .get(&self.fn_name)
+            .and_then(|m| m.get(&key))
+            .or_else(|| self.lowerer.checked.expr_types.get(&key))
             .cloned()
             .unwrap_or(Ty::I64)
+    }
+
+    fn call_resolution(&self, span: Span) -> Option<String> {
+        let key = (span.start, span.end);
+        self.lowerer
+            .checked
+            .fn_call_resolutions
+            .get(&self.fn_name)
+            .and_then(|m| m.get(&key))
+            .or_else(|| self.lowerer.checked.call_resolutions.get(&key))
+            .cloned()
+    }
+
+    fn nominal_resolution(&self, span: Span) -> Option<String> {
+        let key = (span.start, span.end);
+        self.lowerer
+            .checked
+            .fn_nominal_resolutions
+            .get(&self.fn_name)
+            .and_then(|m| m.get(&key))
+            .or_else(|| self.lowerer.checked.nominal_resolutions.get(&key))
+            .cloned()
+    }
+
+    fn closure_captures(&self, span: Span) -> Vec<(String, Ty)> {
+        let key = (span.start, span.end);
+        self.lowerer
+            .checked
+            .fn_closure_captures
+            .get(&self.fn_name)
+            .and_then(|m| m.get(&key))
+            .or_else(|| self.lowerer.checked.closure_captures.get(&key))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    fn remove_drop_var(&mut self, name: &str) {
+        for scope in self.scope_drops.iter_mut().rev() {
+            if let Some(pos) = scope.iter().rposition(|(n, _, _)| n == name) {
+                scope.remove(pos);
+                return;
+            }
+        }
+    }
+
+    fn emit_single_drop(&self, lid: LocalId, action: DropAction, out: &mut Vec<IrStmt>) {
+        match action {
+            DropAction::UserDrop(fid) => {
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Ne,
+                        lhs: Box::new(IrExpr::LocalGet(lid)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![
+                        IrStmt::Expr(IrExpr::Call {
+                            fn_id: fid,
+                            args: vec![IrExpr::LocalGet(lid)],
+                            ret_ty: IrType::Void,
+                        }),
+                        IrStmt::SetLocal {
+                            local: lid,
+                            value: IrExpr::ConstI64(0),
+                        },
+                    ],
+                    else_body: vec![],
+                });
+            }
+            DropAction::FreeBuffer => {
+                let data_ptr = IrExpr::Builtin {
+                    op: BuiltinOp::LoadI64(0),
+                    args: vec![IrExpr::LocalGet(lid)],
+                };
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Ne,
+                        lhs: Box::new(IrExpr::LocalGet(lid)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![
+                        IrStmt::If {
+                            cond: IrExpr::BinOp {
+                                op: IrBinOp::I64Ne,
+                                lhs: Box::new(data_ptr.clone()),
+                                rhs: Box::new(IrExpr::ConstI64(0)),
+                            },
+                            then_body: vec![IrStmt::Expr(IrExpr::Builtin {
+                                op: BuiltinOp::Free,
+                                args: vec![data_ptr],
+                            })],
+                            else_body: vec![],
+                        },
+                        IrStmt::Expr(IrExpr::Builtin {
+                            op: BuiltinOp::Free,
+                            args: vec![IrExpr::LocalGet(lid)],
+                        }),
+                        IrStmt::SetLocal {
+                            local: lid,
+                            value: IrExpr::ConstI64(0),
+                        },
+                    ],
+                    else_body: vec![],
+                });
+            }
+            DropAction::FreeArena => {
+                let base_ptr = IrExpr::Builtin {
+                    op: BuiltinOp::LoadI64(0),
+                    args: vec![IrExpr::LocalGet(lid)],
+                };
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Ne,
+                        lhs: Box::new(IrExpr::LocalGet(lid)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![
+                        IrStmt::If {
+                            cond: IrExpr::BinOp {
+                                op: IrBinOp::I64Ne,
+                                lhs: Box::new(base_ptr.clone()),
+                                rhs: Box::new(IrExpr::ConstI64(0)),
+                            },
+                            then_body: vec![IrStmt::Expr(IrExpr::Builtin {
+                                op: BuiltinOp::Free,
+                                args: vec![base_ptr],
+                            })],
+                            else_body: vec![],
+                        },
+                        IrStmt::Expr(IrExpr::Builtin {
+                            op: BuiltinOp::Free,
+                            args: vec![IrExpr::LocalGet(lid)],
+                        }),
+                        IrStmt::SetLocal {
+                            local: lid,
+                            value: IrExpr::ConstI64(0),
+                        },
+                    ],
+                    else_body: vec![],
+                });
+            }
+            DropAction::FreeList => {
+                let data_ptr = IrExpr::Builtin {
+                    op: BuiltinOp::LoadI64(16),
+                    args: vec![IrExpr::LocalGet(lid)],
+                };
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Ne,
+                        lhs: Box::new(IrExpr::LocalGet(lid)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![
+                        IrStmt::If {
+                            cond: IrExpr::BinOp {
+                                op: IrBinOp::I64Ne,
+                                lhs: Box::new(data_ptr.clone()),
+                                rhs: Box::new(IrExpr::ConstI64(0)),
+                            },
+                            then_body: vec![IrStmt::Expr(IrExpr::Builtin {
+                                op: BuiltinOp::Free,
+                                args: vec![data_ptr],
+                            })],
+                            else_body: vec![],
+                        },
+                        IrStmt::Expr(IrExpr::Builtin {
+                            op: BuiltinOp::Free,
+                            args: vec![IrExpr::LocalGet(lid)],
+                        }),
+                        IrStmt::SetLocal {
+                            local: lid,
+                            value: IrExpr::ConstI64(0),
+                        },
+                    ],
+                    else_body: vec![],
+                });
+            }
+            DropAction::FreeMap => {
+                let kp = IrExpr::Builtin {
+                    op: BuiltinOp::LoadI64(16),
+                    args: vec![IrExpr::LocalGet(lid)],
+                };
+                let vp = IrExpr::Builtin {
+                    op: BuiltinOp::LoadI64(24),
+                    args: vec![IrExpr::LocalGet(lid)],
+                };
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Ne,
+                        lhs: Box::new(IrExpr::LocalGet(lid)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![
+                        IrStmt::Expr(IrExpr::Builtin {
+                            op: BuiltinOp::Free,
+                            args: vec![kp],
+                        }),
+                        IrStmt::Expr(IrExpr::Builtin {
+                            op: BuiltinOp::Free,
+                            args: vec![vp],
+                        }),
+                        IrStmt::Expr(IrExpr::Builtin {
+                            op: BuiltinOp::Free,
+                            args: vec![IrExpr::LocalGet(lid)],
+                        }),
+                        IrStmt::SetLocal {
+                            local: lid,
+                            value: IrExpr::ConstI64(0),
+                        },
+                    ],
+                    else_body: vec![],
+                });
+            }
+        }
+    }
+
+    fn emit_scope_drops_for_level(
+        &self,
+        level: usize,
+        skip_var: Option<&str>,
+        out: &mut Vec<IrStmt>,
+    ) {
+        if let Some(items) = self.scope_drops.get(level) {
+            for (name, lid, action) in items.iter().rev() {
+                if skip_var == Some(name.as_str()) {
+                    continue;
+                }
+                self.emit_single_drop(*lid, *action, out);
+            }
+        }
+    }
+
+    fn emit_scope_drops_from_depth(
+        &self,
+        min_depth: usize,
+        skip_var: Option<&str>,
+        out: &mut Vec<IrStmt>,
+    ) {
+        let mut skipped = false;
+        for level in (min_depth..self.scope_drops.len()).rev() {
+            if let Some(items) = self.scope_drops.get(level) {
+                for (name, lid, action) in items.iter().rev() {
+                    if !skipped && skip_var == Some(name.as_str()) {
+                        skipped = true;
+                        continue;
+                    }
+                    self.emit_single_drop(*lid, *action, out);
+                }
+            }
+        }
     }
 
     fn emit_ensures_checks(&mut self, ret_local: Option<LocalId>, out: &mut Vec<IrStmt>) {
@@ -846,7 +1307,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 self.bind_var(b, rloc, ret_ty.clone());
             }
             let cond = self.lower_expr(&cond_expr, out);
-            let msg = self.lowerer.intern_str("postcondition `ensures` failed");
+            let msg = self.lowerer.intern_str(&format!(
+                "postcondition `ensures` failed in `{}` (line {})",
+                self.fn_name, cond_expr.span.line
+            ));
             out.push(IrStmt::TrapIfFalse { cond, msg });
             self.pop_scope();
         }
@@ -854,48 +1318,117 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn emit_return_with_ensures(&mut self, val: Option<IrExpr>, out: &mut Vec<IrStmt>) {
-        if self.ensures.is_empty() || self.in_ensures {
-            out.push(IrStmt::Return(val));
-            return;
-        }
-        if let Some(v) = val {
-            let rloc = self.alloc_local("__ret", IrType::slot_type(&self.ret_ty));
+        self.emit_return_with_ensures_moved(val, None, out);
+    }
+
+    fn emit_return_with_ensures_moved(
+        &mut self,
+        val: Option<IrExpr>,
+        moved_var: Option<&str>,
+        out: &mut Vec<IrStmt>,
+    ) {
+        let rloc = val.map(|v| {
+            let loc = self.alloc_local("__ret", IrType::slot_type(&self.ret_ty));
             out.push(IrStmt::SetLocal {
-                local: rloc,
+                local: loc,
                 value: v,
             });
-            self.emit_ensures_checks(Some(rloc), out);
-            out.push(IrStmt::Return(Some(IrExpr::LocalGet(rloc))));
-        } else {
-            self.emit_ensures_checks(None, out);
-            out.push(IrStmt::Return(None));
+            loc
+        });
+        if !self.in_ensures {
+            self.emit_ensures_checks(rloc, out);
+            self.emit_scope_drops_from_depth(0, moved_var, out);
         }
+        out.push(IrStmt::Return(rloc.map(IrExpr::LocalGet)));
     }
 
     fn lower_block_stmts(&mut self, block: &Block, out: &mut Vec<IrStmt>) -> Option<IrExpr> {
         self.push_scope();
         for stmt in &block.stmts {
-            self.lower_stmt(stmt, out);
+            self.lower_stmt_in_block(stmt, block, out);
         }
-        let res = block
-            .tail_expr
-            .as_ref()
-            .map(|e| self.lower_expr(e, out));
+        let res = block.tail_expr.as_ref().map(|e| {
+            let v = self.lower_expr(e, out);
+            let ty = self.expr_ty(e);
+            if ty == Ty::Unit || matches!(v, IrExpr::ConstI64(_) | IrExpr::ConstF64(_) | IrExpr::LocalGet(_)) {
+                v
+            } else {
+                let tmp = self.alloc_local("__blk_res", IrType::slot_type(&ty));
+                out.push(IrStmt::SetLocal { local: tmp, value: v });
+                IrExpr::LocalGet(tmp)
+            }
+        });
+        let moved_tail = block.tail_expr.as_deref().and_then(|e| match &e.kind {
+            ExprKind::Ident(n) => Some(n.as_str()),
+            _ => None,
+        });
+        let top_level = self.scope_drops.len() - 1;
+        self.emit_scope_drops_for_level(top_level, moved_tail, out);
         self.pop_scope();
         res
     }
 
-    fn lower_stmt(&mut self, stmt: &Stmt, out: &mut Vec<IrStmt>) {
+    fn lower_stmt_in_block(&mut self, stmt: &Stmt, enclosing: &Block, out: &mut Vec<IrStmt>) {
         match &stmt.kind {
             StmtKind::Let { name, value, .. } => {
                 let ty = self.expr_ty(value);
                 let val = self.lower_expr(value, out);
                 let lid = self.alloc_local(name, IrType::slot_type(&ty));
-                self.bind_var(name.clone(), lid, ty);
+                self.bind_var(name.clone(), lid, ty.clone());
                 out.push(IrStmt::SetLocal {
                     local: lid,
                     value: val,
                 });
+
+                // Move semantics when rebinding an existing Drop value (`let b = a`)
+                if let ExprKind::Ident(src_name) = &value.kind {
+                    self.remove_drop_var(src_name);
+                }
+
+                // Register deterministic scope-exit Drop / non-escaping memory reclamation
+                if name != "_" {
+                    let drop_action = match &ty {
+                        Ty::Struct(sname) | Ty::Enum(sname)
+                            if self.lowerer.checked.drop_types.contains(sname) =>
+                        {
+                            self.lowerer
+                                .fn_ids
+                                .get(&format!("{sname}__drop"))
+                                .copied()
+                                .map(DropAction::UserDrop)
+                        }
+                        Ty::Buffer
+                            if is_owned_buffer_init(value)
+                                && !local_escapes_block(name, enclosing) =>
+                        {
+                            Some(DropAction::FreeBuffer)
+                        }
+                        Ty::Arena
+                            if is_owned_arena_init(value)
+                                && !local_escapes_block(name, enclosing) =>
+                        {
+                            Some(DropAction::FreeArena)
+                        }
+                        Ty::List(_)
+                            if is_owned_list_init(value)
+                                && !local_escapes_block(name, enclosing) =>
+                        {
+                            Some(DropAction::FreeList)
+                        }
+                        Ty::Map(_, _)
+                            if is_owned_map_init(value)
+                                && !local_escapes_block(name, enclosing) =>
+                        {
+                            Some(DropAction::FreeMap)
+                        }
+                        _ => None,
+                    };
+                    if let Some(act) = drop_action
+                        && let Some(drops) = self.scope_drops.last_mut()
+                    {
+                        drops.push((name.clone(), lid, act));
+                    }
+                }
             }
             StmtKind::Assign { target, value } => {
                 let val = self.lower_expr(value, out);
@@ -943,8 +1476,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
             }
             StmtKind::Return(opt_e) => {
+                let moved = opt_e.as_ref().and_then(|e| match &e.kind {
+                    ExprKind::Ident(n) => Some(n.as_str()),
+                    _ => None,
+                });
                 let val = opt_e.as_ref().map(|e| self.lower_expr(e, out));
-                self.emit_return_with_ensures(val, out);
+                self.emit_return_with_ensures_moved(val, moved, out);
             }
             StmtKind::While { cond, body } => {
                 let mut loop_body = Vec::new();
@@ -954,7 +1491,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     then_body: vec![IrStmt::Break],
                     else_body: vec![],
                 });
+                self.loop_scope_depths.push(self.scope_drops.len());
                 self.lower_block_stmts(body, &mut loop_body);
+                self.loop_scope_depths.pop();
                 out.push(IrStmt::Loop(loop_body));
             }
             StmtKind::For { var, iter, body } => {
@@ -983,9 +1522,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     });
                     self.push_scope();
                     self.bind_var(var.clone(), var_loc, Ty::I64);
-                    // Lower loop body, rewriting `continue` safely by incrementing before continue!
+                    self.loop_scope_depths.push(self.scope_drops.len());
                     let mut inner_stmts = Vec::new();
                     self.lower_block_stmts(body, &mut inner_stmts);
+                    self.loop_scope_depths.pop();
                     let inc = IrStmt::SetLocal {
                         local: var_loc,
                         value: IrExpr::BinOp {
@@ -1056,8 +1596,10 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     });
                     self.push_scope();
                     self.bind_var(var.clone(), var_loc, *elem_ty);
+                    self.loop_scope_depths.push(self.scope_drops.len());
                     let mut inner_stmts = Vec::new();
                     self.lower_block_stmts(body, &mut inner_stmts);
+                    self.loop_scope_depths.pop();
                     let inc = IrStmt::SetLocal {
                         local: idx_loc,
                         value: IrExpr::BinOp {
@@ -1073,8 +1615,18 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     out.push(IrStmt::Loop(loop_body));
                 }
             }
-            StmtKind::Break => out.push(IrStmt::Break),
-            StmtKind::Continue => out.push(IrStmt::Continue),
+            StmtKind::Break => {
+                if let Some(&depth) = self.loop_scope_depths.last() {
+                    self.emit_scope_drops_from_depth(depth, None, out);
+                }
+                out.push(IrStmt::Break);
+            }
+            StmtKind::Continue => {
+                if let Some(&depth) = self.loop_scope_depths.last() {
+                    self.emit_scope_drops_from_depth(depth, None, out);
+                }
+                out.push(IrStmt::Continue);
+            }
             StmtKind::Assert { cond, message } => {
                 let c = self.lower_expr(cond, out);
                 let text = message
@@ -1087,8 +1639,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let ty = self.expr_ty(e);
                 let val = self.lower_expr(e, out);
                 if ty == Ty::Unit {
-                    // Only emit call/side-effect expressions
-                    if matches!(val, IrExpr::Call { .. } | IrExpr::Builtin { .. }) {
+                    if matches!(
+                        val,
+                        IrExpr::Call { .. }
+                            | IrExpr::CallIndirect { .. }
+                            | IrExpr::CallExtern { .. }
+                            | IrExpr::Builtin { .. }
+                    ) {
                         out.push(IrStmt::Expr(val));
                     }
                 } else {
@@ -1105,10 +1662,175 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::FloatLit(v) => IrExpr::ConstF64(*v),
             ExprKind::BoolLit(b) => IrExpr::ConstI64(i64::from(*b)),
             ExprKind::StrLit(s) => IrExpr::StrConst(self.lowerer.intern_str(s)),
+            ExprKind::FormatStr(parts) => {
+                let mut acc: Option<IrExpr> = None;
+                for p in parts {
+                    let seg = match p {
+                        FormatPart::Literal(s) => {
+                            if s.is_empty() && acc.is_some() {
+                                continue;
+                            }
+                            IrExpr::StrConst(self.lowerer.intern_str(s))
+                        }
+                        FormatPart::Expr(e) => {
+                            let ety = self.expr_ty(e);
+                            let v = self.lower_expr(e, out);
+                            self.emit_value_to_str(v, &ety, out)
+                        }
+                    };
+                    acc = Some(match acc {
+                        None => seg,
+                        Some(prev) => self.emit_str_concat(prev, seg, out),
+                    });
+                }
+                acc.unwrap_or_else(|| IrExpr::StrConst(self.lowerer.intern_str("")))
+            }
+            ExprKind::Closure { params, body, .. } => {
+                let captures = self.closure_captures(expr.span);
+                let Ty::Fn {
+                    params: fn_param_tys,
+                    ret: fn_ret_ty,
+                    ..
+                } = ty.clone()
+                else {
+                    return IrExpr::ConstI64(0);
+                };
+                let c_id = self.lowerer.closure_counter;
+                self.lowerer.closure_counter += 1;
+                let cname = format!("__ia_closure_{c_id}");
+                let fid = self.lowerer.alloc_extra_fn_id();
+                let table_idx = self.lowerer.register_fn_table(fid);
+
+                // Lower lifted closure function body
+                let env_lid = LocalId(0);
+                let mut c_params = vec![IrLocal {
+                    id: env_lid,
+                    name: "__env".to_string(),
+                    ty: IrType::I64,
+                }];
+                let mut c_scope = HashMap::new();
+                for (i, ((pname, _), pty)) in params.iter().zip(fn_param_tys.iter()).enumerate() {
+                    let lid = LocalId((i + 1) as u32);
+                    c_params.push(IrLocal {
+                        id: lid,
+                        name: pname.clone(),
+                        ty: IrType::slot_type(pty),
+                    });
+                    c_scope.insert(pname.clone(), (lid, pty.clone()));
+                }
+
+                let mut c_fb = FnBuilder {
+                    lowerer: self.lowerer,
+                    fn_name: self.fn_name.clone(),
+                    locals: Vec::new(),
+                    scopes: vec![c_scope],
+                    scope_drops: vec![Vec::new()],
+                    loop_scope_depths: Vec::new(),
+                    next_local: c_params.len() as u32,
+                    ret_ty: (*fn_ret_ty).clone(),
+                    ensures: Vec::new(),
+                    in_ensures: false,
+                };
+                let mut c_body = Vec::new();
+                for (i, (cap_name, cap_ty)) in captures.iter().enumerate() {
+                    let cap_lid = c_fb.alloc_local(cap_name, IrType::slot_type(cap_ty));
+                    let offset = ((i + 1) * 8) as i32;
+                    let load_op = if IrType::slot_type(cap_ty) == IrType::F64 {
+                        BuiltinOp::LoadF64(offset)
+                    } else {
+                        BuiltinOp::LoadI64(offset)
+                    };
+                    c_body.push(IrStmt::SetLocal {
+                        local: cap_lid,
+                        value: IrExpr::Builtin {
+                            op: load_op,
+                            args: vec![IrExpr::LocalGet(env_lid)],
+                        },
+                    });
+                    c_fb.bind_var(cap_name.clone(), cap_lid, cap_ty.clone());
+                }
+                let body_val = c_fb.lower_expr(body, &mut c_body);
+                let moved_tail = match &body.kind {
+                    ExprKind::Ident(n) => Some(n.as_str()),
+                    _ => None,
+                };
+                if *fn_ret_ty == Ty::Unit {
+                    c_fb.emit_scope_drops_for_level(0, None, &mut c_body);
+                    c_body.push(IrStmt::Return(None));
+                } else {
+                    c_fb.emit_scope_drops_for_level(0, moved_tail, &mut c_body);
+                    c_body.push(IrStmt::Return(Some(body_val)));
+                }
+                let ir_closure = IrFunction {
+                    id: fid,
+                    name: cname,
+                    exported: false,
+                    params: c_params,
+                    locals: c_fb.locals,
+                    ret_ty: IrType::from_ty(&fn_ret_ty),
+                    body: c_body,
+                };
+                self.lowerer.extra_functions.push(ir_closure);
+
+                // Allocate closure environment `[table_idx, cap0, cap1, ...]`
+                let env_size = ((1 + captures.len()) * 8) as i64;
+                let env_ptr = self.alloc_local("__clos_env", IrType::I64);
+                out.push(IrStmt::SetLocal {
+                    local: env_ptr,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::Alloc,
+                        args: vec![IrExpr::ConstI64(env_size)],
+                    },
+                });
+                out.push(IrStmt::StoreI64 {
+                    ptr: IrExpr::LocalGet(env_ptr),
+                    offset: 0,
+                    value: IrExpr::ConstI64(table_idx),
+                });
+                for (i, (cap_name, cap_ty)) in captures.iter().enumerate() {
+                    let cap_val = if let Some((lid, _)) = self.lookup_var(cap_name) {
+                        IrExpr::LocalGet(lid)
+                    } else {
+                        IrExpr::ConstI64(0)
+                    };
+                    let offset = ((i + 1) * 8) as i32;
+                    if IrType::slot_type(cap_ty) == IrType::F64 {
+                        out.push(IrStmt::StoreF64 {
+                            ptr: IrExpr::LocalGet(env_ptr),
+                            offset,
+                            value: cap_val,
+                        });
+                    } else {
+                        out.push(IrStmt::StoreI64 {
+                            ptr: IrExpr::LocalGet(env_ptr),
+                            offset,
+                            value: cap_val,
+                        });
+                    }
+                }
+                IrExpr::LocalGet(env_ptr)
+            }
             ExprKind::UnitLit => IrExpr::ConstI64(0),
             ExprKind::Ident(name) => {
                 if let Some((lid, _)) = self.lookup_var(name) {
                     IrExpr::LocalGet(lid)
+                } else if let Some(&target_fid) = self.lowerer.fn_ids.get(name) {
+                    // Top-level named function used as a first-class fn value -> trampoline closure
+                    let table_idx = self.get_or_create_trampoline(name, target_fid);
+                    let env_ptr = self.alloc_local("__fn_val", IrType::I64);
+                    out.push(IrStmt::SetLocal {
+                        local: env_ptr,
+                        value: IrExpr::Builtin {
+                            op: BuiltinOp::Alloc,
+                            args: vec![IrExpr::ConstI64(8)],
+                        },
+                    });
+                    out.push(IrStmt::StoreI64 {
+                        ptr: IrExpr::LocalGet(env_ptr),
+                        offset: 0,
+                        value: IrExpr::ConstI64(table_idx),
+                    });
+                    IrExpr::LocalGet(env_ptr)
                 } else {
                     IrExpr::ConstI64(0)
                 }
@@ -1223,8 +1945,81 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     rhs: Box::new(rv),
                 }
             }
-            ExprKind::Call { callee, args } => {
+            ExprKind::Call { callee, args, .. } => {
+                // Method call (`obj.method(args...)`) resolved by typechecker
+                if let ExprKind::Field { target, .. } = &callee.kind {
+                    if let Some(resolved_fn) = self.call_resolution(expr.span)
+                        && let Some(&fid) = self.lowerer.fn_ids.get(&resolved_fn)
+                    {
+                        let mut lowered_args = Vec::with_capacity(1 + args.len());
+                        lowered_args.push(self.lower_expr(target, out));
+                        for a in args {
+                            lowered_args.push(self.lower_expr(a, out));
+                        }
+                        return IrExpr::Call {
+                            fn_id: fid,
+                            args: lowered_args,
+                            ret_ty: IrType::from_ty(&ty),
+                        };
+                    }
+                    return IrExpr::ConstI64(0);
+                }
+
+                // Generic monomorphized function call resolved by typechecker
+                if let Some(resolved_fn) = self.call_resolution(expr.span)
+                    && let Some(&fid) = self.lowerer.fn_ids.get(&resolved_fn)
+                {
+                    let lowered_args: Vec<IrExpr> =
+                        args.iter().map(|a| self.lower_expr(a, out)).collect();
+                    return IrExpr::Call {
+                        fn_id: fid,
+                        args: lowered_args,
+                        ret_ty: IrType::from_ty(&ty),
+                    };
+                }
+
                 if let ExprKind::Ident(fn_name) = &callee.kind {
+                    // Local variable holding closure / fn value
+                    if let Some((lid, var_ty)) = self.lookup_var(fn_name)
+                        && let Ty::Fn {
+                            params: p_tys,
+                            ret: r_ty,
+                            ..
+                        } = var_ty
+                    {
+                        let mut all_args = Vec::with_capacity(1 + args.len());
+                        all_args.push(IrExpr::LocalGet(lid));
+                        for a in args {
+                            all_args.push(self.lower_expr(a, out));
+                        }
+                        let mut param_tys = Vec::with_capacity(1 + p_tys.len());
+                        param_tys.push(IrType::I64);
+                        for pt in &p_tys {
+                            param_tys.push(IrType::slot_type(pt));
+                        }
+                        let fn_idx = IrExpr::Builtin {
+                            op: BuiltinOp::LoadI64(0),
+                            args: vec![IrExpr::LocalGet(lid)],
+                        };
+                        return IrExpr::CallIndirect {
+                            fn_idx: Box::new(fn_idx),
+                            args: all_args,
+                            param_tys,
+                            ret_ty: IrType::from_ty(&r_ty),
+                        };
+                    }
+
+                    // Extern "C" function call
+                    if let Some(&ext_id) = self.lowerer.extern_ids.get(fn_name) {
+                        let lowered_args: Vec<IrExpr> =
+                            args.iter().map(|a| self.lower_expr(a, out)).collect();
+                        return IrExpr::CallExtern {
+                            extern_id: ext_id,
+                            args: lowered_args,
+                            ret_ty: IrType::from_ty(&ty),
+                        };
+                    }
+
                     match fn_name.as_str() {
                         "print" | "println" => {
                             let arg = &args[0];
@@ -1299,6 +2094,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         "u64_to_str" => {
                             let v = self.lower_expr(&args[0], out);
                             return self.emit_int_to_str(v, false, out);
+                        }
+                        "f64_to_str" => {
+                            let v = self.lower_expr(&args[0], out);
+                            return IrExpr::Builtin {
+                                op: BuiltinOp::F64ToStr,
+                                args: vec![v],
+                            };
                         }
                         "bool_to_str" => {
                             let b = self.lower_expr(&args[0], out);
@@ -1395,22 +2197,62 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         other if self.is_jalon2_builtin(other) => {
                             return self.lower_jalon2_builtin(other, args, &ty, out);
                         }
+                        other if self.is_v2_builtin(other) => {
+                            return self.lower_v2_builtin(other, args, &ty, out);
+                        }
                         _ => {
-                            let fid = self.lowerer.fn_ids[fn_name];
-                            let lowered_args: Vec<IrExpr> =
-                                args.iter().map(|a| self.lower_expr(a, out)).collect();
-                            return IrExpr::Call {
-                                fn_id: fid,
-                                args: lowered_args,
-                                ret_ty: IrType::from_ty(&ty),
-                            };
+                            if let Some(&fid) = self.lowerer.fn_ids.get(fn_name) {
+                                let lowered_args: Vec<IrExpr> =
+                                    args.iter().map(|a| self.lower_expr(a, out)).collect();
+                                return IrExpr::Call {
+                                    fn_id: fid,
+                                    args: lowered_args,
+                                    ret_ty: IrType::from_ty(&ty),
+                                };
+                            }
+                            return IrExpr::ConstI64(0);
                         }
                     }
                 }
-                IrExpr::ConstI64(0)
+
+                // Arbitrary indirect callee expression (e.g., `(|x| x + 1)(5)`)
+                let callee_ty = self.expr_ty(callee);
+                let cptr = self.lower_expr(callee, out);
+                let cptr_loc = self.alloc_local("__ind_c", IrType::I64);
+                out.push(IrStmt::SetLocal {
+                    local: cptr_loc,
+                    value: cptr,
+                });
+                let (p_tys, r_ty) = match callee_ty {
+                    Ty::Fn { params, ret, .. } => (params, *ret),
+                    _ => (vec![], ty),
+                };
+                let mut all_args = Vec::with_capacity(1 + args.len());
+                all_args.push(IrExpr::LocalGet(cptr_loc));
+                for a in args {
+                    all_args.push(self.lower_expr(a, out));
+                }
+                let mut param_tys = Vec::with_capacity(1 + p_tys.len());
+                param_tys.push(IrType::I64);
+                for pt in &p_tys {
+                    param_tys.push(IrType::slot_type(pt));
+                }
+                let fn_idx = IrExpr::Builtin {
+                    op: BuiltinOp::LoadI64(0),
+                    args: vec![IrExpr::LocalGet(cptr_loc)],
+                };
+                IrExpr::CallIndirect {
+                    fn_idx: Box::new(fn_idx),
+                    args: all_args,
+                    param_tys,
+                    ret_ty: IrType::from_ty(&r_ty),
+                }
             }
-            ExprKind::StructLit { name, fields } => {
-                let def = self.lowerer.checked.structs[name].clone();
+            ExprKind::StructLit { name, fields, .. } => {
+                let effective_name = self
+                    .nominal_resolution(expr.span)
+                    .unwrap_or_else(|| name.clone());
+                let def = self.lowerer.checked.structs[&effective_name].clone();
                 let size = (def.fields.len().max(1) * 8) as i64;
                 let ptr_loc = self.alloc_local("__struct", IrType::I64);
                 out.push(IrStmt::SetLocal {
@@ -1422,7 +2264,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 });
                 for (fname, fexpr) in fields {
                     let fval = self.lower_expr(fexpr, out);
-                    if let Some((offset, fty)) = self.struct_field_layout(name, fname) {
+                    if let Some((offset, fty)) = self.struct_field_layout(&effective_name, fname) {
                         if IrType::slot_type(&fty) == IrType::F64 {
                             out.push(IrStmt::StoreF64 {
                                 ptr: IrExpr::LocalGet(ptr_loc),
@@ -1462,8 +2304,25 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 enum_name,
                 variant,
                 args,
+                ..
             } => {
-                let def = self.lowerer.checked.enums[enum_name].clone();
+                // Associated function call (e.g. `Point::new(1, 2)` or `Pair<i64, str>::new(...)`)
+                if let Some(resolved_fn) = self.call_resolution(expr.span)
+                    && let Some(&fid) = self.lowerer.fn_ids.get(&resolved_fn)
+                {
+                    let lowered_args: Vec<IrExpr> =
+                        args.iter().map(|a| self.lower_expr(a, out)).collect();
+                    return IrExpr::Call {
+                        fn_id: fid,
+                        args: lowered_args,
+                        ret_ty: IrType::from_ty(&ty),
+                    };
+                }
+
+                let effective_enum = self
+                    .nominal_resolution(expr.span)
+                    .unwrap_or_else(|| enum_name.clone());
+                let def = self.lowerer.checked.enums[&effective_enum].clone();
                 let (tag, field_tys) = def
                     .variants
                     .iter()
@@ -1738,29 +2597,93 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             &mut cond_stmts,
             &mut bind_stmts,
         );
-        let body_val = self.lower_expr(&first.body, &mut bind_stmts);
-        if let Some(rl) = res_loc {
-            bind_stmts.push(IrStmt::SetLocal {
-                local: rl,
-                value: body_val,
-            });
-        }
-        self.pop_scope();
 
-        match cond {
+        match &first.guard {
             None => {
-                // Irrefutable pattern (`_` or bare identifier)
-                cond_stmts.extend(bind_stmts);
-                cond_stmts
+                let body_val = self.lower_expr(&first.body, &mut bind_stmts);
+                if let Some(rl) = res_loc {
+                    bind_stmts.push(IrStmt::SetLocal {
+                        local: rl,
+                        value: body_val,
+                    });
+                }
+                self.pop_scope();
+
+                match cond {
+                    None => {
+                        // Irrefutable pattern (`_` or bare identifier)
+                        cond_stmts.extend(bind_stmts);
+                        cond_stmts
+                    }
+                    Some(c) => {
+                        let else_body = self.lower_match_arms(scr_loc, scr_ty, rest, res_loc);
+                        cond_stmts.push(IrStmt::If {
+                            cond: c,
+                            then_body: bind_stmts,
+                            else_body,
+                        });
+                        cond_stmts
+                    }
+                }
             }
-            Some(c) => {
+            Some(guard) => {
+                let guard_val = self.lower_expr(guard, &mut bind_stmts);
+                let mut body_stmts = Vec::new();
+                let body_val = self.lower_expr(&first.body, &mut body_stmts);
+                if let Some(rl) = res_loc {
+                    body_stmts.push(IrStmt::SetLocal {
+                        local: rl,
+                        value: body_val,
+                    });
+                }
+                self.pop_scope();
+
                 let else_body = self.lower_match_arms(scr_loc, scr_ty, rest, res_loc);
-                cond_stmts.push(IrStmt::If {
-                    cond: c,
-                    then_body: bind_stmts,
-                    else_body,
-                });
-                cond_stmts
+                match cond {
+                    None => {
+                        cond_stmts.extend(bind_stmts);
+                        cond_stmts.push(IrStmt::If {
+                            cond: guard_val,
+                            then_body: body_stmts,
+                            else_body,
+                        });
+                        cond_stmts
+                    }
+                    Some(c) => {
+                        let matched_loc = self.alloc_local("__match_ok", IrType::I64);
+                        cond_stmts.push(IrStmt::SetLocal {
+                            local: matched_loc,
+                            value: IrExpr::ConstI64(0),
+                        });
+                        body_stmts.insert(
+                            0,
+                            IrStmt::SetLocal {
+                                local: matched_loc,
+                                value: IrExpr::ConstI64(1),
+                            },
+                        );
+                        bind_stmts.push(IrStmt::If {
+                            cond: guard_val,
+                            then_body: body_stmts,
+                            else_body: vec![],
+                        });
+                        cond_stmts.push(IrStmt::If {
+                            cond: c,
+                            then_body: bind_stmts,
+                            else_body: vec![],
+                        });
+                        cond_stmts.push(IrStmt::If {
+                            cond: IrExpr::BinOp {
+                                op: IrBinOp::I64Eq,
+                                lhs: Box::new(IrExpr::LocalGet(matched_loc)),
+                                rhs: Box::new(IrExpr::ConstI64(0)),
+                            },
+                            then_body: else_body,
+                            else_body: vec![],
+                        });
+                        cond_stmts
+                    }
+                }
             }
         }
     }
@@ -1834,7 +2757,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 variant,
                 args,
             } => {
-                let def = self.lowerer.checked.enums[enum_name].clone();
+                let effective_enum = match ty {
+                    Ty::Enum(n) => n.as_str(),
+                    _ => enum_name.as_str(),
+                };
+                let def = self.lowerer.checked.enums[effective_enum].clone();
                 let (tag, field_tys) = def
                     .variants
                     .iter()
@@ -1844,6 +2771,62 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     .unwrap_or((0, vec![]));
                 let pairs: Vec<(&Pattern, Ty)> = args.iter().zip(field_tys).collect();
                 self.lower_tagged_pattern(val_loc, tag, &pairs, cond_stmts, bind_stmts)
+            }
+            PatternKind::Struct { name, fields } => {
+                let effective_struct = match ty {
+                    Ty::Struct(n) => n.as_str(),
+                    _ => name.as_str(),
+                };
+                let mut overall_cond: Option<IrExpr> = None;
+                for (fname, fpat) in fields {
+                    let Some((offset, fty)) = self.struct_field_layout(effective_struct, fname)
+                    else {
+                        continue;
+                    };
+                    let load_op = if IrType::slot_type(&fty) == IrType::F64 {
+                        BuiltinOp::LoadF64(offset)
+                    } else {
+                        BuiltinOp::LoadI64(offset)
+                    };
+                    let field_loc = self.alloc_local("__s_pat", IrType::slot_type(&fty));
+                    let load_expr = IrExpr::Builtin {
+                        op: load_op,
+                        args: vec![IrExpr::LocalGet(val_loc)],
+                    };
+                    match &fpat.kind {
+                        PatternKind::Wildcard => {}
+                        PatternKind::Ident(bname) => {
+                            bind_stmts.push(IrStmt::SetLocal {
+                                local: field_loc,
+                                value: load_expr,
+                            });
+                            self.bind_var(bname.clone(), field_loc, fty);
+                        }
+                        _ => {
+                            cond_stmts.push(IrStmt::SetLocal {
+                                local: field_loc,
+                                value: load_expr,
+                            });
+                            if let Some(sub_cond) = self.lower_pattern_test(
+                                fpat,
+                                field_loc,
+                                &fty,
+                                cond_stmts,
+                                bind_stmts,
+                            ) {
+                                overall_cond = Some(match overall_cond {
+                                    None => sub_cond,
+                                    Some(prev) => IrExpr::BinOp {
+                                        op: IrBinOp::BitAnd,
+                                        lhs: Box::new(prev),
+                                        rhs: Box::new(sub_cond),
+                                    },
+                                });
+                            }
+                        }
+                    }
+                }
+                overall_cond
             }
         }
     }
@@ -3547,11 +4530,17 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         lhs: Box::new(IrExpr::LocalGet(next)),
                         rhs: Box::new(IrExpr::ConstI64(0)),
                     },
-                    then_body: vec![IrStmt::StoreI64 {
-                        ptr: IrExpr::LocalGet(r),
-                        offset: 8,
-                        value: IrExpr::ConstI64(0),
-                    }],
+                    then_body: vec![
+                        IrStmt::StoreI64 {
+                            ptr: IrExpr::LocalGet(r),
+                            offset: 8,
+                            value: IrExpr::ConstI64(0),
+                        },
+                        IrStmt::Expr(IrExpr::Builtin {
+                            op: BuiltinOp::Free,
+                            args: vec![IrExpr::LocalGet(r)],
+                        }),
+                    ],
                     else_body: vec![],
                 });
                 IrExpr::LocalGet(next)
@@ -4971,6 +5960,1730 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         IrExpr::LocalGet(dst)
     }
 
+    fn emit_value_to_str(&mut self, val: IrExpr, ty: &Ty, out: &mut Vec<IrStmt>) -> IrExpr {
+        match ty {
+            Ty::Str | Ty::Html => val,
+            Ty::I64 => self.emit_int_to_str(val, true, out),
+            Ty::U64 => self.emit_int_to_str(val, false, out),
+            Ty::F64 => IrExpr::Builtin {
+                op: BuiltinOp::F64ToStr,
+                args: vec![val],
+            },
+            Ty::Bool => {
+                let res = self.alloc_local("__b2s", IrType::I64);
+                let t_sid = self.lowerer.intern_str("true");
+                let f_sid = self.lowerer.intern_str("false");
+                out.push(IrStmt::If {
+                    cond: val,
+                    then_body: vec![IrStmt::SetLocal {
+                        local: res,
+                        value: IrExpr::StrConst(t_sid),
+                    }],
+                    else_body: vec![IrStmt::SetLocal {
+                        local: res,
+                        value: IrExpr::StrConst(f_sid),
+                    }],
+                });
+                IrExpr::LocalGet(res)
+            }
+            _ => self.emit_int_to_str(val, true, out),
+        }
+    }
+
+    fn get_or_create_trampoline(&mut self, name: &str, target_fid: FnId) -> i64 {
+        if let Some(&idx) = self.lowerer.trampolines.get(name) {
+            return idx;
+        }
+        let tid = self.lowerer.alloc_extra_fn_id();
+        let table_idx = self.lowerer.register_fn_table(tid);
+        self.lowerer.trampolines.insert(name.to_string(), table_idx);
+
+        let (param_tys, ret_ty) = self
+            .lowerer
+            .checked
+            .functions
+            .get(name)
+            .map(|sig| (sig.params.clone(), sig.ret.clone()))
+            .unwrap_or_else(|| (Vec::new(), Ty::I64));
+
+        let mut params = vec![IrLocal {
+            id: LocalId(0),
+            name: "__env".to_string(),
+            ty: IrType::I64,
+        }];
+        let mut call_args = Vec::with_capacity(param_tys.len());
+        for (i, (pname, pty)) in param_tys.iter().enumerate() {
+            let lid = LocalId((i + 1) as u32);
+            params.push(IrLocal {
+                id: lid,
+                name: pname.clone(),
+                ty: IrType::slot_type(pty),
+            });
+            call_args.push(IrExpr::LocalGet(lid));
+        }
+
+        let ir_ret = IrType::from_ty(&ret_ty);
+        let call = IrExpr::Call {
+            fn_id: target_fid,
+            args: call_args,
+            ret_ty: ir_ret,
+        };
+        let body = if ir_ret == IrType::Void {
+            vec![IrStmt::Expr(call), IrStmt::Return(None)]
+        } else {
+            vec![IrStmt::Return(Some(call))]
+        };
+        self.lowerer.extra_functions.push(IrFunction {
+            id: tid,
+            name: format!("__ia_tramp_{name}"),
+            exported: false,
+            params,
+            locals: Vec::new(),
+            ret_ty: ir_ret,
+            body,
+        });
+        table_idx
+    }
+
+    fn is_v2_builtin(&self, name: &str) -> bool {
+        matches!(
+            name,
+            "heap_live_allocs"
+                | "heap_live_bytes"
+                | "buf_free"
+                | "arena_free"
+                | "mem_free"
+                | "f64_to_str"
+                | "fs_read"
+                | "fs_write"
+                | "fs_exists"
+                | "fs_remove"
+                | "net_http_get"
+                | "env_get"
+                | "args_len"
+                | "args_get"
+                | "clock_ms"
+                | "list_map"
+                | "list_filter"
+                | "list_fold"
+                | "str_slice"
+                | "str_contains"
+                | "str_starts_with"
+                | "str_ends_with"
+                | "str_trim"
+                | "str_split"
+                | "str_replace"
+                | "str_index_of"
+                | "str_parse_i64"
+        )
+    }
+
+    fn emit_list_push_local(
+        &mut self,
+        list_loc: LocalId,
+        val: IrExpr,
+        elem_ty: &Ty,
+        out: &mut Vec<IrStmt>,
+    ) {
+        let v = self.alloc_local("__lp_v", IrType::slot_type(elem_ty));
+        let len = self.alloc_local("__lp_len", IrType::I64);
+        let cap = self.alloc_local("__lp_cap", IrType::I64);
+        let data = self.alloc_local("__lp_data", IrType::I64);
+        let new_cap = self.alloc_local("__lp_ncap", IrType::I64);
+        let new_data = self.alloc_local("__lp_ndata", IrType::I64);
+
+        out.push(IrStmt::SetLocal { local: v, value: val });
+        out.push(IrStmt::SetLocal {
+            local: len,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(list_loc)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: cap,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(8),
+                args: vec![IrExpr::LocalGet(list_loc)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: data,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(16),
+                args: vec![IrExpr::LocalGet(list_loc)],
+            },
+        });
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64SGe,
+                lhs: Box::new(IrExpr::LocalGet(len)),
+                rhs: Box::new(IrExpr::LocalGet(cap)),
+            },
+            then_body: vec![
+                IrStmt::SetLocal {
+                    local: new_cap,
+                    value: IrExpr::BinOp {
+                        op: IrBinOp::I64Mul,
+                        lhs: Box::new(IrExpr::LocalGet(cap)),
+                        rhs: Box::new(IrExpr::ConstI64(2)),
+                    },
+                },
+                IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SLt,
+                        lhs: Box::new(IrExpr::LocalGet(new_cap)),
+                        rhs: Box::new(IrExpr::ConstI64(4)),
+                    },
+                    then_body: vec![IrStmt::SetLocal {
+                        local: new_cap,
+                        value: IrExpr::ConstI64(4),
+                    }],
+                    else_body: vec![],
+                },
+                IrStmt::SetLocal {
+                    local: new_data,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::Alloc,
+                        args: vec![IrExpr::BinOp {
+                            op: IrBinOp::I64Mul,
+                            lhs: Box::new(IrExpr::LocalGet(new_cap)),
+                            rhs: Box::new(IrExpr::ConstI64(8)),
+                        }],
+                    },
+                },
+                IrStmt::MemCopy {
+                    dst: IrExpr::LocalGet(new_data),
+                    src: IrExpr::LocalGet(data),
+                    len: IrExpr::BinOp {
+                        op: IrBinOp::I64Mul,
+                        lhs: Box::new(IrExpr::LocalGet(len)),
+                        rhs: Box::new(IrExpr::ConstI64(8)),
+                    },
+                },
+                IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Ne,
+                        lhs: Box::new(IrExpr::LocalGet(data)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![IrStmt::Expr(IrExpr::Builtin {
+                        op: BuiltinOp::Free,
+                        args: vec![IrExpr::LocalGet(data)],
+                    })],
+                    else_body: vec![],
+                },
+                IrStmt::StoreI64 {
+                    ptr: IrExpr::LocalGet(list_loc),
+                    offset: 8,
+                    value: IrExpr::LocalGet(new_cap),
+                },
+                IrStmt::StoreI64 {
+                    ptr: IrExpr::LocalGet(list_loc),
+                    offset: 16,
+                    value: IrExpr::LocalGet(new_data),
+                },
+                IrStmt::SetLocal {
+                    local: data,
+                    value: IrExpr::LocalGet(new_data),
+                },
+            ],
+            else_body: vec![],
+        });
+        let slot_addr = IrExpr::BinOp {
+            op: IrBinOp::I64Add,
+            lhs: Box::new(IrExpr::LocalGet(data)),
+            rhs: Box::new(IrExpr::BinOp {
+                op: IrBinOp::I64Mul,
+                lhs: Box::new(IrExpr::LocalGet(len)),
+                rhs: Box::new(IrExpr::ConstI64(8)),
+            }),
+        };
+        if IrType::slot_type(elem_ty) == IrType::F64 {
+            out.push(IrStmt::StoreF64 {
+                ptr: slot_addr,
+                offset: 0,
+                value: IrExpr::LocalGet(v),
+            });
+        } else {
+            out.push(IrStmt::StoreI64 {
+                ptr: slot_addr,
+                offset: 0,
+                value: IrExpr::LocalGet(v),
+            });
+        }
+        out.push(IrStmt::StoreI64 {
+            ptr: IrExpr::LocalGet(list_loc),
+            offset: 0,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Add,
+                lhs: Box::new(IrExpr::LocalGet(len)),
+                rhs: Box::new(IrExpr::ConstI64(1)),
+            },
+        });
+    }
+
+    fn emit_str_slice_raw(
+        &mut self,
+        sp: LocalId,
+        start_expr: IrExpr,
+        end_expr: IrExpr,
+        out: &mut Vec<IrStmt>,
+    ) -> IrExpr {
+        let slen = self.alloc_local("__sl_len", IrType::I64);
+        let st = self.alloc_local("__sl_st", IrType::I64);
+        let en = self.alloc_local("__sl_en", IrType::I64);
+        let nlen = self.alloc_local("__sl_nl", IrType::I64);
+        let dst = self.alloc_local("__sl_dst", IrType::I64);
+        out.push(IrStmt::SetLocal {
+            local: slen,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(sp)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: st,
+            value: start_expr,
+        });
+        out.push(IrStmt::SetLocal {
+            local: en,
+            value: end_expr,
+        });
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64SLt,
+                lhs: Box::new(IrExpr::LocalGet(st)),
+                rhs: Box::new(IrExpr::ConstI64(0)),
+            },
+            then_body: vec![IrStmt::SetLocal {
+                local: st,
+                value: IrExpr::ConstI64(0),
+            }],
+            else_body: vec![],
+        });
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64SGt,
+                lhs: Box::new(IrExpr::LocalGet(st)),
+                rhs: Box::new(IrExpr::LocalGet(slen)),
+            },
+            then_body: vec![IrStmt::SetLocal {
+                local: st,
+                value: IrExpr::LocalGet(slen),
+            }],
+            else_body: vec![],
+        });
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64SLt,
+                lhs: Box::new(IrExpr::LocalGet(en)),
+                rhs: Box::new(IrExpr::LocalGet(st)),
+            },
+            then_body: vec![IrStmt::SetLocal {
+                local: en,
+                value: IrExpr::LocalGet(st),
+            }],
+            else_body: vec![],
+        });
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64SGt,
+                lhs: Box::new(IrExpr::LocalGet(en)),
+                rhs: Box::new(IrExpr::LocalGet(slen)),
+            },
+            then_body: vec![IrStmt::SetLocal {
+                local: en,
+                value: IrExpr::LocalGet(slen),
+            }],
+            else_body: vec![],
+        });
+        out.push(IrStmt::SetLocal {
+            local: nlen,
+            value: IrExpr::BinOp {
+                op: IrBinOp::I64Sub,
+                lhs: Box::new(IrExpr::LocalGet(en)),
+                rhs: Box::new(IrExpr::LocalGet(st)),
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: dst,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::Alloc,
+                args: vec![IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(nlen)),
+                    rhs: Box::new(IrExpr::ConstI64(8)),
+                }],
+            },
+        });
+        out.push(IrStmt::StoreI64 {
+            ptr: IrExpr::LocalGet(dst),
+            offset: 0,
+            value: IrExpr::LocalGet(nlen),
+        });
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64SGt,
+                lhs: Box::new(IrExpr::LocalGet(nlen)),
+                rhs: Box::new(IrExpr::ConstI64(0)),
+            },
+            then_body: vec![IrStmt::MemCopy {
+                dst: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(dst)),
+                    rhs: Box::new(IrExpr::ConstI64(8)),
+                },
+                src: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(sp)),
+                        rhs: Box::new(IrExpr::ConstI64(8)),
+                    }),
+                    rhs: Box::new(IrExpr::LocalGet(st)),
+                },
+                len: IrExpr::LocalGet(nlen),
+            }],
+            else_body: vec![],
+        });
+        IrExpr::LocalGet(dst)
+    }
+
+    fn emit_str_find_from(
+        &mut self,
+        hay: LocalId,
+        pat: LocalId,
+        start_expr: IrExpr,
+        out: &mut Vec<IrStmt>,
+    ) -> LocalId {
+        let hlen = self.alloc_local("__sf_hl", IrType::I64);
+        let plen = self.alloc_local("__sf_pl", IrType::I64);
+        let st = self.alloc_local("__sf_st", IrType::I64);
+        let limit = self.alloc_local("__sf_lim", IrType::I64);
+        let pos = self.alloc_local("__sf_pos", IrType::I64);
+        let j = self.alloc_local("__sf_j", IrType::I64);
+        let matched = self.alloc_local("__sf_ok", IrType::I64);
+        let res = self.alloc_local("__sf_res", IrType::I64);
+
+        out.push(IrStmt::SetLocal {
+            local: hlen,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(hay)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: plen,
+            value: IrExpr::Builtin {
+                op: BuiltinOp::LoadI64(0),
+                args: vec![IrExpr::LocalGet(pat)],
+            },
+        });
+        out.push(IrStmt::SetLocal {
+            local: st,
+            value: start_expr,
+        });
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64SLt,
+                lhs: Box::new(IrExpr::LocalGet(st)),
+                rhs: Box::new(IrExpr::ConstI64(0)),
+            },
+            then_body: vec![IrStmt::SetLocal {
+                local: st,
+                value: IrExpr::ConstI64(0),
+            }],
+            else_body: vec![],
+        });
+        out.push(IrStmt::SetLocal {
+            local: res,
+            value: IrExpr::ConstI64(-1),
+        });
+
+        let inner_loop = IrStmt::Loop(vec![
+            IrStmt::If {
+                cond: IrExpr::BinOp {
+                    op: IrBinOp::I64SGe,
+                    lhs: Box::new(IrExpr::LocalGet(j)),
+                    rhs: Box::new(IrExpr::LocalGet(plen)),
+                },
+                then_body: vec![IrStmt::Break],
+                else_body: vec![],
+            },
+            IrStmt::If {
+                cond: IrExpr::BinOp {
+                    op: IrBinOp::I64Ne,
+                    lhs: Box::new(IrExpr::Builtin {
+                        op: BuiltinOp::LoadU8,
+                        args: vec![IrExpr::BinOp {
+                            op: IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::LocalGet(hay)),
+                                rhs: Box::new(IrExpr::ConstI64(8)),
+                            }),
+                            rhs: Box::new(IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::LocalGet(pos)),
+                                rhs: Box::new(IrExpr::LocalGet(j)),
+                            }),
+                        }],
+                    }),
+                    rhs: Box::new(IrExpr::Builtin {
+                        op: BuiltinOp::LoadU8,
+                        args: vec![IrExpr::BinOp {
+                            op: IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::LocalGet(pat)),
+                                rhs: Box::new(IrExpr::ConstI64(8)),
+                            }),
+                            rhs: Box::new(IrExpr::LocalGet(j)),
+                        }],
+                    }),
+                },
+                then_body: vec![
+                    IrStmt::SetLocal {
+                        local: matched,
+                        value: IrExpr::ConstI64(0),
+                    },
+                    IrStmt::Break,
+                ],
+                else_body: vec![],
+            },
+            IrStmt::SetLocal {
+                local: j,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(j)),
+                    rhs: Box::new(IrExpr::ConstI64(1)),
+                },
+            },
+        ]);
+
+        let search_body = vec![
+            IrStmt::SetLocal {
+                local: limit,
+                value: IrExpr::BinOp {
+                    op: IrBinOp::I64Sub,
+                    lhs: Box::new(IrExpr::LocalGet(hlen)),
+                    rhs: Box::new(IrExpr::LocalGet(plen)),
+                },
+            },
+            IrStmt::SetLocal {
+                local: pos,
+                value: IrExpr::LocalGet(st),
+            },
+            IrStmt::Loop(vec![
+                IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SGt,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::LocalGet(limit)),
+                    },
+                    then_body: vec![IrStmt::Break],
+                    else_body: vec![],
+                },
+                IrStmt::SetLocal {
+                    local: j,
+                    value: IrExpr::ConstI64(0),
+                },
+                IrStmt::SetLocal {
+                    local: matched,
+                    value: IrExpr::ConstI64(1),
+                },
+                inner_loop,
+                IrStmt::If {
+                    cond: IrExpr::LocalGet(matched),
+                    then_body: vec![
+                        IrStmt::SetLocal {
+                            local: res,
+                            value: IrExpr::LocalGet(pos),
+                        },
+                        IrStmt::Break,
+                    ],
+                    else_body: vec![],
+                },
+                IrStmt::SetLocal {
+                    local: pos,
+                    value: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::ConstI64(1)),
+                    },
+                },
+            ]),
+        ];
+
+        out.push(IrStmt::If {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64Eq,
+                lhs: Box::new(IrExpr::LocalGet(plen)),
+                rhs: Box::new(IrExpr::ConstI64(0)),
+            },
+            then_body: vec![IrStmt::If {
+                cond: IrExpr::BinOp {
+                    op: IrBinOp::I64SLe,
+                    lhs: Box::new(IrExpr::LocalGet(st)),
+                    rhs: Box::new(IrExpr::LocalGet(hlen)),
+                },
+                then_body: vec![IrStmt::SetLocal {
+                    local: res,
+                    value: IrExpr::LocalGet(st),
+                }],
+                else_body: vec![],
+            }],
+            else_body: search_body,
+        });
+        res
+    }
+
+    fn lower_v2_builtin(
+        &mut self,
+        name: &str,
+        args: &[Expr],
+        ret_ty: &Ty,
+        out: &mut Vec<IrStmt>,
+    ) -> IrExpr {
+        match name {
+            "heap_live_allocs" => IrExpr::Builtin {
+                op: BuiltinOp::HeapLiveAllocs,
+                args: vec![],
+            },
+            "heap_live_bytes" => IrExpr::Builtin {
+                op: BuiltinOp::HeapLiveBytes,
+                args: vec![],
+            },
+            "buf_free" => {
+                let v = self.lower_expr(&args[0], out);
+                let loc = self.alloc_local("__bfree", IrType::I64);
+                out.push(IrStmt::SetLocal { local: loc, value: v });
+                self.emit_single_drop(loc, DropAction::FreeBuffer, out);
+                IrExpr::ConstI64(0)
+            }
+            "arena_free" => {
+                let v = self.lower_expr(&args[0], out);
+                let loc = self.alloc_local("__afree", IrType::I64);
+                out.push(IrStmt::SetLocal { local: loc, value: v });
+                self.emit_single_drop(loc, DropAction::FreeArena, out);
+                IrExpr::ConstI64(0)
+            }
+            "mem_free" => {
+                let ptr = self.lower_expr(&args[0], out);
+                out.push(IrStmt::Expr(IrExpr::Builtin {
+                    op: BuiltinOp::Free,
+                    args: vec![ptr],
+                }));
+                IrExpr::ConstI64(0)
+            }
+            "f64_to_str" => IrExpr::Builtin {
+                op: BuiltinOp::F64ToStr,
+                args: vec![self.lower_expr(&args[0], out)],
+            },
+            "fs_read" | "fs_write" | "fs_exists" | "fs_remove" | "net_http_get" | "env_get"
+            | "args_len" | "args_get" | "clock_ms" => {
+                let op = match name {
+                    "fs_read" => BuiltinOp::FsRead,
+                    "fs_write" => BuiltinOp::FsWrite,
+                    "fs_exists" => BuiltinOp::FsExists,
+                    "fs_remove" => BuiltinOp::FsRemove,
+                    "net_http_get" => BuiltinOp::NetHttpGet,
+                    "env_get" => BuiltinOp::EnvGet,
+                    "args_len" => BuiltinOp::ArgsLen,
+                    "args_get" => BuiltinOp::ArgsGet,
+                    _ => BuiltinOp::ClockMs,
+                };
+                let lowered: Vec<IrExpr> = args.iter().map(|a| self.lower_expr(a, out)).collect();
+                IrExpr::Builtin { op, args: lowered }
+            }
+            "list_map" => {
+                let elem_ty = match self.expr_ty(&args[0]) {
+                    Ty::List(e) => *e,
+                    _ => Ty::I64,
+                };
+                let out_elem_ty = match ret_ty {
+                    Ty::List(e) => e.as_ref().clone(),
+                    _ => Ty::I64,
+                };
+                let lv = self.lower_expr(&args[0], out);
+                let fv = self.lower_expr(&args[1], out);
+                let l = self.alloc_local("__lm_l", IrType::I64);
+                let fp = self.alloc_local("__lm_f", IrType::I64);
+                let len = self.alloc_local("__lm_len", IrType::I64);
+                let src_data = self.alloc_local("__lm_sdata", IrType::I64);
+                let cap = self.alloc_local("__lm_cap", IrType::I64);
+                let dst_hdr = self.alloc_local("__lm_dhdr", IrType::I64);
+                let dst_data = self.alloc_local("__lm_ddata", IrType::I64);
+                let idx = self.alloc_local("__lm_i", IrType::I64);
+
+                out.push(IrStmt::SetLocal { local: l, value: lv });
+                out.push(IrStmt::SetLocal { local: fp, value: fv });
+                out.push(IrStmt::SetLocal {
+                    local: len,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(l)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: src_data,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(16),
+                        args: vec![IrExpr::LocalGet(l)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: cap,
+                    value: IrExpr::LocalGet(len),
+                });
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SLt,
+                        lhs: Box::new(IrExpr::LocalGet(cap)),
+                        rhs: Box::new(IrExpr::ConstI64(4)),
+                    },
+                    then_body: vec![IrStmt::SetLocal {
+                        local: cap,
+                        value: IrExpr::ConstI64(4),
+                    }],
+                    else_body: vec![],
+                });
+                out.push(IrStmt::SetLocal {
+                    local: dst_hdr,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::Alloc,
+                        args: vec![IrExpr::ConstI64(24)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: dst_data,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::Alloc,
+                        args: vec![IrExpr::BinOp {
+                            op: IrBinOp::I64Mul,
+                            lhs: Box::new(IrExpr::LocalGet(cap)),
+                            rhs: Box::new(IrExpr::ConstI64(8)),
+                        }],
+                    },
+                });
+                out.push(IrStmt::StoreI64 {
+                    ptr: IrExpr::LocalGet(dst_hdr),
+                    offset: 0,
+                    value: IrExpr::LocalGet(len),
+                });
+                out.push(IrStmt::StoreI64 {
+                    ptr: IrExpr::LocalGet(dst_hdr),
+                    offset: 8,
+                    value: IrExpr::LocalGet(cap),
+                });
+                out.push(IrStmt::StoreI64 {
+                    ptr: IrExpr::LocalGet(dst_hdr),
+                    offset: 16,
+                    value: IrExpr::LocalGet(dst_data),
+                });
+                out.push(IrStmt::SetLocal {
+                    local: idx,
+                    value: IrExpr::ConstI64(0),
+                });
+
+                let load_op = if IrType::slot_type(&elem_ty) == IrType::F64 {
+                    BuiltinOp::LoadF64(0)
+                } else {
+                    BuiltinOp::LoadI64(0)
+                };
+                let src_slot = IrExpr::Builtin {
+                    op: load_op,
+                    args: vec![IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(src_data)),
+                        rhs: Box::new(IrExpr::BinOp {
+                            op: IrBinOp::I64Mul,
+                            lhs: Box::new(IrExpr::LocalGet(idx)),
+                            rhs: Box::new(IrExpr::ConstI64(8)),
+                        }),
+                    }],
+                };
+                let call_res = IrExpr::CallIndirect {
+                    fn_idx: Box::new(IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(fp)],
+                    }),
+                    args: vec![IrExpr::LocalGet(fp), src_slot],
+                    param_tys: vec![IrType::I64, IrType::slot_type(&elem_ty)],
+                    ret_ty: IrType::from_ty(&out_elem_ty),
+                };
+                let dst_slot_addr = IrExpr::BinOp {
+                    op: IrBinOp::I64Add,
+                    lhs: Box::new(IrExpr::LocalGet(dst_data)),
+                    rhs: Box::new(IrExpr::BinOp {
+                        op: IrBinOp::I64Mul,
+                        lhs: Box::new(IrExpr::LocalGet(idx)),
+                        rhs: Box::new(IrExpr::ConstI64(8)),
+                    }),
+                };
+                let store_stmt = if IrType::slot_type(&out_elem_ty) == IrType::F64 {
+                    IrStmt::StoreF64 {
+                        ptr: dst_slot_addr,
+                        offset: 0,
+                        value: call_res,
+                    }
+                } else {
+                    IrStmt::StoreI64 {
+                        ptr: dst_slot_addr,
+                        offset: 0,
+                        value: call_res,
+                    }
+                };
+                out.push(IrStmt::Loop(vec![
+                    IrStmt::If {
+                        cond: IrExpr::BinOp {
+                            op: IrBinOp::I64SGe,
+                            lhs: Box::new(IrExpr::LocalGet(idx)),
+                            rhs: Box::new(IrExpr::LocalGet(len)),
+                        },
+                        then_body: vec![IrStmt::Break],
+                        else_body: vec![],
+                    },
+                    store_stmt,
+                    IrStmt::SetLocal {
+                        local: idx,
+                        value: IrExpr::BinOp {
+                            op: IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::LocalGet(idx)),
+                            rhs: Box::new(IrExpr::ConstI64(1)),
+                        },
+                    },
+                ]));
+                IrExpr::LocalGet(dst_hdr)
+            }
+            "list_filter" => {
+                let elem_ty = match self.expr_ty(&args[0]) {
+                    Ty::List(e) => *e,
+                    _ => Ty::I64,
+                };
+                let lv = self.lower_expr(&args[0], out);
+                let fv = self.lower_expr(&args[1], out);
+                let l = self.alloc_local("__lf_l", IrType::I64);
+                let fp = self.alloc_local("__lf_f", IrType::I64);
+                let len = self.alloc_local("__lf_len", IrType::I64);
+                let src_data = self.alloc_local("__lf_sdata", IrType::I64);
+                let idx = self.alloc_local("__lf_i", IrType::I64);
+                let item = self.alloc_local("__lf_item", IrType::slot_type(&elem_ty));
+
+                out.push(IrStmt::SetLocal { local: l, value: lv });
+                out.push(IrStmt::SetLocal { local: fp, value: fv });
+                out.push(IrStmt::SetLocal {
+                    local: len,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(l)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: src_data,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(16),
+                        args: vec![IrExpr::LocalGet(l)],
+                    },
+                });
+                let dst_hdr = self.emit_list_alloc(0, 4, out);
+                out.push(IrStmt::SetLocal {
+                    local: idx,
+                    value: IrExpr::ConstI64(0),
+                });
+                let load_op = if IrType::slot_type(&elem_ty) == IrType::F64 {
+                    BuiltinOp::LoadF64(0)
+                } else {
+                    BuiltinOp::LoadI64(0)
+                };
+                let mut push_body = Vec::new();
+                self.emit_list_push_local(dst_hdr, IrExpr::LocalGet(item), &elem_ty, &mut push_body);
+                out.push(IrStmt::Loop(vec![
+                    IrStmt::If {
+                        cond: IrExpr::BinOp {
+                            op: IrBinOp::I64SGe,
+                            lhs: Box::new(IrExpr::LocalGet(idx)),
+                            rhs: Box::new(IrExpr::LocalGet(len)),
+                        },
+                        then_body: vec![IrStmt::Break],
+                        else_body: vec![],
+                    },
+                    IrStmt::SetLocal {
+                        local: item,
+                        value: IrExpr::Builtin {
+                            op: load_op,
+                            args: vec![IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::LocalGet(src_data)),
+                                rhs: Box::new(IrExpr::BinOp {
+                                    op: IrBinOp::I64Mul,
+                                    lhs: Box::new(IrExpr::LocalGet(idx)),
+                                    rhs: Box::new(IrExpr::ConstI64(8)),
+                                }),
+                            }],
+                        },
+                    },
+                    IrStmt::If {
+                        cond: IrExpr::CallIndirect {
+                            fn_idx: Box::new(IrExpr::Builtin {
+                                op: BuiltinOp::LoadI64(0),
+                                args: vec![IrExpr::LocalGet(fp)],
+                            }),
+                            args: vec![IrExpr::LocalGet(fp), IrExpr::LocalGet(item)],
+                            param_tys: vec![IrType::I64, IrType::slot_type(&elem_ty)],
+                            ret_ty: IrType::I64,
+                        },
+                        then_body: push_body,
+                        else_body: vec![],
+                    },
+                    IrStmt::SetLocal {
+                        local: idx,
+                        value: IrExpr::BinOp {
+                            op: IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::LocalGet(idx)),
+                            rhs: Box::new(IrExpr::ConstI64(1)),
+                        },
+                    },
+                ]));
+                IrExpr::LocalGet(dst_hdr)
+            }
+            "list_fold" => {
+                let elem_ty = match self.expr_ty(&args[0]) {
+                    Ty::List(e) => *e,
+                    _ => Ty::I64,
+                };
+                let acc_ty = self.expr_ty(&args[1]);
+                let lv = self.lower_expr(&args[0], out);
+                let init_v = self.lower_expr(&args[1], out);
+                let fv = self.lower_expr(&args[2], out);
+                let l = self.alloc_local("__lo_l", IrType::I64);
+                let acc = self.alloc_local("__lo_acc", IrType::slot_type(&acc_ty));
+                let fp = self.alloc_local("__lo_f", IrType::I64);
+                let len = self.alloc_local("__lo_len", IrType::I64);
+                let src_data = self.alloc_local("__lo_sdata", IrType::I64);
+                let idx = self.alloc_local("__lo_i", IrType::I64);
+
+                out.push(IrStmt::SetLocal { local: l, value: lv });
+                out.push(IrStmt::SetLocal {
+                    local: acc,
+                    value: init_v,
+                });
+                out.push(IrStmt::SetLocal { local: fp, value: fv });
+                out.push(IrStmt::SetLocal {
+                    local: len,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(l)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: src_data,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(16),
+                        args: vec![IrExpr::LocalGet(l)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: idx,
+                    value: IrExpr::ConstI64(0),
+                });
+                let load_op = if IrType::slot_type(&elem_ty) == IrType::F64 {
+                    BuiltinOp::LoadF64(0)
+                } else {
+                    BuiltinOp::LoadI64(0)
+                };
+                out.push(IrStmt::Loop(vec![
+                    IrStmt::If {
+                        cond: IrExpr::BinOp {
+                            op: IrBinOp::I64SGe,
+                            lhs: Box::new(IrExpr::LocalGet(idx)),
+                            rhs: Box::new(IrExpr::LocalGet(len)),
+                        },
+                        then_body: vec![IrStmt::Break],
+                        else_body: vec![],
+                    },
+                    IrStmt::SetLocal {
+                        local: acc,
+                        value: IrExpr::CallIndirect {
+                            fn_idx: Box::new(IrExpr::Builtin {
+                                op: BuiltinOp::LoadI64(0),
+                                args: vec![IrExpr::LocalGet(fp)],
+                            }),
+                            args: vec![
+                                IrExpr::LocalGet(fp),
+                                IrExpr::LocalGet(acc),
+                                IrExpr::Builtin {
+                                    op: load_op,
+                                    args: vec![IrExpr::BinOp {
+                                        op: IrBinOp::I64Add,
+                                        lhs: Box::new(IrExpr::LocalGet(src_data)),
+                                        rhs: Box::new(IrExpr::BinOp {
+                                            op: IrBinOp::I64Mul,
+                                            lhs: Box::new(IrExpr::LocalGet(idx)),
+                                            rhs: Box::new(IrExpr::ConstI64(8)),
+                                        }),
+                                    }],
+                                },
+                            ],
+                            param_tys: vec![
+                                IrType::I64,
+                                IrType::slot_type(&acc_ty),
+                                IrType::slot_type(&elem_ty),
+                            ],
+                            ret_ty: IrType::from_ty(&acc_ty),
+                        },
+                    },
+                    IrStmt::SetLocal {
+                        local: idx,
+                        value: IrExpr::BinOp {
+                            op: IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::LocalGet(idx)),
+                            rhs: Box::new(IrExpr::ConstI64(1)),
+                        },
+                    },
+                ]));
+                IrExpr::LocalGet(acc)
+            }
+            "str_slice" => {
+                let sv = self.lower_expr(&args[0], out);
+                let st = self.lower_expr(&args[1], out);
+                let en = self.lower_expr(&args[2], out);
+                let sp = self.alloc_local("__ssl_s", IrType::I64);
+                out.push(IrStmt::SetLocal { local: sp, value: sv });
+                self.emit_str_slice_raw(sp, st, en, out)
+            }
+            "str_contains" => {
+                let sv = self.lower_expr(&args[0], out);
+                let pv = self.lower_expr(&args[1], out);
+                let sp = self.alloc_local("__scn_s", IrType::I64);
+                let pp = self.alloc_local("__scn_p", IrType::I64);
+                out.push(IrStmt::SetLocal { local: sp, value: sv });
+                out.push(IrStmt::SetLocal { local: pp, value: pv });
+                let pos = self.emit_str_find_from(sp, pp, IrExpr::ConstI64(0), out);
+                IrExpr::BinOp {
+                    op: IrBinOp::I64SGe,
+                    lhs: Box::new(IrExpr::LocalGet(pos)),
+                    rhs: Box::new(IrExpr::ConstI64(0)),
+                }
+            }
+            "str_index_of" => {
+                let sv = self.lower_expr(&args[0], out);
+                let pv = self.lower_expr(&args[1], out);
+                let sp = self.alloc_local("__sio_s", IrType::I64);
+                let pp = self.alloc_local("__sio_p", IrType::I64);
+                let res = self.alloc_local("__sio_res", IrType::I64);
+                out.push(IrStmt::SetLocal { local: sp, value: sv });
+                out.push(IrStmt::SetLocal { local: pp, value: pv });
+                let pos = self.emit_str_find_from(sp, pp, IrExpr::ConstI64(0), out);
+                let mut some_b = Vec::new();
+                let some_v = self.alloc_tagged_1(0, &Ty::I64, IrExpr::LocalGet(pos), &mut some_b);
+                some_b.push(IrStmt::SetLocal {
+                    local: res,
+                    value: some_v,
+                });
+                let mut none_b = Vec::new();
+                let none_v = self.alloc_none(&mut none_b);
+                none_b.push(IrStmt::SetLocal {
+                    local: res,
+                    value: none_v,
+                });
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SGe,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: some_b,
+                    else_body: none_b,
+                });
+                IrExpr::LocalGet(res)
+            }
+            "str_starts_with" | "str_ends_with" => {
+                let is_end = name == "str_ends_with";
+                let sv = self.lower_expr(&args[0], out);
+                let pv = self.lower_expr(&args[1], out);
+                let sp = self.alloc_local("__spw_s", IrType::I64);
+                let pp = self.alloc_local("__spw_p", IrType::I64);
+                let slen = self.alloc_local("__spw_sl", IrType::I64);
+                let plen = self.alloc_local("__spw_pl", IrType::I64);
+                let off = self.alloc_local("__spw_off", IrType::I64);
+                let j = self.alloc_local("__spw_j", IrType::I64);
+                let ok = self.alloc_local("__spw_ok", IrType::I64);
+
+                out.push(IrStmt::SetLocal { local: sp, value: sv });
+                out.push(IrStmt::SetLocal { local: pp, value: pv });
+                out.push(IrStmt::SetLocal {
+                    local: slen,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(sp)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: plen,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(pp)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: ok,
+                    value: IrExpr::ConstI64(0),
+                });
+                let off_val = if is_end {
+                    IrExpr::BinOp {
+                        op: IrBinOp::I64Sub,
+                        lhs: Box::new(IrExpr::LocalGet(slen)),
+                        rhs: Box::new(IrExpr::LocalGet(plen)),
+                    }
+                } else {
+                    IrExpr::ConstI64(0)
+                };
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SGe,
+                        lhs: Box::new(IrExpr::LocalGet(slen)),
+                        rhs: Box::new(IrExpr::LocalGet(plen)),
+                    },
+                    then_body: vec![
+                        IrStmt::SetLocal {
+                            local: ok,
+                            value: IrExpr::ConstI64(1),
+                        },
+                        IrStmt::SetLocal {
+                            local: off,
+                            value: off_val,
+                        },
+                        IrStmt::SetLocal {
+                            local: j,
+                            value: IrExpr::ConstI64(0),
+                        },
+                        IrStmt::Loop(vec![
+                            IrStmt::If {
+                                cond: IrExpr::BinOp {
+                                    op: IrBinOp::I64SGe,
+                                    lhs: Box::new(IrExpr::LocalGet(j)),
+                                    rhs: Box::new(IrExpr::LocalGet(plen)),
+                                },
+                                then_body: vec![IrStmt::Break],
+                                else_body: vec![],
+                            },
+                            IrStmt::If {
+                                cond: IrExpr::BinOp {
+                                    op: IrBinOp::I64Ne,
+                                    lhs: Box::new(IrExpr::Builtin {
+                                        op: BuiltinOp::LoadU8,
+                                        args: vec![IrExpr::BinOp {
+                                            op: IrBinOp::I64Add,
+                                            lhs: Box::new(IrExpr::BinOp {
+                                                op: IrBinOp::I64Add,
+                                                lhs: Box::new(IrExpr::LocalGet(sp)),
+                                                rhs: Box::new(IrExpr::ConstI64(8)),
+                                            }),
+                                            rhs: Box::new(IrExpr::BinOp {
+                                                op: IrBinOp::I64Add,
+                                                lhs: Box::new(IrExpr::LocalGet(off)),
+                                                rhs: Box::new(IrExpr::LocalGet(j)),
+                                            }),
+                                        }],
+                                    }),
+                                    rhs: Box::new(IrExpr::Builtin {
+                                        op: BuiltinOp::LoadU8,
+                                        args: vec![IrExpr::BinOp {
+                                            op: IrBinOp::I64Add,
+                                            lhs: Box::new(IrExpr::BinOp {
+                                                op: IrBinOp::I64Add,
+                                                lhs: Box::new(IrExpr::LocalGet(pp)),
+                                                rhs: Box::new(IrExpr::ConstI64(8)),
+                                            }),
+                                            rhs: Box::new(IrExpr::LocalGet(j)),
+                                        }],
+                                    }),
+                                },
+                                then_body: vec![
+                                    IrStmt::SetLocal {
+                                        local: ok,
+                                        value: IrExpr::ConstI64(0),
+                                    },
+                                    IrStmt::Break,
+                                ],
+                                else_body: vec![],
+                            },
+                            IrStmt::SetLocal {
+                                local: j,
+                                value: IrExpr::BinOp {
+                                    op: IrBinOp::I64Add,
+                                    lhs: Box::new(IrExpr::LocalGet(j)),
+                                    rhs: Box::new(IrExpr::ConstI64(1)),
+                                },
+                            },
+                        ]),
+                    ],
+                    else_body: vec![],
+                });
+                IrExpr::LocalGet(ok)
+            }
+            "str_trim" => {
+                let sv = self.lower_expr(&args[0], out);
+                let sp = self.alloc_local("__tr_s", IrType::I64);
+                let slen = self.alloc_local("__tr_len", IrType::I64);
+                let st = self.alloc_local("__tr_st", IrType::I64);
+                let en = self.alloc_local("__tr_en", IrType::I64);
+                let ch = self.alloc_local("__tr_ch", IrType::I64);
+                out.push(IrStmt::SetLocal { local: sp, value: sv });
+                out.push(IrStmt::SetLocal {
+                    local: slen,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(sp)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: st,
+                    value: IrExpr::ConstI64(0),
+                });
+                out.push(IrStmt::SetLocal {
+                    local: en,
+                    value: IrExpr::LocalGet(slen),
+                });
+                let is_ws = |ch_loc: LocalId| -> IrExpr {
+                    let eq = |c: i64| {
+                        Box::new(IrExpr::BinOp {
+                            op: IrBinOp::I64Eq,
+                            lhs: Box::new(IrExpr::LocalGet(ch_loc)),
+                            rhs: Box::new(IrExpr::ConstI64(c)),
+                        })
+                    };
+                    IrExpr::BinOp {
+                        op: IrBinOp::BitOr,
+                        lhs: Box::new(IrExpr::BinOp {
+                            op: IrBinOp::BitOr,
+                            lhs: eq(32),
+                            rhs: eq(9),
+                        }),
+                        rhs: Box::new(IrExpr::BinOp {
+                            op: IrBinOp::BitOr,
+                            lhs: eq(10),
+                            rhs: eq(13),
+                        }),
+                    }
+                };
+                out.push(IrStmt::Loop(vec![
+                    IrStmt::If {
+                        cond: IrExpr::BinOp {
+                            op: IrBinOp::I64SGe,
+                            lhs: Box::new(IrExpr::LocalGet(st)),
+                            rhs: Box::new(IrExpr::LocalGet(en)),
+                        },
+                        then_body: vec![IrStmt::Break],
+                        else_body: vec![],
+                    },
+                    IrStmt::SetLocal {
+                        local: ch,
+                        value: IrExpr::Builtin {
+                            op: BuiltinOp::LoadU8,
+                            args: vec![IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::BinOp {
+                                    op: IrBinOp::I64Add,
+                                    lhs: Box::new(IrExpr::LocalGet(sp)),
+                                    rhs: Box::new(IrExpr::ConstI64(8)),
+                                }),
+                                rhs: Box::new(IrExpr::LocalGet(st)),
+                            }],
+                        },
+                    },
+                    IrStmt::If {
+                        cond: is_ws(ch),
+                        then_body: vec![IrStmt::SetLocal {
+                            local: st,
+                            value: IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::LocalGet(st)),
+                                rhs: Box::new(IrExpr::ConstI64(1)),
+                            },
+                        }],
+                        else_body: vec![IrStmt::Break],
+                    },
+                ]));
+                out.push(IrStmt::Loop(vec![
+                    IrStmt::If {
+                        cond: IrExpr::BinOp {
+                            op: IrBinOp::I64SLe,
+                            lhs: Box::new(IrExpr::LocalGet(en)),
+                            rhs: Box::new(IrExpr::LocalGet(st)),
+                        },
+                        then_body: vec![IrStmt::Break],
+                        else_body: vec![],
+                    },
+                    IrStmt::SetLocal {
+                        local: ch,
+                        value: IrExpr::Builtin {
+                            op: BuiltinOp::LoadU8,
+                            args: vec![IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::BinOp {
+                                    op: IrBinOp::I64Add,
+                                    lhs: Box::new(IrExpr::LocalGet(sp)),
+                                    rhs: Box::new(IrExpr::ConstI64(7)),
+                                }),
+                                rhs: Box::new(IrExpr::LocalGet(en)),
+                            }],
+                        },
+                    },
+                    IrStmt::If {
+                        cond: is_ws(ch),
+                        then_body: vec![IrStmt::SetLocal {
+                            local: en,
+                            value: IrExpr::BinOp {
+                                op: IrBinOp::I64Sub,
+                                lhs: Box::new(IrExpr::LocalGet(en)),
+                                rhs: Box::new(IrExpr::ConstI64(1)),
+                            },
+                        }],
+                        else_body: vec![IrStmt::Break],
+                    },
+                ]));
+                self.emit_str_slice_raw(sp, IrExpr::LocalGet(st), IrExpr::LocalGet(en), out)
+            }
+            "str_split" => {
+                let sv = self.lower_expr(&args[0], out);
+                let sepv = self.lower_expr(&args[1], out);
+                let sp = self.alloc_local("__ssp_s", IrType::I64);
+                let sepp = self.alloc_local("__ssp_sep", IrType::I64);
+                let slen = self.alloc_local("__ssp_sl", IrType::I64);
+                let seplen = self.alloc_local("__ssp_pl", IrType::I64);
+                let cur = self.alloc_local("__ssp_cur", IrType::I64);
+                out.push(IrStmt::SetLocal { local: sp, value: sv });
+                out.push(IrStmt::SetLocal {
+                    local: sepp,
+                    value: sepv,
+                });
+                out.push(IrStmt::SetLocal {
+                    local: slen,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(sp)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: seplen,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(sepp)],
+                    },
+                });
+                let list_loc = self.emit_list_alloc(0, 4, out);
+
+                let mut empty_sep_body = vec![IrStmt::SetLocal {
+                    local: cur,
+                    value: IrExpr::ConstI64(0),
+                }];
+                let mut byte_loop = Vec::new();
+                byte_loop.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SGe,
+                        lhs: Box::new(IrExpr::LocalGet(cur)),
+                        rhs: Box::new(IrExpr::LocalGet(slen)),
+                    },
+                    then_body: vec![IrStmt::Break],
+                    else_body: vec![],
+                });
+                let ch_slice = self.emit_str_slice_raw(
+                    sp,
+                    IrExpr::LocalGet(cur),
+                    IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(cur)),
+                        rhs: Box::new(IrExpr::ConstI64(1)),
+                    },
+                    &mut byte_loop,
+                );
+                self.emit_list_push_local(list_loc, ch_slice, &Ty::Str, &mut byte_loop);
+                byte_loop.push(IrStmt::SetLocal {
+                    local: cur,
+                    value: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(cur)),
+                        rhs: Box::new(IrExpr::ConstI64(1)),
+                    },
+                });
+                empty_sep_body.push(IrStmt::Loop(byte_loop));
+
+                let mut non_empty_sep_body = vec![IrStmt::SetLocal {
+                    local: cur,
+                    value: IrExpr::ConstI64(0),
+                }];
+                let mut split_loop = Vec::new();
+                let pos = self.emit_str_find_from(sp, sepp, IrExpr::LocalGet(cur), &mut split_loop);
+                let mut tail_b = Vec::new();
+                let tail = self.emit_str_slice_raw(
+                    sp,
+                    IrExpr::LocalGet(cur),
+                    IrExpr::LocalGet(slen),
+                    &mut tail_b,
+                );
+                self.emit_list_push_local(list_loc, tail, &Ty::Str, &mut tail_b);
+                tail_b.push(IrStmt::Break);
+
+                let mut hit_b = Vec::new();
+                let part = self.emit_str_slice_raw(
+                    sp,
+                    IrExpr::LocalGet(cur),
+                    IrExpr::LocalGet(pos),
+                    &mut hit_b,
+                );
+                self.emit_list_push_local(list_loc, part, &Ty::Str, &mut hit_b);
+                hit_b.push(IrStmt::SetLocal {
+                    local: cur,
+                    value: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::LocalGet(seplen)),
+                    },
+                });
+                split_loop.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SLt,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: tail_b,
+                    else_body: hit_b,
+                });
+                non_empty_sep_body.push(IrStmt::Loop(split_loop));
+
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Eq,
+                        lhs: Box::new(IrExpr::LocalGet(seplen)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: empty_sep_body,
+                    else_body: non_empty_sep_body,
+                });
+                IrExpr::LocalGet(list_loc)
+            }
+            "str_replace" => {
+                let sv = self.lower_expr(&args[0], out);
+                let fv = self.lower_expr(&args[1], out);
+                let tv = self.lower_expr(&args[2], out);
+                let sp = self.alloc_local("__srp_s", IrType::I64);
+                let fp = self.alloc_local("__srp_f", IrType::I64);
+                let tp = self.alloc_local("__srp_t", IrType::I64);
+                let slen = self.alloc_local("__srp_sl", IrType::I64);
+                let flen = self.alloc_local("__srp_fl", IrType::I64);
+                let cur = self.alloc_local("__srp_cur", IrType::I64);
+                let acc = self.alloc_local("__srp_acc", IrType::I64);
+
+                out.push(IrStmt::SetLocal { local: sp, value: sv });
+                out.push(IrStmt::SetLocal { local: fp, value: fv });
+                out.push(IrStmt::SetLocal { local: tp, value: tv });
+                out.push(IrStmt::SetLocal {
+                    local: slen,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(sp)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: flen,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(fp)],
+                    },
+                });
+
+                let empty_sid = self.lowerer.intern_str("");
+                let mut work_body = vec![
+                    IrStmt::SetLocal {
+                        local: acc,
+                        value: IrExpr::StrConst(empty_sid),
+                    },
+                    IrStmt::SetLocal {
+                        local: cur,
+                        value: IrExpr::ConstI64(0),
+                    },
+                ];
+                let mut rep_loop = Vec::new();
+                let pos = self.emit_str_find_from(sp, fp, IrExpr::LocalGet(cur), &mut rep_loop);
+
+                let mut tail_b = Vec::new();
+                let tail = self.emit_str_slice_raw(
+                    sp,
+                    IrExpr::LocalGet(cur),
+                    IrExpr::LocalGet(slen),
+                    &mut tail_b,
+                );
+                let cat_tail = self.emit_str_concat(IrExpr::LocalGet(acc), tail, &mut tail_b);
+                tail_b.push(IrStmt::SetLocal {
+                    local: acc,
+                    value: cat_tail,
+                });
+                tail_b.push(IrStmt::Break);
+
+                let mut hit_b = Vec::new();
+                let prefix = self.emit_str_slice_raw(
+                    sp,
+                    IrExpr::LocalGet(cur),
+                    IrExpr::LocalGet(pos),
+                    &mut hit_b,
+                );
+                let c1 = self.emit_str_concat(IrExpr::LocalGet(acc), prefix, &mut hit_b);
+                let c2 = self.emit_str_concat(c1, IrExpr::LocalGet(tp), &mut hit_b);
+                hit_b.push(IrStmt::SetLocal {
+                    local: acc,
+                    value: c2,
+                });
+                hit_b.push(IrStmt::SetLocal {
+                    local: cur,
+                    value: IrExpr::BinOp {
+                        op: IrBinOp::I64Add,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::LocalGet(flen)),
+                    },
+                });
+
+                rep_loop.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SLt,
+                        lhs: Box::new(IrExpr::LocalGet(pos)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: tail_b,
+                    else_body: hit_b,
+                });
+                work_body.push(IrStmt::Loop(rep_loop));
+
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Eq,
+                        lhs: Box::new(IrExpr::LocalGet(flen)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![IrStmt::SetLocal {
+                        local: acc,
+                        value: IrExpr::LocalGet(sp),
+                    }],
+                    else_body: work_body,
+                });
+                IrExpr::LocalGet(acc)
+            }
+            "str_parse_i64" => {
+                let sv = self.lower_expr(&args[0], out);
+                let sp = self.alloc_local("__spi_s", IrType::I64);
+                let slen = self.alloc_local("__spi_len", IrType::I64);
+                let idx = self.alloc_local("__spi_i", IrType::I64);
+                let neg = self.alloc_local("__spi_neg", IrType::I64);
+                let ok = self.alloc_local("__spi_ok", IrType::I64);
+                let acc = self.alloc_local("__spi_acc", IrType::I64);
+                let ch = self.alloc_local("__spi_ch", IrType::I64);
+                let res = self.alloc_local("__spi_res", IrType::I64);
+
+                out.push(IrStmt::SetLocal { local: sp, value: sv });
+                out.push(IrStmt::SetLocal {
+                    local: slen,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::LoadI64(0),
+                        args: vec![IrExpr::LocalGet(sp)],
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: ok,
+                    value: IrExpr::ConstI64(1),
+                });
+                out.push(IrStmt::SetLocal {
+                    local: idx,
+                    value: IrExpr::ConstI64(0),
+                });
+                out.push(IrStmt::SetLocal {
+                    local: neg,
+                    value: IrExpr::ConstI64(0),
+                });
+                out.push(IrStmt::SetLocal {
+                    local: acc,
+                    value: IrExpr::ConstI64(0),
+                });
+
+                let parse_body = vec![
+                    IrStmt::SetLocal {
+                        local: ch,
+                        value: IrExpr::Builtin {
+                            op: BuiltinOp::LoadU8,
+                            args: vec![IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::LocalGet(sp)),
+                                rhs: Box::new(IrExpr::ConstI64(8)),
+                            }],
+                        },
+                    },
+                    IrStmt::If {
+                        cond: IrExpr::BinOp {
+                            op: IrBinOp::I64Eq,
+                            lhs: Box::new(IrExpr::LocalGet(ch)),
+                            rhs: Box::new(IrExpr::ConstI64(45)),
+                        },
+                        then_body: vec![
+                            IrStmt::SetLocal {
+                                local: neg,
+                                value: IrExpr::ConstI64(1),
+                            },
+                            IrStmt::SetLocal {
+                                local: idx,
+                                value: IrExpr::ConstI64(1),
+                            },
+                        ],
+                        else_body: vec![IrStmt::If {
+                            cond: IrExpr::BinOp {
+                                op: IrBinOp::I64Eq,
+                                lhs: Box::new(IrExpr::LocalGet(ch)),
+                                rhs: Box::new(IrExpr::ConstI64(43)),
+                            },
+                            then_body: vec![IrStmt::SetLocal {
+                                local: idx,
+                                value: IrExpr::ConstI64(1),
+                            }],
+                            else_body: vec![],
+                        }],
+                    },
+                    IrStmt::If {
+                        cond: IrExpr::BinOp {
+                            op: IrBinOp::I64SGe,
+                            lhs: Box::new(IrExpr::LocalGet(idx)),
+                            rhs: Box::new(IrExpr::LocalGet(slen)),
+                        },
+                        then_body: vec![IrStmt::SetLocal {
+                            local: ok,
+                            value: IrExpr::ConstI64(0),
+                        }],
+                        else_body: vec![],
+                    },
+                    IrStmt::Loop(vec![
+                        IrStmt::If {
+                            cond: IrExpr::BinOp {
+                                op: IrBinOp::I64SGe,
+                                lhs: Box::new(IrExpr::LocalGet(idx)),
+                                rhs: Box::new(IrExpr::LocalGet(slen)),
+                            },
+                            then_body: vec![IrStmt::Break],
+                            else_body: vec![],
+                        },
+                        IrStmt::SetLocal {
+                            local: ch,
+                            value: IrExpr::Builtin {
+                                op: BuiltinOp::LoadU8,
+                                args: vec![IrExpr::BinOp {
+                                    op: IrBinOp::I64Add,
+                                    lhs: Box::new(IrExpr::BinOp {
+                                        op: IrBinOp::I64Add,
+                                        lhs: Box::new(IrExpr::LocalGet(sp)),
+                                        rhs: Box::new(IrExpr::ConstI64(8)),
+                                    }),
+                                    rhs: Box::new(IrExpr::LocalGet(idx)),
+                                }],
+                            },
+                        },
+                        IrStmt::If {
+                            cond: IrExpr::BinOp {
+                                op: IrBinOp::BitOr,
+                                lhs: Box::new(IrExpr::BinOp {
+                                    op: IrBinOp::I64SLt,
+                                    lhs: Box::new(IrExpr::LocalGet(ch)),
+                                    rhs: Box::new(IrExpr::ConstI64(48)),
+                                }),
+                                rhs: Box::new(IrExpr::BinOp {
+                                    op: IrBinOp::I64SGt,
+                                    lhs: Box::new(IrExpr::LocalGet(ch)),
+                                    rhs: Box::new(IrExpr::ConstI64(57)),
+                                }),
+                            },
+                            then_body: vec![
+                                IrStmt::SetLocal {
+                                    local: ok,
+                                    value: IrExpr::ConstI64(0),
+                                },
+                                IrStmt::Break,
+                            ],
+                            else_body: vec![],
+                        },
+                        IrStmt::SetLocal {
+                            local: acc,
+                            value: IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::BinOp {
+                                    op: IrBinOp::I64Mul,
+                                    lhs: Box::new(IrExpr::LocalGet(acc)),
+                                    rhs: Box::new(IrExpr::ConstI64(10)),
+                                }),
+                                rhs: Box::new(IrExpr::BinOp {
+                                    op: IrBinOp::I64Sub,
+                                    lhs: Box::new(IrExpr::LocalGet(ch)),
+                                    rhs: Box::new(IrExpr::ConstI64(48)),
+                                }),
+                            },
+                        },
+                        IrStmt::SetLocal {
+                            local: idx,
+                            value: IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::LocalGet(idx)),
+                                rhs: Box::new(IrExpr::ConstI64(1)),
+                            },
+                        },
+                    ]),
+                    IrStmt::If {
+                        cond: IrExpr::LocalGet(neg),
+                        then_body: vec![IrStmt::SetLocal {
+                            local: acc,
+                            value: IrExpr::BinOp {
+                                op: IrBinOp::I64Sub,
+                                lhs: Box::new(IrExpr::ConstI64(0)),
+                                rhs: Box::new(IrExpr::LocalGet(acc)),
+                            },
+                        }],
+                        else_body: vec![],
+                    },
+                ];
+
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SLe,
+                        lhs: Box::new(IrExpr::LocalGet(slen)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![IrStmt::SetLocal {
+                        local: ok,
+                        value: IrExpr::ConstI64(0),
+                    }],
+                    else_body: parse_body,
+                });
+
+                let mut ok_b = Vec::new();
+                let ok_v = self.alloc_tagged_1(0, &Ty::I64, IrExpr::LocalGet(acc), &mut ok_b);
+                ok_b.push(IrStmt::SetLocal {
+                    local: res,
+                    value: ok_v,
+                });
+                let err_sid = self.lowerer.intern_str("invalid integer");
+                let mut err_b = Vec::new();
+                let err_v =
+                    self.alloc_tagged_1(1, &Ty::Str, IrExpr::StrConst(err_sid), &mut err_b);
+                err_b.push(IrStmt::SetLocal {
+                    local: res,
+                    value: err_v,
+                });
+                out.push(IrStmt::If {
+                    cond: IrExpr::LocalGet(ok),
+                    then_body: ok_b,
+                    else_body: err_b,
+                });
+                IrExpr::LocalGet(res)
+            }
+            _ => IrExpr::ConstI64(0),
+        }
+    }
+
     fn struct_field_layout(&self, sname: &str, field: &str) -> Option<(i32, Ty)> {
         let def = self.lowerer.checked.structs.get(sname)?;
         def.fields
@@ -5005,4 +7718,194 @@ fn inject_before_continue(stmts: Vec<IrStmt>, inc: &IrStmt) -> Vec<IrStmt> {
         }
     }
     res
+}
+
+fn is_owned_buffer_init(expr: &Expr) -> bool {
+    matches!(
+        &expr.kind,
+        ExprKind::Call { callee, .. }
+            if matches!(&callee.kind, ExprKind::Ident(n) if n == "buf_new")
+    )
+}
+
+fn is_owned_arena_init(expr: &Expr) -> bool {
+    matches!(
+        &expr.kind,
+        ExprKind::Call { callee, .. }
+            if matches!(&callee.kind, ExprKind::Ident(n) if n == "arena_new")
+    )
+}
+
+fn is_owned_list_init(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::ListLit(_) => true,
+        ExprKind::Call { callee, .. } => matches!(
+            &callee.kind,
+            ExprKind::Ident(n)
+                if matches!(
+                    n.as_str(),
+                    "list_new" | "str_split" | "list_map" | "list_filter"
+                )
+        ),
+        _ => false,
+    }
+}
+
+fn is_owned_map_init(expr: &Expr) -> bool {
+    matches!(
+        &expr.kind,
+        ExprKind::Call { callee, .. }
+            if matches!(&callee.kind, ExprKind::Ident(n) if n == "map_new")
+    )
+}
+
+fn local_escapes_block(name: &str, block: &Block) -> bool {
+    block_escapes(name, block)
+}
+
+fn block_escapes(name: &str, block: &Block) -> bool {
+    for stmt in &block.stmts {
+        if stmt_escapes(name, stmt) {
+            return true;
+        }
+    }
+    if let Some(tail) = &block.tail_expr
+        && expr_escapes(name, tail)
+    {
+        return true;
+    }
+    false
+}
+
+fn stmt_escapes(name: &str, stmt: &Stmt) -> bool {
+    match &stmt.kind {
+        StmtKind::Let {
+            name: bind_name,
+            value,
+            ..
+        } => {
+            let _ = bind_name;
+            expr_escapes(name, value)
+        }
+        StmtKind::Assign { target, value } => {
+            if expr_escapes(name, value) {
+                return true;
+            }
+            match &target.kind {
+                ExprKind::Index { target: arr, index } => {
+                    !matches!(&arr.kind, ExprKind::Ident(n) if n == name) && expr_escapes(name, arr)
+                        || expr_escapes(name, index)
+                }
+                _ => expr_escapes(name, target),
+            }
+        }
+        StmtKind::Expr(e) | StmtKind::Assert { cond: e, .. } => expr_escapes(name, e),
+        StmtKind::Return(Some(e)) => expr_escapes(name, e),
+        StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
+        StmtKind::While { cond, body } => expr_escapes(name, cond) || block_escapes(name, body),
+        StmtKind::For { iter, body, .. } => {
+            let iter_esc = !matches!(&iter.kind, ExprKind::Ident(n) if n == name)
+                && expr_escapes(name, iter);
+            iter_esc || block_escapes(name, body)
+        }
+    }
+}
+
+fn is_borrowing_first_arg(fn_name: &str) -> bool {
+    matches!(
+        fn_name,
+        "buf_len"
+            | "buf_get_u8"
+            | "buf_set_u8"
+            | "buf_get_i64"
+            | "buf_set_i64"
+            | "arena_used"
+            | "arena_cap"
+            | "arena_reset"
+            | "list_len"
+            | "list_push"
+            | "list_pop"
+            | "list_get"
+            | "list_set"
+            | "list_map"
+            | "list_filter"
+            | "list_fold"
+            | "map_len"
+            | "map_set"
+            | "map_get"
+            | "map_has"
+            | "map_remove"
+    )
+}
+
+fn expr_escapes(name: &str, expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::IntLit(_)
+        | ExprKind::FloatLit(_)
+        | ExprKind::BoolLit(_)
+        | ExprKind::StrLit(_)
+        | ExprKind::UnitLit
+        | ExprKind::None => false,
+        ExprKind::Ident(n) => n == name,
+        ExprKind::FormatStr(parts) => parts.iter().any(|p| match p {
+            FormatPart::Literal(_) => false,
+            FormatPart::Expr(e) => expr_escapes(name, e),
+        }),
+        ExprKind::Binary { left, right, .. } | ExprKind::Range { start: left, end: right } => {
+            expr_escapes(name, left) || expr_escapes(name, right)
+        }
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Ok(operand)
+        | ExprKind::Err(operand)
+        | ExprKind::Some(operand)
+        | ExprKind::Try(operand)
+        | ExprKind::Field {
+            target: operand, ..
+        } => expr_escapes(name, operand),
+        ExprKind::Index { target, index } => {
+            let t_esc = !matches!(&target.kind, ExprKind::Ident(n) if n == name)
+                && expr_escapes(name, target);
+            t_esc || expr_escapes(name, index)
+        }
+        ExprKind::Call { callee, args, .. } => {
+            if let ExprKind::Ident(fn_name) = &callee.kind
+                && is_borrowing_first_arg(fn_name)
+            {
+                return args.iter().enumerate().any(|(idx, arg)| {
+                    if idx == 0 && matches!(&arg.kind, ExprKind::Ident(n) if n == name) {
+                        false
+                    } else {
+                        expr_escapes(name, arg)
+                    }
+                });
+            }
+            expr_escapes(name, callee) || args.iter().any(|a| expr_escapes(name, a))
+        }
+        ExprKind::Closure { body, .. } => expr_escapes(name, body),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_escapes(name, e)),
+        ExprKind::EnumLit { args, .. } | ExprKind::ListLit(args) => {
+            args.iter().any(|a| expr_escapes(name, a))
+        }
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            expr_escapes(name, cond)
+                || block_escapes(name, then_branch)
+                || else_branch
+                    .as_ref()
+                    .is_some_and(|e| expr_escapes(name, e))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            expr_escapes(name, scrutinee)
+                || arms.iter().any(|arm| {
+                    arm.guard
+                        .as_ref()
+                        .is_some_and(|g| expr_escapes(name, g))
+                        || expr_escapes(name, &arm.body)
+                })
+        }
+        ExprKind::Block(b) => block_escapes(name, b),
+    }
 }

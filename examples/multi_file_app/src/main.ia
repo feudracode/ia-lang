@@ -1,0 +1,13 @@
+use stats::{Summary, summarize, format_summary}
+
+pub fn main() [io] {
+    let s = summarize([10, 20, 30, 40])
+    println(format_summary(s))
+}
+
+test "multi-file summary works" {
+    let s = summarize([3, 7, 10])
+    assert s.count == 3
+    assert s.total == 20
+    assert format_summary(s) == "count=3, total=20"
+}

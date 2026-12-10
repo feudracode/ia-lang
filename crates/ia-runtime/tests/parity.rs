@@ -1130,3 +1130,468 @@ pub fn wrap_html(content: Html) -> Html [pure]
     );
     assert_eq!(score, 35);
 }
+
+#[test]
+fn parity_v2_generics_traits_methods_and_diagnostics() {
+    let out = eval_parity(
+        r#"
+trait Show {
+    fn show(self) -> str [pure]
+    fn bracketed(self) -> str [pure] {
+        f"<{self.show()}>"
+    }
+}
+
+struct Boxed<T> {
+    val: T,
+}
+
+enum Either<L, R> {
+    Left(L),
+    Right(R),
+}
+
+struct Counter {
+    n: i64,
+}
+
+impl Show for Counter {
+    fn show(self) -> str [pure] {
+        f"cnt={self.n}"
+    }
+}
+
+impl Counter {
+    fn add(self, delta: i64) -> Counter [pure] {
+        Counter { n: self.n + delta }
+    }
+}
+
+fn id<T>(x: T) -> T [pure] {
+    x
+}
+
+fn render<T: Show>(x: T) -> str [pure] {
+    x.bracketed()
+}
+
+fn unwrap_either<L, R>(e: Either<L, R>, fallback: R) -> R [pure] {
+    match e {
+        Either::Left(_) => fallback,
+        Either::Right(r) => r,
+    }
+}
+
+fn main() [io] {
+    let b = Boxed<str> { val: id::<str>("generic") }
+    let c = Counter { n: 10 }.add(5)
+    let e1: Either<i64, str> = Either<i64, str>::Right("yes")
+    let e2: Either<i64, str> = Either<i64, str>::Left(99)
+    println(b.val)
+    println(render(c))
+    println(unwrap_either::<i64, str>(e1, "no"))
+    println(unwrap_either::<i64, str>(e2, "fallback"))
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "generic\n<cnt=15>\nyes\nfallback\n");
+
+    // E0210: unsatisfied trait bound
+    let (_, _, bad_bound) = check_source(
+        r#"
+trait Show {
+    fn show(self) -> str [pure]
+}
+struct Plain { x: i64 }
+fn render<T: Show>(v: T) -> str [pure] {
+    v.show()
+}
+fn main() [io] {
+    println(render(Plain { x: 1 }))
+}
+"#,
+    );
+    assert!(
+        bad_bound.iter().any(|d| d.code == "E0210"),
+        "expected E0210, got {bad_bound:#?}"
+    );
+
+    // E0211: missing required trait method in impl
+    let (_, _, missing_method) = check_source(
+        r#"
+trait Show {
+    fn show(self) -> str [pure]
+}
+struct Item { x: i64 }
+impl Show for Item {
+}
+"#,
+    );
+    assert!(
+        missing_method.iter().any(|d| d.code == "E0211"),
+        "expected E0211, got {missing_method:#?}"
+    );
+}
+
+#[test]
+fn parity_v2_closures_higher_order_and_named_fn_values() {
+    let out = eval_parity(
+        r#"
+fn apply_twice(x: i64, f: fn(i64) -> i64 [pure]) -> i64 [pure] {
+    f(f(x))
+}
+
+fn triple(n: i64) -> i64 [pure] {
+    n * 3
+}
+
+fn main() [io] {
+    let offset = 10
+    let add_off = |x: i64| x + offset
+    println(apply_twice(5, add_off))
+    println(apply_twice(2, triple))
+
+    let xs = [1, 2, 3, 4, 5, 6]
+    let factor = 10
+    let evens = list_filter(xs, |n: i64| n % 2 == 0)
+    let scaled = list_map(evens, |n: i64| n * factor)
+    let sum = list_fold(scaled, 0, |acc: i64, v: i64| acc + v)
+    println(sum)
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "25\n18\n120\n");
+}
+
+#[test]
+fn parity_v2_fstrings_string_stdlib_and_match_guards_struct_patterns() {
+    let out = eval_parity(
+        r#"
+struct Point {
+    x: i64,
+    y: i64,
+}
+
+fn classify(p: Point) -> str [pure] {
+    match p {
+        Point { x: 0, y: 0 } => "origin",
+        Point { x: a, y: b } if a == b => f"diag:{a}",
+        Point { x: a, y: b } => f"({a},{b})",
+    }
+}
+
+fn main() [io] {
+    let s = "  hello,ia,v2  "
+    let t = str_trim(s)
+    println(t)
+    println(str_slice(t, 0, 5))
+    println(str_contains(t, "ia"))
+    println(str_starts_with(t, "hello"))
+    println(str_ends_with(t, "v2"))
+    println(str_replace("foo-bar-foo", "foo", "baz"))
+    match str_index_of(t, "ia") {
+        some(pos) => println(pos),
+        none => println(-1),
+    }
+    let parts = str_split(t, ",")
+    println(list_len(parts))
+    println(match str_parse_i64("-42") { ok(n) => n, err(_) => 0 })
+    println(match str_parse_i64("abc") { ok(_) => 1, err(_) => -999 })
+    println(f"pi={f64_to_str(3.5)} ok={true}")
+    println(classify(Point { x: 0, y: 0 }))
+    println(classify(Point { x: 7, y: 7 }))
+    println(classify(Point { x: 3, y: 8 }))
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    assert_eq!(
+        out.stdout,
+        "hello,ia,v2\nhello\ntrue\ntrue\ntrue\nbaz-bar-baz\n6\n3\n-42\n-999\npi=3.5 ok=true\norigin\ndiag:7\n(3,8)\n"
+    );
+}
+
+#[test]
+fn parity_v2_fs_and_io_clock_env_and_effect_diagnostics() {
+    let tmp = std::env::temp_dir().join(format!("ia_v2_fs_{}.txt", std::process::id()));
+    let path_str = tmp.to_string_lossy().replace('\\', "/");
+    let src = format!(
+        r#"
+fn main() [fs, io] {{
+    let p = "{path_str}"
+    let _ = fs_write(p, "hello-fs-v2")
+    println(fs_exists(p))
+    match fs_read(p) {{
+        ok(txt) => println(txt),
+        err(e) => println(e),
+    }}
+    let _ = fs_remove(p)
+    println(fs_exists(p))
+    println(clock_ms() > 1000000000000)
+    match env_get("PATH") {{
+        some(v) => println(str_len(v) > 0),
+        none => println(false),
+    }}
+}}
+"#
+    );
+    let out = eval_parity(&src);
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "true\nhello-fs-v2\nfalse\ntrue\ntrue\n");
+
+    // E0302 when calling fs_exists without [fs]
+    let (_, _, diags) = check_source(
+        r#"
+fn nope(p: str) -> bool [pure] {
+    fs_exists(p)
+}
+"#,
+    );
+    assert!(diags.iter().any(|d| d.code == "E0302"), "{diags:#?}");
+}
+
+#[test]
+fn parity_v2_net_http_get_against_local_tcp_server() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+    let port = listener.local_addr().unwrap().port();
+    let handle = std::thread::spawn(move || {
+        // Accept 2 connections: one for WASM, one for Cranelift Native
+        for _ in 0..2 {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let mut req_buf = [0u8; 512];
+                let _ = sock.read(&mut req_buf);
+                let _ = sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello-ia-v2",
+                );
+            }
+        }
+    });
+
+    let src = format!(
+        r#"
+fn main() [net, io] {{
+    match net_http_get("http://127.0.0.1:{port}/ping") {{
+        ok(body) => println(body),
+        err(e) => println(f"err:{{e}}"),
+    }}
+}}
+"#
+    );
+    let out = eval_parity(&src);
+    handle.join().unwrap();
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "hello-ia-v2\n");
+}
+
+#[test]
+fn parity_v2_extern_c_ffi_aot_and_unsafe_diagnostic() {
+    let src = r#"
+extern "C" fn sqrt(x: f64) -> f64 [unsafe]
+extern "C" fn labs(x: i64) -> i64 [unsafe]
+extern "C" fn strlen(s: u64) -> i64 [unsafe]
+
+fn c_str_len_demo() -> i64 [unsafe] {
+    let b = buf_new(4)
+    buf_set_u8(b, 0, 65)
+    buf_set_u8(b, 1, 66)
+    buf_set_u8(b, 2, 67)
+    buf_set_u8(b, 3, 0)
+    let len = strlen(buf_ptr(b))
+    buf_free(b)
+    len
+}
+
+fn main() [io, unsafe] {
+    println(f64_to_str(sqrt(81.0)))
+    println(labs(-12345))
+    println(c_str_len_demo())
+}
+"#;
+    let out = eval_parity(src);
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "9.0\n12345\n3\n");
+
+    // Also verify AOT native compilation + linking + execution of extern "C" FFI
+    let (prog, checked, diags) = check_source(src);
+    assert!(diags.is_empty(), "{diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+    let obj = ia_codegen_cranelift::compile_object(&ir).expect("compile_object extern C");
+    let exe_path = std::env::temp_dir().join(format!("ia_v2_ffi_aot_{}", std::process::id()));
+    let bin = ia_codegen_cranelift::link_native_executable(&obj, &exe_path).expect("link AOT ffi");
+    let run = std::process::Command::new(&bin).output().expect("run AOT ffi");
+    let _ = std::fs::remove_file(&bin);
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout), out.stdout);
+
+    // E0305: extern "C" fn declared without [unsafe]
+    let (_, _, bad_ffi) = check_source(
+        r#"
+extern "C" fn fabs(x: f64) -> f64 [pure]
+"#,
+    );
+    assert!(bad_ffi.iter().any(|d| d.code == "E0305"), "{bad_ffi:#?}");
+}
+
+#[test]
+fn parity_v2_memory_reclamation_drop_and_zero_leak_loop() {
+    let out = eval_parity(
+        r#"
+struct Token {
+    id: i64,
+}
+
+impl Drop for Token {
+    fn drop(self) [io] {
+        println(f"drop:{self.id}")
+    }
+}
+
+fn scope_test() [io] {
+    let a = Token { id: 1 }
+    let b = Token { id: 2 }
+    let moved = a
+    println(f"moved:{moved.id}")
+    println(f"stay:{b.id}")
+}
+
+fn leak_check() -> i64 [pure] {
+    let allocs0 = heap_live_allocs()
+    let bytes0 = heap_live_bytes()
+    for i in 0..2000 {
+        let b = buf_new(128)
+        buf_set_i64(b, 0, i)
+        let xs = [i, i + 1, i + 2]
+        let m: Map<i64, i64> = map_new()
+        map_set(m, 42, list_len(xs))
+        let ar = arena_new(64)
+        let _ = arena_cap(ar)
+    }
+    let da = heap_live_allocs() - allocs0
+    let db = heap_live_bytes() - bytes0
+    da * 100000 + db
+}
+
+fn rc_free_check() -> i64 [pure] {
+    let a0 = heap_live_allocs()
+    let r1 = rc_new(77)
+    let r2 = rc_clone(r1)
+    let _ = rc_drop(r2)
+    let _ = rc_drop(r1)
+    heap_live_allocs() - a0
+}
+
+fn main() [io] {
+    scope_test()
+    println(f"loop_delta={leak_check()}")
+    println(f"rc_delta={rc_free_check()}")
+}
+"#,
+    );
+    assert!(out.trap.is_none());
+    // `moved` (id=1) is registered after `b` (id=2), so LIFO drops `1` then `2`, and original `a` is moved so NOT dropped twice!
+    assert_eq!(
+        out.stdout,
+        "moved:1\nstay:2\ndrop:1\ndrop:2\nloop_delta=0\nrc_delta=0\n"
+    );
+}
+
+#[test]
+fn v2_ir_optimizer_folds_constants_and_eliminates_dead_functions() {
+    let src = r#"
+fn unused_dead_helper(n: i64) -> i64 [pure] {
+    n * 999
+}
+
+pub fn folded() -> i64 [pure] {
+    let x = 2 + 3 * 4
+    if true {
+        x + 1
+    } else {
+        9999
+    }
+}
+
+fn main() [io] {
+    println(folded())
+}
+"#;
+    let (prog, checked, diags) = check_source(src);
+    assert!(diags.is_empty(), "{diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+
+    assert!(
+        !ir.functions.iter().any(|f| f.name == "unused_dead_helper"),
+        "dead private helper should be eliminated by IR DCE"
+    );
+    let ir_text = format!("{ir}");
+    assert!(
+        ir_text.contains("ConstI64(14)"),
+        "expected `2 + 3 * 4` constant-folded to `ConstI64(14)` in IR:\n{ir_text}"
+    );
+    assert!(
+        !ir_text.contains("9999"),
+        "dead `else` branch constant 9999 should be eliminated in IR:\n{ir_text}"
+    );
+
+    let out = run_parity(&ir, "main").unwrap();
+    assert_eq!(out.stdout, "15\n");
+}
+
+#[test]
+fn parity_v2_examples_systems_v2_and_multi_file_app() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+
+    // 1. examples/systems_v2.ia tests, main(), and fuzzer
+    let v2_src = std::fs::read_to_string(root.join("examples/systems_v2.ia")).unwrap();
+    let (prog, checked, diags) = check_source(&v2_src);
+    assert!(diags.is_empty(), "systems_v2 diags: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+
+    let main_out = run_parity(&ir, "main").expect("systems_v2 main parity");
+    assert!(main_out.trap.is_none());
+    assert!(main_out.stdout.contains("leak_delta=0"), "{}", main_out.stdout);
+
+    let test_entries: Vec<String> = ir.tests.iter().map(|t| t.export_name.clone()).collect();
+    let test_outcomes = ia_runtime::run_parity_batch(&ir, &test_entries).unwrap();
+    for (entry, out) in test_entries.iter().zip(test_outcomes.iter()) {
+        assert!(out.trap.is_none(), "test `{entry}` trapped: {out:?}");
+    }
+
+    let frep = ia_runtime::fuzz::fuzz_contracts(
+        &prog,
+        &checked,
+        &ir,
+        &ia_runtime::fuzz::FuzzConfig {
+            cases_per_fn: 32,
+            seed: 2026,
+            target: ia_runtime::fuzz::FuzzTarget::Both,
+        },
+    )
+    .expect("systems_v2 fuzz");
+    assert!(frep.ok, "systems_v2 fuzz failed: {frep:#?}");
+    assert!(frep.functions_fuzzed >= 1);
+
+    // 2. examples/multi_file_app project loading & parity
+    let loaded = ia_project::load_from_path(&root.join("examples/multi_file_app"))
+        .expect("load multi_file_app");
+    let m_diags = loaded.diagnostics.clone();
+    assert!(m_diags.is_empty(), "multi_file_app parse diags: {m_diags:#?}");
+    let m_checked = ia_typeck::check(&loaded.program, &loaded.entry_source, &loaded.entry_file);
+    assert!(m_checked.diagnostics.is_empty(), "{:#?}", m_checked.diagnostics);
+    let m_ir = ia_ir::lower(&loaded.program, &m_checked);
+    let m_out = run_parity(&m_ir, "main").expect("multi_file_app main parity");
+    assert!(m_out.trap.is_none());
+    assert_eq!(m_out.stdout, "count=4, total=100\n");
+
+    let m_tests: Vec<String> = m_ir.tests.iter().map(|t| t.export_name.clone()).collect();
+    let m_test_outcomes = ia_runtime::run_parity_batch(&m_ir, &m_tests).unwrap();
+    assert_eq!(m_tests.len(), 1);
+    assert!(m_test_outcomes[0].trap.is_none());
+}
+

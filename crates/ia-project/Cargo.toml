@@ -1,0 +1,10 @@
+[package]
+name = "ia-project"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ia-ast.workspace = true
+ia-diagnostics.workspace = true
+ia-parser.workspace = true

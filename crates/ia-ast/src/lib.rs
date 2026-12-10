@@ -20,6 +20,9 @@ pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
     TypeAlias(TypeAlias),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
+    ExternFn(Box<ExternFnDecl>),
     Use(UseDecl),
     Test(TestDecl),
 }
@@ -58,7 +61,7 @@ impl fmt::Display for Effect {
 /// A normalized set of effects on a function signature.
 ///
 /// An empty non-pure set is normalized to `[pure]`; any side-effect removes `pure`.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct EffectSet {
     pub effects: BTreeSet<Effect>,
 }
@@ -152,6 +155,7 @@ pub struct FnDecl {
     pub is_pub: bool,
     pub name: String,
     pub type_params: Vec<String>,
+    pub type_param_bounds: Vec<(String, Vec<String>)>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub effects: EffectSet,
@@ -160,6 +164,52 @@ pub struct FnDecl {
     pub body: Block,
     pub span: Span,
     pub sig_span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraitMethod {
+    pub name: String,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub effects: EffectSet,
+    pub effects_explicit: bool,
+    pub contracts: Vec<Contract>,
+    pub default_body: Option<Block>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TraitDecl {
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub name: String,
+    pub type_params: Vec<String>,
+    pub methods: Vec<TraitMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ImplDecl {
+    pub type_params: Vec<String>,
+    pub type_param_bounds: Vec<(String, Vec<String>)>,
+    pub trait_name: Option<String>,
+    pub target_type: TypeExpr,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExternFnDecl {
+    pub attrs: Vec<Attr>,
+    pub is_pub: bool,
+    pub abi: String,
+    pub name: String,
+    pub link_name: String,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub effects: EffectSet,
+    pub effects_explicit: bool,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +225,7 @@ pub struct StructDecl {
     pub is_pub: bool,
     pub name: String,
     pub type_params: Vec<String>,
+    pub type_param_bounds: Vec<(String, Vec<String>)>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -192,6 +243,7 @@ pub struct EnumDecl {
     pub is_pub: bool,
     pub name: String,
     pub type_params: Vec<String>,
+    pub type_param_bounds: Vec<(String, Vec<String>)>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
 }
@@ -228,7 +280,15 @@ pub struct TypeExpr {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum TypeExprKind {
     Named(String),
-    Generic { name: String, args: Vec<TypeExpr> },
+    Generic {
+        name: String,
+        args: Vec<TypeExpr>,
+    },
+    Fn {
+        params: Vec<TypeExpr>,
+        ret: Box<TypeExpr>,
+        effects: EffectSet,
+    },
     Unit,
 }
 
@@ -342,6 +402,7 @@ impl fmt::Display for UnaryOp {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MatchArm {
     pub pattern: Pattern,
+    pub guard: Option<Expr>,
     pub body: Expr,
     pub span: Span,
 }
@@ -368,6 +429,16 @@ pub enum PatternKind {
         variant: String,
         args: Vec<Pattern>,
     },
+    Struct {
+        name: String,
+        fields: Vec<(String, Pattern)>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum FormatPart {
+    Literal(String),
+    Expr(Expr),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -382,6 +453,7 @@ pub enum ExprKind {
     FloatLit(f64),
     BoolLit(bool),
     StrLit(String),
+    FormatStr(Vec<FormatPart>),
     UnitLit,
     Ident(String),
     Binary {
@@ -395,7 +467,13 @@ pub enum ExprKind {
     },
     Call {
         callee: Box<Expr>,
+        type_args: Vec<TypeExpr>,
         args: Vec<Expr>,
+    },
+    Closure {
+        params: Vec<(String, Option<TypeExpr>)>,
+        ret: Option<TypeExpr>,
+        body: Box<Expr>,
     },
     Field {
         target: Box<Expr>,
@@ -407,10 +485,12 @@ pub enum ExprKind {
     },
     StructLit {
         name: String,
+        type_args: Vec<TypeExpr>,
         fields: Vec<(String, Expr)>,
     },
     EnumLit {
         enum_name: String,
+        type_args: Vec<TypeExpr>,
         variant: String,
         args: Vec<Expr>,
     },

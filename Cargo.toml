@@ -13,6 +13,7 @@ members = [
     "crates/ia-runtime",
     "crates/ia-cli",
     "crates/ia-playground-wasm",
+    "crates/ia-project",
 ]
 
 [workspace.package]
@@ -31,6 +32,7 @@ ia-ir = { path = "crates/ia-ir" }
 ia-codegen-wasm = { path = "crates/ia-codegen-wasm" }
 ia-codegen-cranelift = { path = "crates/ia-codegen-cranelift" }
 ia-runtime = { path = "crates/ia-runtime" }
+ia-project = { path = "crates/ia-project" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

@@ -127,6 +127,15 @@
       "char_reduction_pct": 70.4
     },
     {
+      "file": "examples/systems_v2.ia",
+      "full_tokens": 1180,
+      "surface_tokens": 222,
+      "token_reduction_pct": 81.2,
+      "full_chars": 3803,
+      "surface_chars": 692,
+      "char_reduction_pct": 81.8
+    },
+    {
       "file": "examples/transfer.ia",
       "full_tokens": 463,
       "surface_tokens": 136,

@@ -46,13 +46,36 @@
       ]
     },
     "strings": {
-      "name": "string.quoted.double.ia",
-      "begin": "\"",
-      "end": "\"",
       "patterns": [
         {
-          "name": "constant.character.escape.ia",
-          "match": "\\\\[nrt\\\\\"0]"
+          "name": "string.interpolated.ia",
+          "begin": "f\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.ia",
+              "match": "\\\\[nrt\\\\\"0]|\\{\\{|\\}\\}"
+            },
+            {
+              "name": "meta.embedded.expression.ia",
+              "begin": "\\{",
+              "end": "\\}",
+              "patterns": [
+                { "include": "$self" }
+              ]
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.double.ia",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [
+            {
+              "name": "constant.character.escape.ia",
+              "match": "\\\\[nrt\\\\\"0]"
+            }
+          ]
         }
       ]
     },
@@ -97,7 +120,11 @@
         },
         {
           "name": "keyword.declaration.ia",
-          "match": "\\b(fn|let|mut|type|struct|enum|pub|use|test)\\b"
+          "match": "\\b(fn|let|mut|type|struct|enum|trait|impl|extern|pub|use|test)\\b"
+        },
+        {
+          "name": "variable.language.self.ia",
+          "match": "\\b(self|Self)\\b"
         },
         {
           "name": "support.function.constructor.ia",
@@ -137,11 +164,15 @@
         },
         {
           "name": "support.function.builtin.pure.ia",
-          "match": "\\b(abs|min|max|str_len|str_concat|str_eq|i64_to_str|u64_to_str|bool_to_str|list_new|list_push|list_pop|list_len|list_get|list_set|map_new|map_set|map_get|map_has|map_len|map_remove|rc_new|rc_clone|rc_get|rc_count|rc_drop|arena_new|arena_alloc|arena_used|arena_cap|arena_reset|buf_new|buf_len|buf_get_u8|buf_set_u8|buf_get_i64|buf_set_i64|el|text|div|span|h1|p|btn|on_click|attr|html_to_str)\\b"
+          "match": "\\b(abs|min|max|str_len|str_concat|str_eq|str_slice|str_contains|str_starts_with|str_ends_with|str_trim|str_split|str_replace|str_index_of|str_parse_i64|i64_to_str|u64_to_str|f64_to_str|bool_to_str|list_new|list_push|list_pop|list_len|list_get|list_set|list_map|list_filter|list_fold|map_new|map_set|map_get|map_has|map_len|map_remove|rc_new|rc_clone|rc_get|rc_count|rc_drop|arena_new|arena_alloc|arena_used|arena_cap|arena_reset|arena_free|buf_new|buf_len|buf_get_u8|buf_set_u8|buf_get_i64|buf_set_i64|buf_free|heap_live_allocs|heap_live_bytes|el|text|div|span|h1|p|btn|on_click|attr|html_to_str)\\b"
+        },
+        {
+          "name": "support.function.builtin.side.ia",
+          "match": "\\b(fs_read|fs_write|fs_exists|fs_remove|net_http_get|env_get|args_len|args_get|clock_ms)\\b"
         },
         {
           "name": "support.function.builtin.unsafe.ia",
-          "match": "\\b(buf_ptr|ptr_offset|ptr_read_u8|ptr_write_u8|ptr_read_i64|ptr_write_i64|mem_copy)\\b"
+          "match": "\\b(buf_ptr|ptr_offset|ptr_read_u8|ptr_write_u8|ptr_read_i64|ptr_write_i64|mem_copy|mem_free)\\b"
         }
       ]
     },

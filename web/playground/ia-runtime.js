@@ -118,8 +118,100 @@ export async function instantiateIaWasm(wasmBytes) {
           trap = "runtime trap";
         }
       },
+      f64_to_str(v) {
+        if (!instanceRef) return 0n;
+        const s = formatF64Canonical(v);
+        const bytes = textEncoder.encode(s);
+        const alloc = instanceRef.exports.__ia_alloc;
+        if (typeof alloc !== "function") return 0n;
+        const ptr = alloc(BigInt(8 + bytes.length));
+        const view = new DataView(instanceRef.exports.memory.buffer);
+        view.setBigInt64(Number(ptr), BigInt(bytes.length), true);
+        new Uint8Array(instanceRef.exports.memory.buffer).set(bytes, Number(ptr) + 8);
+        return ptr;
+      },
+      clock_ms() {
+        return BigInt(Date.now());
+      },
+      args_len() {
+        return 0n;
+      },
+      args_get() {
+        return writeSandboxNone(instanceRef);
+      },
+      env_get() {
+        return writeSandboxNone(instanceRef);
+      },
+      fs_exists() {
+        return 0n;
+      },
+      fs_read() {
+        return writeSandboxErr(instanceRef, "filesystem unavailable in browser sandbox");
+      },
+      fs_write() {
+        return writeSandboxErr(instanceRef, "filesystem unavailable in browser sandbox");
+      },
+      fs_remove() {
+        return writeSandboxErr(instanceRef, "filesystem unavailable in browser sandbox");
+      },
+      net_http_get() {
+        return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
+      },
+    },
+    c_extern: {
+      sqrt(x) { return Math.sqrt(x); },
+      sin(x) { return Math.sin(x); },
+      cos(x) { return Math.cos(x); },
+      floor(x) { return Math.floor(x); },
+      ceil(x) { return Math.ceil(x); },
+      fabs(x) { return Math.abs(x); },
+      pow(a, b) { return Math.pow(a, b); },
+      labs(x) { const v = BigInt(x); return v < 0n ? -v : v; },
+      strlen(ptr) {
+        if (!instanceRef || !ptr) return 0n;
+        const mem = new Uint8Array(instanceRef.exports.memory.buffer);
+        let i = Number(ptr);
+        let len = 0n;
+        while (i < mem.length && mem[i] !== 0) {
+          i++;
+          len++;
+        }
+        return len;
+      },
+      memcmp(a, b, n) {
+        if (!instanceRef || n <= 0n || a === b) return 0n;
+        const mem = new Uint8Array(instanceRef.exports.memory.buffer);
+        const ua = Number(a), ub = Number(b), un = Number(n);
+        for (let i = 0; i < un; i++) {
+          const da = mem[ua + i] || 0;
+          const db = mem[ub + i] || 0;
+          if (da !== db) return da < db ? -1n : 1n;
+        }
+        return 0n;
+      },
     },
   };
+
+  function writeSandboxNone(inst) {
+    if (!inst || typeof inst.exports.__ia_alloc !== "function") return 0n;
+    const ptr = inst.exports.__ia_alloc(8n);
+    new DataView(inst.exports.memory.buffer).setBigInt64(Number(ptr), 1n, true);
+    return ptr;
+  }
+
+  function writeSandboxErr(inst, msg) {
+    if (!inst || typeof inst.exports.__ia_alloc !== "function") return 0n;
+    const bytes = textEncoder.encode(msg);
+    const sptr = inst.exports.__ia_alloc(BigInt(8 + bytes.length));
+    const view = new DataView(inst.exports.memory.buffer);
+    view.setBigInt64(Number(sptr), BigInt(bytes.length), true);
+    new Uint8Array(inst.exports.memory.buffer).set(bytes, Number(sptr) + 8);
+    const rptr = inst.exports.__ia_alloc(16n);
+    const view2 = new DataView(inst.exports.memory.buffer);
+    view2.setBigInt64(Number(rptr), 1n, true);
+    view2.setBigInt64(Number(rptr) + 8, sptr, true);
+    return rptr;
+  }
 
   const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
   instanceRef = instance;

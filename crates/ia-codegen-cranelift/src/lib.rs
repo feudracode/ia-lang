@@ -16,6 +16,10 @@ use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use ia_ir::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Result of running a function via native Cranelift JIT.
 #[derive(Debug, Clone)]
@@ -28,7 +32,9 @@ pub struct NativeRunResult {
 struct JitCtx {
     stdout: String,
     trap: Option<String>,
-    allocations: Vec<Box<[u8]>>,
+    allocations: HashMap<i64, Box<[u8]>>,
+    live_allocs: i64,
+    live_bytes: i64,
 }
 
 impl JitCtx {
@@ -36,7 +42,9 @@ impl JitCtx {
         Self {
             stdout: String::new(),
             trap: None,
-            allocations: Vec::new(),
+            allocations: HashMap::new(),
+            live_allocs: 0,
+            live_bytes: 0,
         }
     }
 }
@@ -88,8 +96,263 @@ extern "C" fn rt_alloc(size: i64) -> i64 {
     let bytes = ((size.max(8) as usize) + 7) & !7;
     let mut buf = vec![0u8; bytes].into_boxed_slice();
     let ptr = buf.as_mut_ptr() as i64;
-    JIT_CTX.with(|c| c.borrow_mut().allocations.push(buf));
+    JIT_CTX.with(|c| {
+        let mut ctx = c.borrow_mut();
+        ctx.live_allocs += 1;
+        ctx.live_bytes += bytes as i64;
+        ctx.allocations.insert(ptr, buf);
+    });
     ptr
+}
+
+extern "C" fn rt_free(ptr: i64) {
+    if ptr == 0 {
+        return;
+    }
+    JIT_CTX.with(|c| {
+        let mut ctx = c.borrow_mut();
+        if let Some(buf) = ctx.allocations.remove(&ptr) {
+            ctx.live_allocs -= 1;
+            ctx.live_bytes -= buf.len() as i64;
+        }
+    });
+}
+
+extern "C" fn rt_live_allocs() -> i64 {
+    JIT_CTX.with(|c| c.borrow().live_allocs)
+}
+
+extern "C" fn rt_live_bytes() -> i64 {
+    JIT_CTX.with(|c| c.borrow().live_bytes)
+}
+
+fn alloc_ia_str(s: &str) -> i64 {
+    let b = s.as_bytes();
+    let ptr = rt_alloc((8 + b.len()) as i64);
+    unsafe {
+        let raw = ptr as *mut u8;
+        std::ptr::copy_nonoverlapping(&(b.len() as i64).to_le_bytes()[0], raw, 8);
+        if !b.is_empty() {
+            std::ptr::copy_nonoverlapping(b.as_ptr(), raw.add(8), b.len());
+        }
+    }
+    ptr
+}
+
+fn alloc_ia_tagged_1(tag: i64, val: i64) -> i64 {
+    let ptr = rt_alloc(16);
+    unsafe {
+        let raw = ptr as *mut u8;
+        std::ptr::copy_nonoverlapping(&tag.to_le_bytes()[0], raw, 8);
+        std::ptr::copy_nonoverlapping(&val.to_le_bytes()[0], raw.add(8), 8);
+    }
+    ptr
+}
+
+fn alloc_ia_none() -> i64 {
+    let ptr = rt_alloc(8);
+    unsafe {
+        std::ptr::copy_nonoverlapping(&1i64.to_le_bytes()[0], ptr as *mut u8, 8);
+    }
+    ptr
+}
+
+/// Minimal dependency-free HTTP/1.1 GET client shared by Cranelift JIT and Wasmtime runtime.
+pub fn http_get_simple(url: &str) -> Result<String, String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| "net_http_get supports `http://` URLs only".to_string())?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let connect_target = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let timeout = Duration::from_secs(5);
+    let addr = connect_target
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS resolution failed: {e}"))?
+        .next()
+        .ok_or_else(|| "no socket address found".to_string())?;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("HTTP connect failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("HTTP write failed: {e}"))?;
+    let mut buf = Vec::new();
+    stream
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("HTTP read failed: {e}"))?;
+    let raw = String::from_utf8_lossy(&buf);
+    if let Some(pos) = raw.find("\r\n\r\n") {
+        Ok(raw[pos + 4..].to_string())
+    } else if let Some(pos) = raw.find("\n\n") {
+        Ok(raw[pos + 2..].to_string())
+    } else {
+        Ok(raw.into_owned())
+    }
+}
+
+extern "C" fn rt_f64_to_str(v: f64) -> i64 {
+    alloc_ia_str(&format_f64_canonical(v))
+}
+
+extern "C" fn rt_fs_read(path_ptr: i64) -> i64 {
+    let path = unsafe { read_ia_str(path_ptr) };
+    match std::fs::read_to_string(&path) {
+        Ok(s) => alloc_ia_tagged_1(0, alloc_ia_str(&s)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e.to_string())),
+    }
+}
+
+extern "C" fn rt_fs_write(path_ptr: i64, content_ptr: i64) -> i64 {
+    let path = unsafe { read_ia_str(path_ptr) };
+    let content = unsafe { read_ia_str(content_ptr) };
+    match std::fs::write(&path, content.as_bytes()) {
+        Ok(()) => alloc_ia_tagged_1(0, 0),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e.to_string())),
+    }
+}
+
+extern "C" fn rt_fs_exists(path_ptr: i64) -> i64 {
+    let path = unsafe { read_ia_str(path_ptr) };
+    i64::from(std::path::Path::new(&path).exists())
+}
+
+extern "C" fn rt_fs_remove(path_ptr: i64) -> i64 {
+    let path = unsafe { read_ia_str(path_ptr) };
+    match std::fs::remove_file(&path) {
+        Ok(()) => alloc_ia_tagged_1(0, 0),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e.to_string())),
+    }
+}
+
+extern "C" fn rt_net_http_get(url_ptr: i64) -> i64 {
+    let url = unsafe { read_ia_str(url_ptr) };
+    match http_get_simple(&url) {
+        Ok(body) => alloc_ia_tagged_1(0, alloc_ia_str(&body)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_env_get(name_ptr: i64) -> i64 {
+    let name = unsafe { read_ia_str(name_ptr) };
+    match std::env::var(&name) {
+        Ok(val) => alloc_ia_tagged_1(0, alloc_ia_str(&val)),
+        Err(_) => alloc_ia_none(),
+    }
+}
+
+extern "C" fn rt_args_len() -> i64 {
+    std::env::args().count() as i64
+}
+
+extern "C" fn rt_args_get(idx: i64) -> i64 {
+    if idx < 0 {
+        return alloc_ia_none();
+    }
+    match std::env::args().nth(idx as usize) {
+        Some(a) => alloc_ia_tagged_1(0, alloc_ia_str(&a)),
+        None => alloc_ia_none(),
+    }
+}
+
+extern "C" fn rt_clock_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+extern "C" fn rt_c_sqrt(v: f64) -> f64 {
+    v.sqrt()
+}
+extern "C" fn rt_c_sin(v: f64) -> f64 {
+    v.sin()
+}
+extern "C" fn rt_c_cos(v: f64) -> f64 {
+    v.cos()
+}
+extern "C" fn rt_c_floor(v: f64) -> f64 {
+    v.floor()
+}
+extern "C" fn rt_c_ceil(v: f64) -> f64 {
+    v.ceil()
+}
+extern "C" fn rt_c_fabs(v: f64) -> f64 {
+    v.abs()
+}
+extern "C" fn rt_c_pow(a: f64, b: f64) -> f64 {
+    a.powf(b)
+}
+extern "C" fn rt_c_labs(v: i64) -> i64 {
+    v.wrapping_abs()
+}
+extern "C" fn rt_c_strlen(p: i64) -> i64 {
+    if p == 0 {
+        return 0;
+    }
+    let mut len = 0usize;
+    let raw = p as *const u8;
+    while unsafe { *raw.add(len) } != 0 {
+        len += 1;
+    }
+    len as i64
+}
+extern "C" fn rt_c_memcmp(a: i64, b: i64, n: i64) -> i64 {
+    if n <= 0 || a == b || a == 0 || b == 0 {
+        return 0;
+    }
+    let sa = unsafe { std::slice::from_raw_parts(a as *const u8, n as usize) };
+    let sb = unsafe { std::slice::from_raw_parts(b as *const u8, n as usize) };
+    match sa.cmp(sb) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+fn register_jit_symbols(jit_builder: &mut JITBuilder) {
+    jit_builder.symbol("ia_rt_print_i64", rt_print_i64 as *const u8);
+    jit_builder.symbol("ia_rt_print_u64", rt_print_u64 as *const u8);
+    jit_builder.symbol("ia_rt_print_f64", rt_print_f64 as *const u8);
+    jit_builder.symbol("ia_rt_print_bool", rt_print_bool as *const u8);
+    jit_builder.symbol("ia_rt_print_str", rt_print_str as *const u8);
+    jit_builder.symbol("ia_rt_print_newline", rt_print_newline as *const u8);
+    jit_builder.symbol("ia_rt_alloc", rt_alloc as *const u8);
+    jit_builder.symbol("ia_rt_free", rt_free as *const u8);
+    jit_builder.symbol("ia_rt_live_allocs", rt_live_allocs as *const u8);
+    jit_builder.symbol("ia_rt_live_bytes", rt_live_bytes as *const u8);
+    jit_builder.symbol("ia_rt_str_eq", rt_str_eq as *const u8);
+    jit_builder.symbol("ia_rt_trap", rt_trap as *const u8);
+    jit_builder.symbol("ia_rt_is_trapped", rt_is_trapped as *const u8);
+    jit_builder.symbol("ia_rt_memcpy", rt_memcpy as *const u8);
+    jit_builder.symbol("ia_rt_f64_to_str", rt_f64_to_str as *const u8);
+    jit_builder.symbol("ia_rt_fs_read", rt_fs_read as *const u8);
+    jit_builder.symbol("ia_rt_fs_write", rt_fs_write as *const u8);
+    jit_builder.symbol("ia_rt_fs_exists", rt_fs_exists as *const u8);
+    jit_builder.symbol("ia_rt_fs_remove", rt_fs_remove as *const u8);
+    jit_builder.symbol("ia_rt_net_http_get", rt_net_http_get as *const u8);
+    jit_builder.symbol("ia_rt_env_get", rt_env_get as *const u8);
+    jit_builder.symbol("ia_rt_args_len", rt_args_len as *const u8);
+    jit_builder.symbol("ia_rt_args_get", rt_args_get as *const u8);
+    jit_builder.symbol("ia_rt_clock_ms", rt_clock_ms as *const u8);
+    jit_builder.symbol("sqrt", rt_c_sqrt as *const u8);
+    jit_builder.symbol("sin", rt_c_sin as *const u8);
+    jit_builder.symbol("cos", rt_c_cos as *const u8);
+    jit_builder.symbol("floor", rt_c_floor as *const u8);
+    jit_builder.symbol("ceil", rt_c_ceil as *const u8);
+    jit_builder.symbol("fabs", rt_c_fabs as *const u8);
+    jit_builder.symbol("pow", rt_c_pow as *const u8);
+    jit_builder.symbol("labs", rt_c_labs as *const u8);
+    jit_builder.symbol("strlen", rt_c_strlen as *const u8);
+    jit_builder.symbol("memcmp", rt_c_memcmp as *const u8);
 }
 
 extern "C" fn rt_str_eq(a: i64, b: i64) -> i64 {
@@ -164,17 +427,7 @@ pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult
         .map_err(|e| e.to_string())?;
 
     let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    jit_builder.symbol("ia_rt_print_i64", rt_print_i64 as *const u8);
-    jit_builder.symbol("ia_rt_print_u64", rt_print_u64 as *const u8);
-    jit_builder.symbol("ia_rt_print_f64", rt_print_f64 as *const u8);
-    jit_builder.symbol("ia_rt_print_bool", rt_print_bool as *const u8);
-    jit_builder.symbol("ia_rt_print_str", rt_print_str as *const u8);
-    jit_builder.symbol("ia_rt_print_newline", rt_print_newline as *const u8);
-    jit_builder.symbol("ia_rt_alloc", rt_alloc as *const u8);
-    jit_builder.symbol("ia_rt_str_eq", rt_str_eq as *const u8);
-    jit_builder.symbol("ia_rt_trap", rt_trap as *const u8);
-    jit_builder.symbol("ia_rt_is_trapped", rt_is_trapped as *const u8);
-    jit_builder.symbol("ia_rt_memcpy", rt_memcpy as *const u8);
+    register_jit_symbols(&mut jit_builder);
 
     let mut module = JITModule::new(jit_builder);
     let fn_ids = compile_into_module(&mut module, ir_module, true)?;
@@ -213,6 +466,8 @@ pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult
             trap: ctx.trap.take(),
         };
         ctx.allocations.clear();
+        ctx.live_allocs = 0;
+        ctx.live_bytes = 0;
         res
     });
 
@@ -241,17 +496,7 @@ pub fn run_jit_batch(
         .map_err(|e| e.to_string())?;
 
     let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    jit_builder.symbol("ia_rt_print_i64", rt_print_i64 as *const u8);
-    jit_builder.symbol("ia_rt_print_u64", rt_print_u64 as *const u8);
-    jit_builder.symbol("ia_rt_print_f64", rt_print_f64 as *const u8);
-    jit_builder.symbol("ia_rt_print_bool", rt_print_bool as *const u8);
-    jit_builder.symbol("ia_rt_print_str", rt_print_str as *const u8);
-    jit_builder.symbol("ia_rt_print_newline", rt_print_newline as *const u8);
-    jit_builder.symbol("ia_rt_alloc", rt_alloc as *const u8);
-    jit_builder.symbol("ia_rt_str_eq", rt_str_eq as *const u8);
-    jit_builder.symbol("ia_rt_trap", rt_trap as *const u8);
-    jit_builder.symbol("ia_rt_is_trapped", rt_is_trapped as *const u8);
-    jit_builder.symbol("ia_rt_memcpy", rt_memcpy as *const u8);
+    register_jit_symbols(&mut jit_builder);
 
     let mut module = JITModule::new(jit_builder);
     let fn_ids = compile_into_module(&mut module, ir_module, true)?;
@@ -289,6 +534,8 @@ pub fn run_jit_batch(
                 trap: ctx.trap.take(),
             };
             ctx.allocations.clear();
+            ctx.live_allocs = 0;
+            ctx.live_bytes = 0;
             out
         });
         results.push(res);
@@ -328,15 +575,65 @@ pub fn compile_object(ir_module: &IrModule) -> Result<Vec<u8>, String> {
 /// Minimal C runtime shim source linked with Cranelift `.o` files to produce
 /// a standalone native executable (`ia build --target native`).
 pub const NATIVE_RUNTIME_SHIM_C: &str = r#"
+#define _CRT_SECURE_NO_WARNINGS
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <fcntl.h>
+#include <io.h>
+#pragma comment(lib, "ws2_32.lib")
+#else
+#include <sys/time.h>
+#include <sys/socket.h>
+#include <netdb.h>
+#include <unistd.h>
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#ifdef _WIN32
-#include <fcntl.h>
-#include <io.h>
-#endif
+
+typedef struct {
+    void* ptr;
+    int64_t size;
+    uint8_t state; /* 0 = empty, 1 = used, 2 = tombstone */
+} IaAllocSlot;
+
+static IaAllocSlot* g_alloc_tbl = NULL;
+static size_t g_alloc_cap = 0;
+static size_t g_alloc_used = 0;
+static int64_t g_live_allocs = 0;
+static int64_t g_live_bytes = 0;
+static int g_argc = 0;
+static char** g_argv = NULL;
+
+static size_t ia_hash_ptr(void* p) {
+    uintptr_t x = (uintptr_t)p;
+    x = (x ^ (x >> 30)) * (uintptr_t)0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * (uintptr_t)0x94d049bb133111ebULL;
+    return (size_t)(x ^ (x >> 31));
+}
+
+static void ia_alloc_rehash(size_t new_cap) {
+    IaAllocSlot* old = g_alloc_tbl;
+    size_t old_cap = g_alloc_cap;
+    g_alloc_tbl = (IaAllocSlot*)calloc(new_cap, sizeof(IaAllocSlot));
+    if (!g_alloc_tbl) { fprintf(stderr, "ia: out of memory\n"); exit(1); }
+    g_alloc_cap = new_cap;
+    g_alloc_used = 0;
+    for (size_t i = 0; i < old_cap; i++) {
+        if (old[i].state == 1) {
+            size_t idx = ia_hash_ptr(old[i].ptr) & (new_cap - 1);
+            while (g_alloc_tbl[idx].state == 1) idx = (idx + 1) & (new_cap - 1);
+            g_alloc_tbl[idx] = old[i];
+            g_alloc_used++;
+        }
+    }
+    free(old);
+}
 
 void ia_rt_print_i64(int64_t v) { printf("%lld", (long long)v); }
 void ia_rt_print_u64(int64_t v) { printf("%llu", (unsigned long long)(uint64_t)v); }
@@ -352,12 +649,231 @@ void ia_rt_print_str(int64_t ptr) {
     fwrite(raw + 8, 1, (size_t)len, stdout);
 }
 void ia_rt_print_newline(void) { putchar('\n'); }
+
 int64_t ia_rt_alloc(int64_t size) {
     size_t n = (size < 8) ? 8 : (size_t)((size + 7) & ~7);
     void* p = calloc(1, n);
     if (!p) { fprintf(stderr, "ia: out of memory\n"); exit(1); }
+    if ((g_alloc_used + 1) * 2 >= g_alloc_cap) {
+        ia_alloc_rehash(g_alloc_cap ? g_alloc_cap * 2 : 1024);
+    }
+    size_t idx = ia_hash_ptr(p) & (g_alloc_cap - 1);
+    while (g_alloc_tbl[idx].state == 1) idx = (idx + 1) & (g_alloc_cap - 1);
+    g_alloc_tbl[idx].ptr = p;
+    g_alloc_tbl[idx].size = (int64_t)n;
+    g_alloc_tbl[idx].state = 1;
+    g_alloc_used++;
+    g_live_allocs++;
+    g_live_bytes += (int64_t)n;
     return (int64_t)(uintptr_t)p;
 }
+
+void ia_rt_free(int64_t ptr) {
+    if (!ptr || !g_alloc_tbl || !g_alloc_cap) return;
+    void* p = (void*)(uintptr_t)ptr;
+    size_t idx = ia_hash_ptr(p) & (g_alloc_cap - 1);
+    for (size_t probe = 0; probe < g_alloc_cap; probe++) {
+        uint8_t st = g_alloc_tbl[idx].state;
+        if (st == 0) return;
+        if (st == 1 && g_alloc_tbl[idx].ptr == p) {
+            g_live_allocs--;
+            g_live_bytes -= g_alloc_tbl[idx].size;
+            g_alloc_tbl[idx].state = 2;
+            g_alloc_tbl[idx].ptr = NULL;
+            free(p);
+            return;
+        }
+        idx = (idx + 1) & (g_alloc_cap - 1);
+    }
+}
+
+int64_t ia_rt_live_allocs(void) { return g_live_allocs; }
+int64_t ia_rt_live_bytes(void) { return g_live_bytes; }
+
+static int64_t ia_alloc_str_bytes(const char* s, size_t len) {
+    int64_t ptr = ia_rt_alloc((int64_t)(8 + len));
+    uint8_t* raw = (uint8_t*)(uintptr_t)ptr;
+    int64_t ilen = (int64_t)len;
+    memcpy(raw, &ilen, 8);
+    if (len > 0) memcpy(raw + 8, s, len);
+    return ptr;
+}
+static int64_t ia_alloc_cstr(const char* s) { return ia_alloc_str_bytes(s, strlen(s)); }
+static int64_t ia_alloc_tagged_1(int64_t tag, int64_t val) {
+    int64_t ptr = ia_rt_alloc(16);
+    int64_t* p = (int64_t*)(uintptr_t)ptr;
+    p[0] = tag; p[1] = val;
+    return ptr;
+}
+static int64_t ia_alloc_none(void) {
+    int64_t ptr = ia_rt_alloc(8);
+    *(int64_t*)(uintptr_t)ptr = 1;
+    return ptr;
+}
+static char* ia_str_to_cstr(int64_t ptr) {
+    if (!ptr) { char* z = (char*)calloc(1, 1); return z; }
+    const uint8_t* raw = (const uint8_t*)(uintptr_t)ptr;
+    int64_t len = *(const int64_t*)raw;
+    char* s = (char*)malloc((size_t)len + 1);
+    if (len > 0) memcpy(s, raw + 8, (size_t)len);
+    s[len] = '\0';
+    return s;
+}
+
+int64_t ia_rt_f64_to_str(double v) {
+    char buf[64];
+    if (isfinite(v) && floor(v) == v) snprintf(buf, sizeof(buf), "%.1f", v);
+    else snprintf(buf, sizeof(buf), "%g", v);
+    return ia_alloc_cstr(buf);
+}
+
+int64_t ia_rt_fs_read(int64_t path_ptr) {
+    char* path = ia_str_to_cstr(path_ptr);
+    FILE* f = fopen(path, "rb");
+    free(path);
+    if (!f) return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to open file"));
+    fseek(f, 0, SEEK_END);
+    long sz = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    size_t len = sz > 0 ? (size_t)sz : 0;
+    int64_t sp = ia_rt_alloc((int64_t)(8 + len));
+    uint8_t* raw = (uint8_t*)(uintptr_t)sp;
+    int64_t ilen = (int64_t)len;
+    memcpy(raw, &ilen, 8);
+    if (len > 0) { size_t n = fread(raw + 8, 1, len, f); (void)n; }
+    fclose(f);
+    return ia_alloc_tagged_1(0, sp);
+}
+
+int64_t ia_rt_fs_write(int64_t path_ptr, int64_t content_ptr) {
+    char* path = ia_str_to_cstr(path_ptr);
+    FILE* f = fopen(path, "wb");
+    free(path);
+    if (!f) return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to write file"));
+    if (content_ptr) {
+        const uint8_t* raw = (const uint8_t*)(uintptr_t)content_ptr;
+        int64_t len = *(const int64_t*)raw;
+        if (len > 0) fwrite(raw + 8, 1, (size_t)len, f);
+    }
+    fclose(f);
+    return ia_alloc_tagged_1(0, 0);
+}
+
+int64_t ia_rt_fs_exists(int64_t path_ptr) {
+    char* path = ia_str_to_cstr(path_ptr);
+    FILE* f = fopen(path, "rb");
+    free(path);
+    if (f) { fclose(f); return 1; }
+    return 0;
+}
+
+int64_t ia_rt_fs_remove(int64_t path_ptr) {
+    char* path = ia_str_to_cstr(path_ptr);
+    int rc = remove(path);
+    free(path);
+    if (rc == 0) return ia_alloc_tagged_1(0, 0);
+    return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to remove file"));
+}
+
+int64_t ia_rt_net_http_get(int64_t url_ptr) {
+    char* url = ia_str_to_cstr(url_ptr);
+    if (strncmp(url, "http://", 7) != 0) {
+        free(url);
+        return ia_alloc_tagged_1(1, ia_alloc_cstr("only http:// supported"));
+    }
+    char* rest = url + 7;
+    char* slash = strchr(rest, '/');
+    const char* path = slash ? slash : "/";
+    size_t hp_len = slash ? (size_t)(slash - rest) : strlen(rest);
+    char host[256]; char port[32];
+    const char* colon = (const char*)memchr(rest, ':', hp_len);
+    if (colon) {
+        size_t hl = (size_t)(colon - rest);
+        size_t pl = hp_len - hl - 1;
+        if (hl >= sizeof(host) || pl >= sizeof(port)) { free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("host too long")); }
+        memcpy(host, rest, hl); host[hl] = '\0';
+        memcpy(port, colon + 1, pl); port[pl] = '\0';
+    } else {
+        if (hp_len >= sizeof(host)) { free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("host too long")); }
+        memcpy(host, rest, hp_len); host[hp_len] = '\0';
+        strcpy(port, "80");
+    }
+#ifdef _WIN32
+    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+    struct addrinfo hints; struct addrinfo* res = NULL;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    if (getaddrinfo(host, port, &hints, &res) != 0 || !res) {
+        free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("DNS resolution failed"));
+    }
+#ifdef _WIN32
+    SOCKET sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sock == INVALID_SOCKET || connect(sock, res->ai_addr, (int)res->ai_addrlen) != 0) {
+        if (sock != INVALID_SOCKET) closesocket(sock);
+        freeaddrinfo(res); free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("HTTP connect failed"));
+    }
+#else
+    int sock = socket(res->ai_family, res->ai_socktype, res->ai_protocol);
+    if (sock < 0 || connect(sock, res->ai_addr, res->ai_addrlen) != 0) {
+        if (sock >= 0) close(sock);
+        freeaddrinfo(res); free(url); return ia_alloc_tagged_1(1, ia_alloc_cstr("HTTP connect failed"));
+    }
+#endif
+    freeaddrinfo(res);
+    char req[1024];
+    int req_len = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %.*s\r\nConnection: close\r\n\r\n", path, (int)hp_len, rest);
+    free(url);
+    send(sock, req, req_len, 0);
+    size_t cap = 4096, len = 0;
+    char* buf = (char*)malloc(cap);
+    for (;;) {
+        if (len + 2048 > cap) { cap *= 2; buf = (char*)realloc(buf, cap); }
+        int n = (int)recv(sock, buf + len, 2048, 0);
+        if (n <= 0) break;
+        len += (size_t)n;
+    }
+#ifdef _WIN32
+    closesocket(sock);
+#else
+    close(sock);
+#endif
+    buf[len] = '\0';
+    const char* sep = strstr(buf, "\r\n\r\n");
+    const char* body = sep ? sep + 4 : ((sep = strstr(buf, "\n\n")) ? sep + 2 : buf);
+    int64_t out = ia_alloc_str_bytes(body, len - (size_t)(body - buf));
+    free(buf);
+    return ia_alloc_tagged_1(0, out);
+}
+
+int64_t ia_rt_env_get(int64_t name_ptr) {
+    char* name = ia_str_to_cstr(name_ptr);
+    const char* val = getenv(name);
+    free(name);
+    if (!val) return ia_alloc_none();
+    return ia_alloc_tagged_1(0, ia_alloc_cstr(val));
+}
+
+int64_t ia_rt_args_len(void) { return (int64_t)g_argc; }
+int64_t ia_rt_args_get(int64_t idx) {
+    if (idx < 0 || idx >= g_argc || !g_argv) return ia_alloc_none();
+    return ia_alloc_tagged_1(0, ia_alloc_cstr(g_argv[idx]));
+}
+
+int64_t ia_rt_clock_ms(void) {
+#ifdef _WIN32
+    FILETIME ft;
+    GetSystemTimeAsFileTime(&ft);
+    uint64_t t = (((uint64_t)ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+    return (int64_t)((t - 116444736000000000ULL) / 10000ULL);
+#else
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (int64_t)tv.tv_sec * 1000LL + (int64_t)tv.tv_usec / 1000LL;
+#endif
+}
+
 int64_t ia_rt_str_eq(int64_t a, int64_t b) {
     if (a == b) return 1;
     if (!a || !b) return 0;
@@ -385,7 +901,9 @@ void ia_rt_memcpy(int64_t dst, int64_t src, int64_t len) {
 }
 
 extern void ia_user_main(void);
-int main(void) {
+int main(int argc, char** argv) {
+    g_argc = argc;
+    g_argv = argv;
 #ifdef _WIN32
     _setmode(_fileno(stdout), _O_BINARY);
 #endif
@@ -436,6 +954,7 @@ pub fn link_native_executable(
                 .arg(&obj_path)
                 .arg(&shim_path)
                 .arg("-lm")
+                .arg("-lws2_32")
                 .arg("-o")
                 .arg(&final_out)
                 .status()
@@ -570,10 +1089,23 @@ struct RtFuncs {
     print_str: FuncId,
     print_newline: FuncId,
     alloc: FuncId,
+    free: FuncId,
+    live_allocs: FuncId,
+    live_bytes: FuncId,
     str_eq: FuncId,
     trap: FuncId,
     is_trapped: FuncId,
     memcpy: FuncId,
+    f64_to_str: FuncId,
+    fs_read: FuncId,
+    fs_write: FuncId,
+    fs_exists: FuncId,
+    fs_remove: FuncId,
+    net_http_get: FuncId,
+    env_get: FuncId,
+    args_len: FuncId,
+    args_get: FuncId,
+    clock_ms: FuncId,
 }
 
 fn compile_into_module<M: Module>(
@@ -584,7 +1116,7 @@ fn compile_into_module<M: Module>(
     let target_config = module.target_config();
     let ptr_ty = target_config.pointer_type();
 
-    // 1. Declare runtime helper imports
+    // 1. Declare runtime helper imports & extern FFI functions
     let rt = RtFuncs {
         print_i64: declare_rt(module, "ia_rt_print_i64", &[types::I64], &[])?,
         print_u64: declare_rt(module, "ia_rt_print_u64", &[types::I64], &[])?,
@@ -593,6 +1125,9 @@ fn compile_into_module<M: Module>(
         print_str: declare_rt(module, "ia_rt_print_str", &[types::I64], &[])?,
         print_newline: declare_rt(module, "ia_rt_print_newline", &[], &[])?,
         alloc: declare_rt(module, "ia_rt_alloc", &[types::I64], &[types::I64])?,
+        free: declare_rt(module, "ia_rt_free", &[types::I64], &[])?,
+        live_allocs: declare_rt(module, "ia_rt_live_allocs", &[], &[types::I64])?,
+        live_bytes: declare_rt(module, "ia_rt_live_bytes", &[], &[types::I64])?,
         str_eq: declare_rt(module, "ia_rt_str_eq", &[types::I64, types::I64], &[types::I64])?,
         trap: declare_rt(module, "ia_rt_trap", &[types::I64], &[])?,
         is_trapped: declare_rt(module, "ia_rt_is_trapped", &[], &[types::I64])?,
@@ -602,7 +1137,33 @@ fn compile_into_module<M: Module>(
             &[types::I64, types::I64, types::I64],
             &[],
         )?,
+        f64_to_str: declare_rt(module, "ia_rt_f64_to_str", &[types::F64], &[types::I64])?,
+        fs_read: declare_rt(module, "ia_rt_fs_read", &[types::I64], &[types::I64])?,
+        fs_write: declare_rt(
+            module,
+            "ia_rt_fs_write",
+            &[types::I64, types::I64],
+            &[types::I64],
+        )?,
+        fs_exists: declare_rt(module, "ia_rt_fs_exists", &[types::I64], &[types::I64])?,
+        fs_remove: declare_rt(module, "ia_rt_fs_remove", &[types::I64], &[types::I64])?,
+        net_http_get: declare_rt(module, "ia_rt_net_http_get", &[types::I64], &[types::I64])?,
+        env_get: declare_rt(module, "ia_rt_env_get", &[types::I64], &[types::I64])?,
+        args_len: declare_rt(module, "ia_rt_args_len", &[], &[types::I64])?,
+        args_get: declare_rt(module, "ia_rt_args_get", &[types::I64], &[types::I64])?,
+        clock_ms: declare_rt(module, "ia_rt_clock_ms", &[], &[types::I64])?,
     };
+
+    let mut extern_fn_ids = Vec::with_capacity(ir_module.extern_fns.len());
+    for ext in &ir_module.extern_fns {
+        let params: Vec<types::Type> = ext.params.iter().map(|t| ir_to_cl_ty(*t)).collect();
+        let rets: Vec<types::Type> = if ext.ret_ty == IrType::Void {
+            vec![]
+        } else {
+            vec![ir_to_cl_ty(ext.ret_ty)]
+        };
+        extern_fn_ids.push(declare_rt(module, &ext.link_name, &params, &rets)?);
+    }
 
     // 2. Define static string data objects `{ len: i64, bytes: [u8] }`
     let mut data_ids: Vec<DataId> = Vec::with_capacity(ir_module.strings.len());
@@ -698,7 +1259,9 @@ fn compile_into_module<M: Module>(
             builder,
             vars,
             rt: &rt,
+            ir_module,
             user_fn_ids: &user_fn_ids,
+            extern_fn_ids: &extern_fn_ids,
             data_ids: &data_ids,
             ptr_ty,
             ret_ty: func.ret_ty,
@@ -755,7 +1318,9 @@ struct ClFnCompiler<'a, M: Module> {
     builder: FunctionBuilder<'a>,
     vars: Vec<Variable>,
     rt: &'a RtFuncs,
+    ir_module: &'a IrModule,
     user_fn_ids: &'a [FuncId],
+    extern_fn_ids: &'a [FuncId],
     data_ids: &'a [DataId],
     ptr_ty: types::Type,
     ret_ty: IrType,
@@ -765,6 +1330,22 @@ struct ClFnCompiler<'a, M: Module> {
 }
 
 impl<'a, M: Module> ClFnCompiler<'a, M> {
+    fn emit_jit_unwind_check(&mut self) {
+        if self.jit_mode {
+            let trapped = self.call_rt(self.rt.is_trapped, &[])[0];
+            let cont_blk = self.builder.create_block();
+            let unwind_blk = self.builder.create_block();
+            self.builder
+                .ins()
+                .brif(trapped, unwind_blk, &[], cont_blk, &[]);
+            self.builder.switch_to_block(unwind_blk);
+            self.builder.seal_block(unwind_blk);
+            self.emit_default_return();
+            self.builder.switch_to_block(cont_blk);
+            self.builder.seal_block(cont_blk);
+            self.terminated = false;
+        }
+    }
     fn emit_default_return(&mut self) {
         match self.ret_ty {
             IrType::Void => {
@@ -1081,26 +1662,103 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                 let call = self.builder.ins().call(fref, &arg_vals);
                 let results = self.builder.inst_results(call).to_vec();
 
-                // In JIT mode, immediately unwind safely if callee recorded a contract/assert trap
-                if self.jit_mode {
-                    let trapped = self.call_rt(self.rt.is_trapped, &[])[0];
-                    let cont_blk = self.builder.create_block();
-                    let unwind_blk = self.builder.create_block();
-                    self.builder
-                        .ins()
-                        .brif(trapped, unwind_blk, &[], cont_blk, &[]);
-                    self.builder.switch_to_block(unwind_blk);
-                    self.builder.seal_block(unwind_blk);
-                    self.emit_default_return();
-                    self.builder.switch_to_block(cont_blk);
-                    self.builder.seal_block(cont_blk);
-                    self.terminated = false;
-                }
+                self.emit_jit_unwind_check();
 
                 results
                     .first()
                     .copied()
                     .unwrap_or_else(|| self.builder.ins().iconst(types::I64, 0))
+            }
+            IrExpr::CallIndirect {
+                fn_idx,
+                args,
+                param_tys,
+                ret_ty,
+            } => {
+                let idx_val = self.compile_expr(fn_idx);
+                let arg_vals: Vec<Value> = args.iter().map(|a| self.compile_expr(a)).collect();
+
+                let res_var = if *ret_ty != IrType::Void {
+                    let cl_ty = ir_to_cl_ty(*ret_ty);
+                    let var = self.builder.declare_var(cl_ty);
+                    let z = if cl_ty == types::F64 {
+                        self.builder.ins().f64const(0.0)
+                    } else {
+                        self.builder.ins().iconst(types::I64, 0)
+                    };
+                    self.builder.def_var(var, z);
+                    Some(var)
+                } else {
+                    None
+                };
+
+                let merge_blk = self.builder.create_block();
+                for (tidx, &fid) in self.ir_module.fn_table.iter().enumerate() {
+                    let ir_fn = &self.ir_module.functions[fid.0 as usize];
+                    let sig_ok = ir_fn.ret_ty == *ret_ty
+                        && ir_fn.params.len() == param_tys.len()
+                        && ir_fn
+                            .params
+                            .iter()
+                            .zip(param_tys.iter())
+                            .all(|(p, pt)| p.ty == *pt);
+                    if !sig_ok {
+                        continue;
+                    }
+                    let hit_blk = self.builder.create_block();
+                    let next_blk = self.builder.create_block();
+                    let cond = self
+                        .builder
+                        .ins()
+                        .icmp_imm_s(IntCC::Equal, idx_val, tidx as i64);
+                    self.builder.ins().brif(cond, hit_blk, &[], next_blk, &[]);
+
+                    self.builder.switch_to_block(hit_blk);
+                    self.builder.seal_block(hit_blk);
+                    let cl_fid = self.user_fn_ids[fid.0 as usize];
+                    let fref = self.module.declare_func_in_func(cl_fid, self.builder.func);
+                    let call = self.builder.ins().call(fref, &arg_vals);
+                    let results = self.builder.inst_results(call).to_vec();
+                    if let (Some(var), Some(&val)) = (res_var, results.first()) {
+                        self.builder.def_var(var, val);
+                    }
+                    self.builder.ins().jump(merge_blk, &[]);
+
+                    self.builder.switch_to_block(next_blk);
+                    self.builder.seal_block(next_blk);
+                }
+
+                // Fallthrough trap if table index/signature mismatch
+                let zero_msg = self.builder.ins().iconst(types::I64, 0);
+                self.call_rt(self.rt.trap, &[zero_msg]);
+                self.builder.ins().jump(merge_blk, &[]);
+
+                self.builder.switch_to_block(merge_blk);
+                self.builder.seal_block(merge_blk);
+                self.terminated = false;
+                self.emit_jit_unwind_check();
+
+                match res_var {
+                    Some(v) => self.builder.use_var(v),
+                    None => self.builder.ins().iconst(types::I64, 0),
+                }
+            }
+            IrExpr::CallExtern {
+                extern_id,
+                args,
+                ret_ty,
+            } => {
+                let arg_vals: Vec<Value> = args.iter().map(|a| self.compile_expr(a)).collect();
+                let fid = self.extern_fn_ids[*extern_id as usize];
+                let results = self.call_rt(fid, &arg_vals);
+                if *ret_ty == IrType::Void {
+                    self.builder.ins().iconst(types::I64, 0)
+                } else {
+                    results
+                        .first()
+                        .copied()
+                        .unwrap_or_else(|| self.builder.ins().iconst(types::I64, 0))
+                }
             }
             IrExpr::Builtin { op, args } => match op {
                 BuiltinOp::PrintI64 => {
@@ -1136,6 +1794,13 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     let v = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.alloc, &[v])[0]
                 }
+                BuiltinOp::Free => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.free, &[p]);
+                    self.builder.ins().iconst(types::I64, 0)
+                }
+                BuiltinOp::HeapLiveAllocs => self.call_rt(self.rt.live_allocs, &[])[0],
+                BuiltinOp::HeapLiveBytes => self.call_rt(self.rt.live_bytes, &[])[0],
                 BuiltinOp::LoadI64(off) => {
                     let p = self.compile_expr(&args[0]);
                     self.builder
@@ -1184,6 +1849,41 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     let gt = self.builder.ins().icmp(IntCC::SignedGreaterThan, a, b);
                     self.builder.ins().select(gt, a, b)
                 }
+                BuiltinOp::F64ToStr => {
+                    let v = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.f64_to_str, &[v])[0]
+                }
+                BuiltinOp::FsRead => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.fs_read, &[p])[0]
+                }
+                BuiltinOp::FsWrite => {
+                    let p = self.compile_expr(&args[0]);
+                    let c = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.fs_write, &[p, c])[0]
+                }
+                BuiltinOp::FsExists => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.fs_exists, &[p])[0]
+                }
+                BuiltinOp::FsRemove => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.fs_remove, &[p])[0]
+                }
+                BuiltinOp::NetHttpGet => {
+                    let u = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.net_http_get, &[u])[0]
+                }
+                BuiltinOp::EnvGet => {
+                    let n = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.env_get, &[n])[0]
+                }
+                BuiltinOp::ArgsLen => self.call_rt(self.rt.args_len, &[])[0],
+                BuiltinOp::ArgsGet => {
+                    let i = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.args_get, &[i])[0]
+                }
+                BuiltinOp::ClockMs => self.call_rt(self.rt.clock_ms, &[])[0],
             },
         }
     }

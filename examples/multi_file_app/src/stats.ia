@@ -1,0 +1,22 @@
+pub struct Summary {
+    count: i64,
+    total: i64,
+}
+
+fn secret_bias(n: i64) -> i64 [pure] {
+    n + 0
+}
+
+pub fn summarize(xs: List<i64>) -> Summary [pure]
+    ensures(s => s.count == list_len(xs))
+{
+    let mut sum = 0
+    for x in xs {
+        sum = sum + secret_bias(x)
+    }
+    Summary { count: list_len(xs), total: sum }
+}
+
+pub fn format_summary(s: Summary) -> str [pure] {
+    f"count={s.count}, total={s.total}"
+}

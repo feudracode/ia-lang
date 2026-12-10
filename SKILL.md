@@ -14,7 +14,7 @@
 
 ## Keywords (all 1-token BPE)
 
-`fn` `let` `mut` `type` `struct` `enum` `pub` `use` `if` `else` `match` `for` `in` `while` `return` `break` `continue` `true` `false` `ok` `err` `some` `none` `requires` `ensures` `test` `assert`
+`fn` `let` `mut` `type` `struct` `enum` `trait` `impl` `extern` `pub` `use` `if` `else` `match` `for` `in` `while` `return` `break` `continue` `true` `false` `ok` `err` `some` `none` `requires` `ensures` `test` `assert`
 
 ## Types {#types}
 
@@ -37,14 +37,16 @@ pub fn greet(name: str) [io] {
 
 Effect inclusion rule: a caller with effects `E_caller` can call a callee with `E_callee` only if `E_callee ⊆ E_caller`.
 Builtins:
-- `[io]`: `print(v)`, `println(v)` (accepts `i64`, `u64`, `f64`, `bool`, `str`, `Html`)
-- `[pure]` math/strings: `abs(i64) -> i64`, `min(i64, i64) -> i64`, `max(i64, i64) -> i64`, `str_len(str) -> i64`, `str_concat(str, str) -> str` (or `a + b`), `str_eq(str, str) -> bool`, `i64_to_str(i64) -> str`, `u64_to_str(u64) -> str`, `bool_to_str(bool) -> str`
+- `[io]`: `print(v)`, `println(v)` (`i64`, `u64`, `f64`, `bool`, `str`, `Html`), `env_get(name) -> Option<str>`, `args_len() -> i64`, `args_get(i) -> Option<str>`, `clock_ms() -> i64`
+- `[fs]`: `fs_read(path) -> Result<str, str>`, `fs_write(path, text) -> Result<(), str>`, `fs_exists(path) -> bool`, `fs_remove(path) -> Result<(), str>`
+- `[net]`: `net_http_get(url) -> Result<str, str>`
+- `[pure]` math/strings: `abs(i64)`, `min(i64, i64)`, `max(i64, i64)`, `str_len(str)`, `str_concat(a, b)` (or `a + b`, or `f"...{expr}..."`), `str_eq(a, b)`, `str_slice(s, start, end)`, `str_contains(s, pat)`, `str_starts_with(s, p)`, `str_ends_with(s, sfx)`, `str_trim(s)`, `str_split(s, sep) -> List<str>`, `str_replace(s, from, to)`, `str_index_of(s, pat) -> Option<i64>`, `str_parse_i64(s) -> Result<i64, str>`, `i64_to_str(i64)`, `u64_to_str(u64)`, `f64_to_str(f64)`, `bool_to_str(bool)`
 - `[pure]` Web HTML DSL: `text(str) -> Html` (XSS-escaped), `el(tag, attrs, List<Html>) -> Html`, `div(attrs, List<Html>) -> Html`, `span(attrs, List<Html>) -> Html`, `h1(str) -> Html`, `p(str) -> Html`, `btn(label, action) -> Html`, `on_click(action) -> str`, `attr(k, v) -> str`, `html_to_str(Html) -> str`
-- `[pure]` `List<T>`: `list_new()`, `list_push(xs, v)`, `list_pop(xs) -> Option<T>`, `list_len(xs) -> i64`, `list_get(xs, i) -> Option<T>`, `list_set(xs, i, v)` (plus `[a, b]`, `xs[i]`, `xs[i] = v`, `for x in xs`)
+- `[pure]` `List<T>`: `list_new()`, `list_push(xs, v)`, `list_pop(xs) -> Option<T>`, `list_len(xs) -> i64`, `list_get(xs, i) -> Option<T>`, `list_set(xs, i, v)`, `list_map(xs, f)`, `list_filter(xs, pred)`, `list_fold(xs, init, f)` (plus `[a, b]`, `xs[i]`, `xs[i] = v`, `for x in xs`)
 - `[pure]` `Map<K, V>`: `map_new()`, `map_set(m, k, v)`, `map_get(m, k) -> Option<V>`, `map_has(m, k) -> bool`, `map_len(m) -> i64`, `map_remove(m, k) -> Option<V>`
-- `[pure]` `Rc<T>`: `rc_new(v)`, `rc_clone(r)`, `rc_get(r) -> T`, `rc_count(r) -> i64`, `rc_drop(r) -> i64`
+- `[pure]` `Rc<T>` & zero-leak heap: `rc_new(v)`, `rc_clone(r)`, `rc_get(r) -> T`, `rc_count(r) -> i64`, `rc_drop(r) -> i64`, `heap_live_allocs() -> i64`, `heap_live_bytes() -> i64`, `buf_free(b)`, `arena_free(a)`
 - `[pure]` `Arena` & `Buffer`: `arena_new(cap)`, `arena_alloc(a, sz) -> Buffer`, `arena_used(a)`, `arena_cap(a)`, `arena_reset(a)`, `buf_new(len)`, `buf_len(b)`, `buf_get_u8(b, i)`, `buf_set_u8(b, i, v)`, `buf_get_i64(b, off)`, `buf_set_i64(b, off, v)`
-- `[unsafe]` low-level pointers: `buf_ptr(b) -> u64`, `ptr_offset(addr, off) -> u64`, `ptr_read_u8(addr) -> u64`, `ptr_write_u8(addr, v)`, `ptr_read_i64(addr) -> i64`, `ptr_write_i64(addr, v)`, `mem_copy(dst, src, len)`
+- `[unsafe]` pointers & manual free: `buf_ptr(b) -> u64`, `ptr_offset(addr, off) -> u64`, `ptr_read_u8(addr) -> u64`, `ptr_write_u8(addr, v)`, `ptr_read_i64(addr) -> i64`, `ptr_write_i64(addr, v)`, `mem_copy(dst, src, len)`, `mem_free(addr)`
 
 ## Variables & Control Flow {#variables} {#syntax}
 
@@ -137,6 +139,45 @@ test "withdraw rejects overdraft" {
 }
 ```
 
+## Generics, Traits, Closures, f-Strings & C FFI {#traits}
+
+```rust
+extern "C" fn sqrt(x: f64) -> f64 [unsafe]
+
+trait Show {
+    fn show(self) -> str [pure]
+    fn bracketed(self) -> str [pure] {
+        f"<{self.show()}>"
+    }
+}
+
+struct Boxed<T> {
+    val: T,
+}
+
+impl Show for Boxed<i64> {
+    fn show(self) -> str [pure] {
+        f"{self.val}"
+    }
+}
+
+fn describe<T: Show>(item: T) -> str [pure] {
+    item.bracketed()
+}
+
+fn sum_positive_scaled(xs: List<i64>, factor: i64) -> i64 [pure] {
+    let pos = list_filter(xs, |n: i64| n > 0)
+    let scaled = list_map(pos, |n: i64| n * factor)
+    list_fold(scaled, 0, |acc: i64, v: i64| acc + v)
+}
+
+test "v0.2 generics traits closures and ffi" {
+    let b = Boxed<i64> { val: 42 }
+    assert describe(b) == "<42>"
+    assert sum_positive_scaled([-2, 3, 5], 10) == 80
+}
+```
+
 ## Web Elm/MVU & `@hot_reload` {#web-mvu}
 
 Annotate `struct State` with `@hot_reload` (serializable fields only, `E0402`) and write pure `init`, `update`, and `view` functions (`E0304` enforces `[pure]`):
@@ -180,7 +221,8 @@ test "mvu counter updates and renders html" {
 
 ## CLI & AI Agent Tooling
 
-- `ia check --json <file.ia>` — structured diagnostics with `code`, `expected`, `found`, `in_scope_alternatives`, `suggested_patches`, and `spec_ref`.
+- `ia new <dir>` — scaffold a multi-file project with `ia.toml`, `src/main.ia`, and `src/math.ia`.
+- `ia check --json [path]` — structured diagnostics (`E0001–E0504`) with `expected`, `found`, `in_scope_alternatives`, `suggested_patches`, and `spec_ref`.
 - `ia surface <file.ia>` — compact public API outline (strips function bodies to save 5x–10x context tokens).
 - `ia test --target both --fuzz 64 --json <file.ia>` — runs all tests + property-based contract fuzzing on BOTH WASM and Cranelift Native.
 - `ia fuzz <file.ia> --cases 100 --target both --json` — fuzzes every contracted `[pure]` function and reports reproducible counterexamples.

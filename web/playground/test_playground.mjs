@@ -244,6 +244,36 @@ await hostStr.load(callCompiler("ia_compile_wasm", strEvSrc).bytes, false);
 hostStr.dispatch("url:https://feudracode.github.io/ia-lang/");
 assert.equal(rendered, "url:https://feudracode.github.io/ia-lang/");
 
+// 8. v0.2 Systems Features inside Browser Playground WASM (generics, trait/impl, closures, f"...", extern "C", zero-leak)
+const v2Src = `
+extern "C" fn sqrt(x: f64) -> f64 [unsafe]
+trait Show { fn show(self) -> str [pure] }
+struct Boxed<T> { val: T }
+impl Show for Boxed<i64> {
+    fn show(self) -> str [pure] { f"box:{self.val}" }
+}
+fn render<T: Show>(v: T) -> str [pure] { v.show() }
+pub fn main() [io, unsafe] {
+    let b0 = heap_live_allocs()
+    for i in 0..200 {
+        let buf = buf_new(64)
+        buf_set_i64(buf, 0, i)
+        let tmp = [i, i + 1]
+        let _ = list_len(tmp)
+    }
+    let leak = heap_live_allocs() - b0
+    let xs = list_map([1, 2, 3], |n: i64| n * 10)
+    let bx = Boxed<i64> { val: list_len(xs) }
+    println(f"{render(bx)} sqrt={f64_to_str(sqrt(16.0))} leak={leak}")
+}
+`;
+const v2Compiled = callCompiler("ia_compile_wasm", v2Src);
+assert.equal(v2Compiled.ok, true, "v0.2 snippet should compile inside browser WASM");
+const v2Rt = await instantiateIaWasm(v2Compiled.bytes);
+const v2Out = v2Rt.callEntry("main");
+assert.equal(v2Out.trap, null);
+assert.equal(v2Out.stdout, "box:3 sqrt=4.0 leak=0\n");
+
 console.log(
   `PASS: Browser Playground WASM (${(compilerBytes.length / 1024).toFixed(1)} KiB) verified end-to-end! ` +
   `transfer compile=${compileMs.toFixed(2)}ms, MVU hot-reload+schema-hydration=${reloadMs.toFixed(2)}ms`

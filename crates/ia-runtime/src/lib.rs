@@ -4,9 +4,10 @@
 
 pub mod fuzz;
 
-use ia_codegen_cranelift::{format_f64_canonical, run_jit, run_jit_batch};
+use ia_codegen_cranelift::{format_f64_canonical, http_get_simple, run_jit, run_jit_batch};
 use ia_codegen_wasm::compile_wasm;
 use ia_ir::IrModule;
+use std::time::{SystemTime, UNIX_EPOCH};
 use wasmtime::{Caller, Engine, Linker, Module, Store};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +41,50 @@ fn read_wasm_str(caller: &mut Caller<'_, WasmHostState>, ptr: i64) -> String {
         return String::new();
     }
     String::from_utf8_lossy(&data[addr + 8..addr + 8 + len]).into_owned()
+}
+
+fn alloc_wasm_bytes(c: &mut Caller<'_, WasmHostState>, size: i64) -> Option<(wasmtime::Memory, i64)> {
+    let Some(wasmtime::Extern::Memory(mem)) = c.get_export("memory") else {
+        return None;
+    };
+    let Some(wasmtime::Extern::Func(alloc_fn)) = c.get_export("__ia_alloc") else {
+        return None;
+    };
+    let typed = alloc_fn.typed::<i64, i64>(&*c).ok()?;
+    let ptr = typed.call(&mut *c, size).ok()?;
+    Some((mem, ptr))
+}
+
+fn write_wasm_str(c: &mut Caller<'_, WasmHostState>, s: &str) -> i64 {
+    let b = s.as_bytes();
+    let Some((mem, ptr)) = alloc_wasm_bytes(c, (8 + b.len()) as i64) else {
+        return 0;
+    };
+    let addr = ptr as usize;
+    let data = mem.data_mut(c);
+    data[addr..addr + 8].copy_from_slice(&(b.len() as i64).to_le_bytes());
+    data[addr + 8..addr + 8 + b.len()].copy_from_slice(b);
+    ptr
+}
+
+fn write_wasm_tagged_1(c: &mut Caller<'_, WasmHostState>, tag: i64, val: i64) -> i64 {
+    let Some((mem, ptr)) = alloc_wasm_bytes(c, 16) else {
+        return 0;
+    };
+    let addr = ptr as usize;
+    let data = mem.data_mut(c);
+    data[addr..addr + 8].copy_from_slice(&tag.to_le_bytes());
+    data[addr + 8..addr + 16].copy_from_slice(&val.to_le_bytes());
+    ptr
+}
+
+fn write_wasm_none(c: &mut Caller<'_, WasmHostState>) -> i64 {
+    let Some((mem, ptr)) = alloc_wasm_bytes(c, 8) else {
+        return 0;
+    };
+    let addr = ptr as usize;
+    mem.data_mut(c)[addr..addr + 8].copy_from_slice(&1i64.to_le_bytes());
+    ptr
 }
 
 fn build_wasm_linker(engine: &Engine) -> Result<Linker<WasmHostState>, String> {
@@ -83,6 +128,188 @@ fn build_wasm_linker(engine: &Engine) -> Result<Linker<WasmHostState>, String> {
             let msg = read_wasm_str(&mut c, ptr);
             c.data_mut().trap = Some(msg);
         })
+        .map_err(|e| e.to_string())?;
+
+    // Optional v0.2 host stdlib imports
+    linker
+        .func_wrap("env", "f64_to_str", |mut c: Caller<'_, WasmHostState>, v: f64| -> i64 {
+            let s = format_f64_canonical(v);
+            write_wasm_str(&mut c, &s)
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "fs_read", |mut c: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let path = read_wasm_str(&mut c, path_ptr);
+            match std::fs::read_to_string(&path) {
+                Ok(text) => {
+                    let sptr = write_wasm_str(&mut c, &text);
+                    write_wasm_tagged_1(&mut c, 0, sptr)
+                }
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e.to_string());
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "fs_write",
+            |mut c: Caller<'_, WasmHostState>, path_ptr: i64, content_ptr: i64| -> i64 {
+                let path = read_wasm_str(&mut c, path_ptr);
+                let content = read_wasm_str(&mut c, content_ptr);
+                match std::fs::write(&path, content.as_bytes()) {
+                    Ok(()) => write_wasm_tagged_1(&mut c, 0, 0),
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e.to_string());
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "fs_exists", |mut c: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let path = read_wasm_str(&mut c, path_ptr);
+            i64::from(std::path::Path::new(&path).exists())
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "fs_remove", |mut c: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let path = read_wasm_str(&mut c, path_ptr);
+            match std::fs::remove_file(&path) {
+                Ok(()) => write_wasm_tagged_1(&mut c, 0, 0),
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e.to_string());
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "net_http_get", |mut c: Caller<'_, WasmHostState>, url_ptr: i64| -> i64 {
+            let url = read_wasm_str(&mut c, url_ptr);
+            match http_get_simple(&url) {
+                Ok(body) => {
+                    let sptr = write_wasm_str(&mut c, &body);
+                    write_wasm_tagged_1(&mut c, 0, sptr)
+                }
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "env_get", |mut c: Caller<'_, WasmHostState>, name_ptr: i64| -> i64 {
+            let name = read_wasm_str(&mut c, name_ptr);
+            match std::env::var(&name) {
+                Ok(val) => {
+                    let sptr = write_wasm_str(&mut c, &val);
+                    write_wasm_tagged_1(&mut c, 0, sptr)
+                }
+                Err(_) => write_wasm_none(&mut c),
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "args_len", || -> i64 {
+            std::env::args().count() as i64
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "args_get", |mut c: Caller<'_, WasmHostState>, idx: i64| -> i64 {
+            if idx < 0 {
+                return write_wasm_none(&mut c);
+            }
+            match std::env::args().nth(idx as usize) {
+                Some(a) => {
+                    let sptr = write_wasm_str(&mut c, &a);
+                    write_wasm_tagged_1(&mut c, 0, sptr)
+                }
+                None => write_wasm_none(&mut c),
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "clock_ms", || -> i64 {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0)
+        })
+        .map_err(|e| e.to_string())?;
+
+    // C FFI mirrors under `"c_extern"`
+    linker
+        .func_wrap("c_extern", "sqrt", |x: f64| x.sqrt())
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("c_extern", "sin", |x: f64| x.sin())
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("c_extern", "cos", |x: f64| x.cos())
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("c_extern", "floor", |x: f64| x.floor())
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("c_extern", "ceil", |x: f64| x.ceil())
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("c_extern", "fabs", |x: f64| x.abs())
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("c_extern", "pow", |a: f64, b: f64| a.powf(b))
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("c_extern", "labs", |x: i64| x.wrapping_abs())
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("c_extern", "strlen", |mut c: Caller<'_, WasmHostState>, p: i64| -> i64 {
+            if p <= 0 {
+                return 0;
+            }
+            let Some(wasmtime::Extern::Memory(mem)) = c.get_export("memory") else {
+                return 0;
+            };
+            let data = mem.data(&c);
+            let mut idx = p as usize;
+            let mut len = 0i64;
+            while idx < data.len() && data[idx] != 0 {
+                idx += 1;
+                len += 1;
+            }
+            len
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "c_extern",
+            "memcmp",
+            |mut c: Caller<'_, WasmHostState>, a: i64, b: i64, n: i64| -> i64 {
+                if n <= 0 || a == b || a <= 0 || b <= 0 {
+                    return 0;
+                }
+                let Some(wasmtime::Extern::Memory(mem)) = c.get_export("memory") else {
+                    return 0;
+                };
+                let data = mem.data(&c);
+                let ua = a as usize;
+                let ub = b as usize;
+                let un = n as usize;
+                if ua + un > data.len() || ub + un > data.len() {
+                    return 0;
+                }
+                match data[ua..ua + un].cmp(&data[ub..ub + un]) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Equal => 0,
+                    std::cmp::Ordering::Greater => 1,
+                }
+            },
+        )
         .map_err(|e| e.to_string())?;
 
     Ok(linker)

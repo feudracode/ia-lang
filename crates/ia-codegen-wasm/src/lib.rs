@@ -5,10 +5,12 @@
 //! for the zero-backend browser Playground.
 
 use ia_ir::*;
+use std::collections::HashMap;
 use wasm_encoder::{
-    BlockType, CodeSection, ConstExpr, DataSection, EntityType, ExportKind, ExportSection,
-    Function, FunctionSection, GlobalSection, GlobalType, ImportSection, Instruction as W,
-    MemArg, MemArgTarget, MemorySection, MemoryType, Module, TypeSection, ValType,
+    BlockType, CodeSection, ConstExpr, DataSection, ElementSection, Elements, EntityType,
+    ExportKind, ExportSection, Function, FunctionSection, GlobalSection, GlobalType, ImportSection,
+    Instruction as W, MemArg, MemArgTarget, MemorySection, MemoryType, Module, RefType,
+    TableSection, TableType, TypeSection, ValType,
 };
 
 const IMPORT_PRINT_I64: u32 = 0;
@@ -18,17 +20,135 @@ const IMPORT_PRINT_BOOL: u32 = 3;
 const IMPORT_PRINT_STR: u32 = 4;
 const IMPORT_PRINT_NEWLINE: u32 = 5;
 const IMPORT_TRAP: u32 = 6;
-const NUM_IMPORTS: u32 = 7;
-
-const HELPER_ALLOC: u32 = NUM_IMPORTS;
-const HELPER_STR_EQ: u32 = NUM_IMPORTS + 1;
-const HELPER_ABS_I64: u32 = NUM_IMPORTS + 2;
-const HELPER_MIN_I64: u32 = NUM_IMPORTS + 3;
-const HELPER_MAX_I64: u32 = NUM_IMPORTS + 4;
-const HELPER_MEMCPY: u32 = NUM_IMPORTS + 5;
-const FIRST_USER_FN: u32 = NUM_IMPORTS + 6;
 
 const GLOBAL_HEAP_PTR: u32 = 0;
+const GLOBAL_FREE_LIST: u32 = 1;
+const GLOBAL_LIVE_ALLOCS: u32 = 2;
+const GLOBAL_LIVE_BYTES: u32 = 3;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SigKey {
+    params: Vec<ValType>,
+    results: Vec<ValType>,
+}
+
+fn intern_type(
+    types: &mut TypeSection,
+    type_map: &mut HashMap<SigKey, u32>,
+    next_type_idx: &mut u32,
+    params: Vec<ValType>,
+    results: Vec<ValType>,
+) -> u32 {
+    let key = SigKey {
+        params: params.clone(),
+        results: results.clone(),
+    };
+    if let Some(&idx) = type_map.get(&key) {
+        return idx;
+    }
+    let idx = *next_type_idx;
+    *next_type_idx += 1;
+    types.ty().function(params, results);
+    type_map.insert(key, idx);
+    idx
+}
+
+fn optional_builtin_slot(op: BuiltinOp) -> Option<usize> {
+    match op {
+        BuiltinOp::F64ToStr => Some(0),
+        BuiltinOp::FsRead => Some(1),
+        BuiltinOp::FsWrite => Some(2),
+        BuiltinOp::FsExists => Some(3),
+        BuiltinOp::FsRemove => Some(4),
+        BuiltinOp::NetHttpGet => Some(5),
+        BuiltinOp::EnvGet => Some(6),
+        BuiltinOp::ArgsLen => Some(7),
+        BuiltinOp::ArgsGet => Some(8),
+        BuiltinOp::ClockMs => Some(9),
+        _ => None,
+    }
+}
+
+fn scan_stmts_for_wasm_needs(
+    stmts: &[IrStmt],
+    used_opt: &mut [bool; 10],
+    indirect_sigs: &mut Vec<(Vec<IrType>, IrType)>,
+) {
+    for s in stmts {
+        match s {
+            IrStmt::SetLocal { value, .. }
+            | IrStmt::Expr(value)
+            | IrStmt::TrapIfFalse { cond: value, .. } => {
+                scan_expr_for_wasm_needs(value, used_opt, indirect_sigs);
+            }
+            IrStmt::StoreI64 { ptr, value, .. }
+            | IrStmt::StoreF64 { ptr, value, .. }
+            | IrStmt::StoreU8 { ptr, value } => {
+                scan_expr_for_wasm_needs(ptr, used_opt, indirect_sigs);
+                scan_expr_for_wasm_needs(value, used_opt, indirect_sigs);
+            }
+            IrStmt::MemCopy { dst, src, len } => {
+                scan_expr_for_wasm_needs(dst, used_opt, indirect_sigs);
+                scan_expr_for_wasm_needs(src, used_opt, indirect_sigs);
+                scan_expr_for_wasm_needs(len, used_opt, indirect_sigs);
+            }
+            IrStmt::If {
+                cond,
+                then_body,
+                else_body,
+            } => {
+                scan_expr_for_wasm_needs(cond, used_opt, indirect_sigs);
+                scan_stmts_for_wasm_needs(then_body, used_opt, indirect_sigs);
+                scan_stmts_for_wasm_needs(else_body, used_opt, indirect_sigs);
+            }
+            IrStmt::Loop(body) => scan_stmts_for_wasm_needs(body, used_opt, indirect_sigs),
+            IrStmt::Return(Some(e)) => scan_expr_for_wasm_needs(e, used_opt, indirect_sigs),
+            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => {}
+        }
+    }
+}
+
+fn scan_expr_for_wasm_needs(
+    expr: &IrExpr,
+    used_opt: &mut [bool; 10],
+    indirect_sigs: &mut Vec<(Vec<IrType>, IrType)>,
+) {
+    match expr {
+        IrExpr::Builtin { op, args } => {
+            if let Some(slot) = optional_builtin_slot(*op) {
+                used_opt[slot] = true;
+            }
+            for a in args {
+                scan_expr_for_wasm_needs(a, used_opt, indirect_sigs);
+            }
+        }
+        IrExpr::CallIndirect {
+            fn_idx,
+            args,
+            param_tys,
+            ret_ty,
+        } => {
+            indirect_sigs.push((param_tys.clone(), *ret_ty));
+            scan_expr_for_wasm_needs(fn_idx, used_opt, indirect_sigs);
+            for a in args {
+                scan_expr_for_wasm_needs(a, used_opt, indirect_sigs);
+            }
+        }
+        IrExpr::Call { args, .. } | IrExpr::CallExtern { args, .. } => {
+            for a in args {
+                scan_expr_for_wasm_needs(a, used_opt, indirect_sigs);
+            }
+        }
+        IrExpr::BinOp { lhs, rhs, .. } => {
+            scan_expr_for_wasm_needs(lhs, used_opt, indirect_sigs);
+            scan_expr_for_wasm_needs(rhs, used_opt, indirect_sigs);
+        }
+        IrExpr::NegI64(e) | IrExpr::NegF64(e) | IrExpr::BoolNot(e) => {
+            scan_expr_for_wasm_needs(e, used_opt, indirect_sigs);
+        }
+        _ => {}
+    }
+}
 
 /// Compile an `IrModule` into a validated WebAssembly binary.
 pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
@@ -38,7 +158,6 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
     let base_offset: u32 = 8;
 
     for s in &module.strings {
-        // Align to 8 bytes
         while !(base_offset as usize + data_bytes.len()).is_multiple_of(8) {
             data_bytes.push(0);
         }
@@ -51,64 +170,169 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
 
     let heap_start: i32 = align_up_8((base_offset as usize + data_bytes.len()).max(64)) as i32;
 
+    // Scan IR for optional host imports and CallIndirect signatures
+    let mut used_opt = [false; 10];
+    let mut indirect_sigs = Vec::new();
+    for func in &module.functions {
+        scan_stmts_for_wasm_needs(&func.body, &mut used_opt, &mut indirect_sigs);
+    }
+
     // 2. Build WASM sections
     let mut wasm = Module::new();
     let mut types = TypeSection::new();
+    let mut type_map: HashMap<SigKey, u32> = HashMap::new();
+    let mut next_type_idx: u32 = 0;
+
     let mut imports = ImportSection::new();
     let mut functions = FunctionSection::new();
     let mut exports = ExportSection::new();
     let mut codes = CodeSection::new();
 
-    // Common signatures for imports and helpers:
-    // type 0: (i64) -> ()
-    types.ty().function([ValType::I64], []);
-    // type 1: (f64) -> ()
-    types.ty().function([ValType::F64], []);
-    // type 2: () -> ()
-    types.ty().function([], []);
-    // type 3: (i64) -> (i64)
-    types.ty().function([ValType::I64], [ValType::I64]);
-    // type 4: (i64, i64) -> (i64)
-    types.ty().function([ValType::I64, ValType::I64], [ValType::I64]);
-    // type 5: (i64, i64, i64) -> ()
-    types
-        .ty()
-        .function([ValType::I64, ValType::I64, ValType::I64], []);
+    let t_i64_v = intern_type(&mut types, &mut type_map, &mut next_type_idx, vec![ValType::I64], vec![]);
+    let t_f64_v = intern_type(&mut types, &mut type_map, &mut next_type_idx, vec![ValType::F64], vec![]);
+    let t_v_v = intern_type(&mut types, &mut type_map, &mut next_type_idx, vec![], vec![]);
+    let t_i64_i64 = intern_type(
+        &mut types,
+        &mut type_map,
+        &mut next_type_idx,
+        vec![ValType::I64],
+        vec![ValType::I64],
+    );
+    let t_i64i64_i64 = intern_type(
+        &mut types,
+        &mut type_map,
+        &mut next_type_idx,
+        vec![ValType::I64, ValType::I64],
+        vec![ValType::I64],
+    );
+    let t_i64x3_v = intern_type(
+        &mut types,
+        &mut type_map,
+        &mut next_type_idx,
+        vec![ValType::I64, ValType::I64, ValType::I64],
+        vec![],
+    );
 
-    // Imports (indices 0..7)
-    imports.import("env", "print_i64", EntityType::Function(0));
-    imports.import("env", "print_u64", EntityType::Function(0));
-    imports.import("env", "print_f64", EntityType::Function(1));
-    imports.import("env", "print_bool", EntityType::Function(0));
-    imports.import("env", "print_str", EntityType::Function(0));
-    imports.import("env", "print_newline", EntityType::Function(2));
-    imports.import("env", "trap", EntityType::Function(0));
+    // Core imports (indices 0..7)
+    imports.import("env", "print_i64", EntityType::Function(t_i64_v));
+    imports.import("env", "print_u64", EntityType::Function(t_i64_v));
+    imports.import("env", "print_f64", EntityType::Function(t_f64_v));
+    imports.import("env", "print_bool", EntityType::Function(t_i64_v));
+    imports.import("env", "print_str", EntityType::Function(t_i64_v));
+    imports.import("env", "print_newline", EntityType::Function(t_v_v));
+    imports.import("env", "trap", EntityType::Function(t_i64_v));
 
-    // Helper function declarations
-    functions.function(3); // __ia_alloc: (i64) -> i64
-    functions.function(4); // __ia_str_eq: (i64, i64) -> i64
-    functions.function(3); // __ia_abs_i64: (i64) -> i64
-    functions.function(4); // __ia_min_i64: (i64, i64) -> i64
-    functions.function(4); // __ia_max_i64: (i64, i64) -> i64
-    functions.function(5); // __ia_memcpy: (i64, i64, i64) -> ()
+    let mut next_import_idx: u32 = 7;
+
+    // Optional host imports
+    let opt_defs: [(&str, Vec<ValType>, Vec<ValType>); 10] = [
+        ("f64_to_str", vec![ValType::F64], vec![ValType::I64]),
+        ("fs_read", vec![ValType::I64], vec![ValType::I64]),
+        ("fs_write", vec![ValType::I64, ValType::I64], vec![ValType::I64]),
+        ("fs_exists", vec![ValType::I64], vec![ValType::I64]),
+        ("fs_remove", vec![ValType::I64], vec![ValType::I64]),
+        ("net_http_get", vec![ValType::I64], vec![ValType::I64]),
+        ("env_get", vec![ValType::I64], vec![ValType::I64]),
+        ("args_len", vec![], vec![ValType::I64]),
+        ("args_get", vec![ValType::I64], vec![ValType::I64]),
+        ("clock_ms", vec![], vec![ValType::I64]),
+    ];
+    let mut opt_imports: [Option<u32>; 10] = [None; 10];
+    for (slot, ((name, params, results), used)) in opt_defs.into_iter().zip(used_opt).enumerate() {
+        if used {
+            let tidx = intern_type(&mut types, &mut type_map, &mut next_type_idx, params, results);
+            imports.import("env", name, EntityType::Function(tidx));
+            opt_imports[slot] = Some(next_import_idx);
+            next_import_idx += 1;
+        }
+    }
+
+    // External C FFI imports under `"c_extern"`
+    let mut extern_fn_indices = Vec::with_capacity(module.extern_fns.len());
+    for ext in &module.extern_fns {
+        let params: Vec<ValType> = ext.params.iter().map(|t| ir_to_val_ty(*t)).collect();
+        let results: Vec<ValType> = if ext.ret_ty == IrType::Void {
+            vec![]
+        } else {
+            vec![ir_to_val_ty(ext.ret_ty)]
+        };
+        let tidx = intern_type(&mut types, &mut type_map, &mut next_type_idx, params, results);
+        imports.import("c_extern", &ext.link_name, EntityType::Function(tidx));
+        extern_fn_indices.push(next_import_idx);
+        next_import_idx += 1;
+    }
+
+    // Internal runtime helpers
+    let helper_alloc = next_import_idx;
+    let helper_free = next_import_idx + 1;
+    let helper_str_eq = next_import_idx + 2;
+    let helper_abs_i64 = next_import_idx + 3;
+    let helper_min_i64 = next_import_idx + 4;
+    let helper_max_i64 = next_import_idx + 5;
+    let helper_memcpy = next_import_idx + 6;
+    let first_user_fn = next_import_idx + 7;
+
+    functions.function(t_i64_i64); // __ia_alloc: (i64) -> i64
+    functions.function(t_i64_v); // __ia_free: (i64) -> ()
+    functions.function(t_i64i64_i64); // __ia_str_eq: (i64, i64) -> i64
+    functions.function(t_i64_i64); // __ia_abs_i64: (i64) -> i64
+    functions.function(t_i64i64_i64); // __ia_min_i64: (i64, i64) -> i64
+    functions.function(t_i64i64_i64); // __ia_max_i64: (i64, i64) -> i64
+    functions.function(t_i64x3_v); // __ia_memcpy: (i64, i64, i64) -> ()
 
     // User function types & declarations
-    for (next_type_idx, func) in (6u32..).zip(module.functions.iter()) {
+    for func in &module.functions {
         let params: Vec<ValType> = func.params.iter().map(|p| ir_to_val_ty(p.ty)).collect();
         let results: Vec<ValType> = match func.ret_ty {
             IrType::Void => vec![],
             other => vec![ir_to_val_ty(other)],
         };
-        types.ty().function(params, results);
-        functions.function(next_type_idx);
+        let tidx = intern_type(&mut types, &mut type_map, &mut next_type_idx, params, results);
+        functions.function(tidx);
 
         if func.exported {
-            exports.export(&func.name, ExportKind::Func, FIRST_USER_FN + func.id.0);
+            exports.export(&func.name, ExportKind::Func, first_user_fn + func.id.0);
         }
     }
 
-    // Export linear memory so host can read strings
+    // Pre-intern all CallIndirect signature types before emitting CodeSection
+    for (param_tys, ret_ty) in indirect_sigs {
+        let params: Vec<ValType> = param_tys.iter().map(|t| ir_to_val_ty(*t)).collect();
+        let results: Vec<ValType> = match ret_ty {
+            IrType::Void => vec![],
+            other => vec![ir_to_val_ty(other)],
+        };
+        intern_type(&mut types, &mut type_map, &mut next_type_idx, params, results);
+    }
+
+    // Export linear memory and host allocator helper
     exports.export("memory", ExportKind::Memory, 0);
+    exports.export("__ia_alloc", ExportKind::Func, helper_alloc);
+
+    // Indirect call table + elements if any fn_table entries exist
+    let mut tables = TableSection::new();
+    let mut elements = ElementSection::new();
+    let has_table = !module.fn_table.is_empty();
+    if has_table {
+        let table_len = module.fn_table.len() as u64;
+        tables.table(TableType {
+            element_type: RefType::FUNCREF,
+            table64: false,
+            minimum: table_len,
+            maximum: Some(table_len),
+            shared: false,
+        });
+        let fn_indices: Vec<u32> = module
+            .fn_table
+            .iter()
+            .map(|fid| first_user_fn + fid.0)
+            .collect();
+        elements.active(
+            Some(0),
+            &ConstExpr::i32_const(0),
+            Elements::Functions(std::borrow::Cow::Borrowed(&fn_indices)),
+        );
+    }
 
     // Memory section (initial 16 pages = 1 MiB, growable)
     let mut memories = MemorySection::new();
@@ -120,7 +344,7 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
         page_size_log2: None,
     });
 
-    // Global section: mutable heap pointer
+    // Global section: heap pointer, free list head, live alloc count, live bytes
     let mut globals = GlobalSection::new();
     globals.global(
         GlobalType {
@@ -130,9 +354,34 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
         },
         &ConstExpr::i32_const(heap_start),
     );
+    globals.global(
+        GlobalType {
+            val_type: ValType::I32,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i32_const(0),
+    );
+    globals.global(
+        GlobalType {
+            val_type: ValType::I64,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i64_const(0),
+    );
+    globals.global(
+        GlobalType {
+            val_type: ValType::I64,
+            mutable: true,
+            shared: false,
+        },
+        &ConstExpr::i64_const(0),
+    );
 
     // Emit helper function bodies
     codes.function(&emit_alloc_helper());
+    codes.function(&emit_free_helper(heap_start));
     codes.function(&emit_str_eq_helper());
     codes.function(&emit_abs_helper());
     codes.function(&emit_min_helper());
@@ -147,9 +396,19 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
             wasm_fn: build_fn_locals(func),
             block_depth: 0,
             loop_depths: Vec::new(),
+            type_map: &type_map,
+            opt_imports: &opt_imports,
+            extern_fn_indices: &extern_fn_indices,
+            helper_alloc,
+            helper_free,
+            helper_str_eq,
+            helper_abs_i64,
+            helper_min_i64,
+            helper_max_i64,
+            helper_memcpy,
+            first_user_fn,
         };
         emitter.emit_stmts(&func.body);
-        // Ensure a valid default return if control falls off end
         match func.ret_ty {
             IrType::Void => {}
             IrType::I64 => {
@@ -169,12 +428,19 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
         data.active(0, &ConstExpr::i32_const(base_offset as i32), data_bytes);
     }
 
+    // Strict WASM binary section order
     wasm.section(&types);
     wasm.section(&imports);
     wasm.section(&functions);
+    if has_table {
+        wasm.section(&tables);
+    }
     wasm.section(&memories);
     wasm.section(&globals);
     wasm.section(&exports);
+    if has_table {
+        wasm.section(&elements);
+    }
     wasm.section(&codes);
     wasm.section(&data);
 
@@ -217,16 +483,23 @@ fn mem_arg(offset: u64, align: u32) -> MemArg {
     }
 }
 
-/// `__ia_alloc(size: i64) -> i64`: 8-byte aligned linear bump allocator with automatic memory.grow.
+/// `__ia_alloc(size: i64) -> i64`: 8-byte aligned free-list allocator with 8-byte `{ cap_sz: i32, req_sz: i32 }` header.
 fn emit_alloc_helper() -> Function {
     // param 0: size (i64)
-    // local 1: aligned_size (i32)
-    // local 2: ptr (i32)
-    // local 3: end (i32)
-    // local 4: cur_bytes (i32)
-    let mut f = Function::new([(4, ValType::I32)]);
-    // aligned_size = ((size as i32) + 7) & !7
+    // local 1: aligned (i32)
+    // local 2: prev (i32), local 3: cur (i32), local 4: cap_sz (i32), local 5: next (i32), local 6: zi (i32)
+    // local 7: hdr (i32), local 8: ptr (i32), local 9: end (i32), local 10: cur_bytes (i32)
+    let mut f = Function::new([(10, ValType::I32)]);
+
+    // aligned = (((max(size, 8) as i32) + 7) & !7)
     f.instruction(&W::LocalGet(0));
+    f.instruction(&W::I64Const(8));
+    f.instruction(&W::I64LtS);
+    f.instruction(&W::If(BlockType::Result(ValType::I64)));
+    f.instruction(&W::I64Const(8));
+    f.instruction(&W::Else);
+    f.instruction(&W::LocalGet(0));
+    f.instruction(&W::End);
     f.instruction(&W::I32WrapI64);
     f.instruction(&W::I32Const(7));
     f.instruction(&W::I32Add);
@@ -234,25 +507,127 @@ fn emit_alloc_helper() -> Function {
     f.instruction(&W::I32And);
     f.instruction(&W::LocalSet(1));
 
-    // ptr = heap_ptr
+    // Walk free list
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::LocalSet(2));
+    f.instruction(&W::GlobalGet(GLOBAL_FREE_LIST));
+    f.instruction(&W::LocalSet(3));
+    f.instruction(&W::Block(BlockType::Empty));
+    f.instruction(&W::Loop(BlockType::Empty));
+    f.instruction(&W::LocalGet(3));
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::BrIf(1));
+
+    // cap_sz = i32[cur - 8]
+    f.instruction(&W::LocalGet(3));
+    f.instruction(&W::I32Const(8));
+    f.instruction(&W::I32Sub);
+    f.instruction(&W::I32Load(mem_arg(0, 2)));
+    f.instruction(&W::LocalTee(4));
+
+    // cap_sz >= aligned && cap_sz <= (aligned << 1)
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I32GeU);
+    f.instruction(&W::LocalGet(4));
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I32Const(1));
+    f.instruction(&W::I32Shl);
+    f.instruction(&W::I32LeU);
+    f.instruction(&W::I32And);
+    f.instruction(&W::If(BlockType::Empty));
+
+    // next = i32[cur]
+    f.instruction(&W::LocalGet(3));
+    f.instruction(&W::I32Load(mem_arg(0, 2)));
+    f.instruction(&W::LocalSet(5));
+    f.instruction(&W::LocalGet(2));
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::LocalGet(5));
+    f.instruction(&W::GlobalSet(GLOBAL_FREE_LIST));
+    f.instruction(&W::Else);
+    f.instruction(&W::LocalGet(2));
+    f.instruction(&W::LocalGet(5));
+    f.instruction(&W::I32Store(mem_arg(0, 2)));
+    f.instruction(&W::End);
+
+    // i32[cur - 4] = aligned (req_sz)
+    f.instruction(&W::LocalGet(3));
+    f.instruction(&W::I32Const(4));
+    f.instruction(&W::I32Sub);
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I32Store(mem_arg(0, 2)));
+
+    // Zero [cur .. cur + aligned]
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::LocalSet(6));
+    f.instruction(&W::Block(BlockType::Empty));
+    f.instruction(&W::Loop(BlockType::Empty));
+    f.instruction(&W::LocalGet(6));
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I32GeU);
+    f.instruction(&W::BrIf(1));
+    f.instruction(&W::LocalGet(3));
+    f.instruction(&W::LocalGet(6));
+    f.instruction(&W::I32Add);
+    f.instruction(&W::I64Const(0));
+    f.instruction(&W::I64Store(mem_arg(0, 0)));
+    f.instruction(&W::LocalGet(6));
+    f.instruction(&W::I32Const(8));
+    f.instruction(&W::I32Add);
+    f.instruction(&W::LocalSet(6));
+    f.instruction(&W::Br(0));
+    f.instruction(&W::End);
+    f.instruction(&W::End);
+
+    // Update live counters
+    f.instruction(&W::GlobalGet(GLOBAL_LIVE_ALLOCS));
+    f.instruction(&W::I64Const(1));
+    f.instruction(&W::I64Add);
+    f.instruction(&W::GlobalSet(GLOBAL_LIVE_ALLOCS));
+    f.instruction(&W::GlobalGet(GLOBAL_LIVE_BYTES));
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I64ExtendI32U);
+    f.instruction(&W::I64Add);
+    f.instruction(&W::GlobalSet(GLOBAL_LIVE_BYTES));
+
+    f.instruction(&W::LocalGet(3));
+    f.instruction(&W::I64ExtendI32U);
+    f.instruction(&W::Return);
+    f.instruction(&W::End);
+
+    // prev = cur; cur = i32[cur]
+    f.instruction(&W::LocalGet(3));
+    f.instruction(&W::LocalSet(2));
+    f.instruction(&W::LocalGet(3));
+    f.instruction(&W::I32Load(mem_arg(0, 2)));
+    f.instruction(&W::LocalSet(3));
+    f.instruction(&W::Br(0));
+    f.instruction(&W::End);
+    f.instruction(&W::End);
+
+    // Bump allocation: hdr = heap_ptr, ptr = hdr + 8, end = ptr + aligned
     f.instruction(&W::GlobalGet(GLOBAL_HEAP_PTR));
-    f.instruction(&W::LocalTee(2));
-    // end = ptr + aligned_size
+    f.instruction(&W::LocalSet(7));
+    f.instruction(&W::LocalGet(7));
+    f.instruction(&W::I32Const(8));
+    f.instruction(&W::I32Add);
+    f.instruction(&W::LocalTee(8));
     f.instruction(&W::LocalGet(1));
     f.instruction(&W::I32Add);
-    f.instruction(&W::LocalTee(3));
+    f.instruction(&W::LocalTee(9));
 
     // cur_bytes = memory.size * 65536
     f.instruction(&W::MemorySize(0));
     f.instruction(&W::I32Const(16));
     f.instruction(&W::I32Shl);
-    f.instruction(&W::LocalTee(4));
+    f.instruction(&W::LocalTee(10));
 
     // if end > cur_bytes { grow enough pages }
     f.instruction(&W::I32GtU);
     f.instruction(&W::If(BlockType::Empty));
-    f.instruction(&W::LocalGet(3));
-    f.instruction(&W::LocalGet(4));
+    f.instruction(&W::LocalGet(9));
+    f.instruction(&W::LocalGet(10));
     f.instruction(&W::I32Sub);
     f.instruction(&W::I32Const(65535));
     f.instruction(&W::I32Add);
@@ -263,12 +638,99 @@ fn emit_alloc_helper() -> Function {
     f.instruction(&W::End);
 
     // heap_ptr = end
-    f.instruction(&W::LocalGet(3));
+    f.instruction(&W::LocalGet(9));
     f.instruction(&W::GlobalSet(GLOBAL_HEAP_PTR));
 
-    // return ptr as i64 (unsigned extend)
+    // Write 8-byte header { cap_sz, req_sz }
+    f.instruction(&W::LocalGet(7));
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I32Store(mem_arg(0, 2)));
+    f.instruction(&W::LocalGet(7));
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I32Store(mem_arg(4, 2)));
+
+    // Update live counters
+    f.instruction(&W::GlobalGet(GLOBAL_LIVE_ALLOCS));
+    f.instruction(&W::I64Const(1));
+    f.instruction(&W::I64Add);
+    f.instruction(&W::GlobalSet(GLOBAL_LIVE_ALLOCS));
+    f.instruction(&W::GlobalGet(GLOBAL_LIVE_BYTES));
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I64ExtendI32U);
+    f.instruction(&W::I64Add);
+    f.instruction(&W::GlobalSet(GLOBAL_LIVE_BYTES));
+
+    // return ptr as i64
+    f.instruction(&W::LocalGet(8));
+    f.instruction(&W::I64ExtendI32U);
+    f.instruction(&W::End);
+    f
+}
+
+/// `__ia_free(ptr: i64)`: safely returns heap blocks to free list; ignores null/static/double-free.
+fn emit_free_helper(heap_start: i32) -> Function {
+    // param 0: ptr64 (i64), local 1: p (i32), local 2: req (i32)
+    let mut f = Function::new([(2, ValType::I32)]);
+
+    f.instruction(&W::LocalGet(0));
+    f.instruction(&W::I64Const(i64::from(heap_start + 8)));
+    f.instruction(&W::I64LtS);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::Return);
+    f.instruction(&W::End);
+
+    f.instruction(&W::LocalGet(0));
+    f.instruction(&W::GlobalGet(GLOBAL_HEAP_PTR));
+    f.instruction(&W::I64ExtendI32U);
+    f.instruction(&W::I64GeS);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::Return);
+    f.instruction(&W::End);
+
+    f.instruction(&W::LocalGet(0));
+    f.instruction(&W::I32WrapI64);
+    f.instruction(&W::LocalTee(1));
+    f.instruction(&W::I32Const(7));
+    f.instruction(&W::I32And);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::Return);
+    f.instruction(&W::End);
+
+    // req = i32[p - 4]; if req == 0 { return; }
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I32Const(4));
+    f.instruction(&W::I32Sub);
+    f.instruction(&W::I32Load(mem_arg(0, 2)));
+    f.instruction(&W::LocalTee(2));
+    f.instruction(&W::I32Eqz);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::Return);
+    f.instruction(&W::End);
+
+    // i32[p - 4] = 0; i32[p] = free_list; free_list = p
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I32Const(4));
+    f.instruction(&W::I32Sub);
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::I32Store(mem_arg(0, 2)));
+
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::GlobalGet(GLOBAL_FREE_LIST));
+    f.instruction(&W::I32Store(mem_arg(0, 2)));
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::GlobalSet(GLOBAL_FREE_LIST));
+
+    // live_allocs -= 1; live_bytes -= req
+    f.instruction(&W::GlobalGet(GLOBAL_LIVE_ALLOCS));
+    f.instruction(&W::I64Const(1));
+    f.instruction(&W::I64Sub);
+    f.instruction(&W::GlobalSet(GLOBAL_LIVE_ALLOCS));
+    f.instruction(&W::GlobalGet(GLOBAL_LIVE_BYTES));
     f.instruction(&W::LocalGet(2));
     f.instruction(&W::I64ExtendI32U);
+    f.instruction(&W::I64Sub);
+    f.instruction(&W::GlobalSet(GLOBAL_LIVE_BYTES));
+
     f.instruction(&W::End);
     f
 }
@@ -467,6 +929,17 @@ struct FnEmitter<'a> {
     block_depth: u32,
     /// Stack of `(continue_depth, break_depth)` recorded at entry to each `Loop`.
     loop_depths: Vec<(u32, u32)>,
+    type_map: &'a HashMap<SigKey, u32>,
+    opt_imports: &'a [Option<u32>; 10],
+    extern_fn_indices: &'a [u32],
+    helper_alloc: u32,
+    helper_free: u32,
+    helper_str_eq: u32,
+    helper_abs_i64: u32,
+    helper_min_i64: u32,
+    helper_max_i64: u32,
+    helper_memcpy: u32,
+    first_user_fn: u32,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -507,7 +980,7 @@ impl<'a> FnEmitter<'a> {
                 self.emit_expr(dst);
                 self.emit_expr(src);
                 self.emit_expr(len);
-                self.wasm_fn.instruction(&W::Call(HELPER_MEMCPY));
+                self.wasm_fn.instruction(&W::Call(self.helper_memcpy));
             }
             IrStmt::Expr(expr) => {
                 let produces_val = self.expr_produces_value(expr);
@@ -586,7 +1059,9 @@ impl<'a> FnEmitter<'a> {
 
     fn expr_produces_value(&self, expr: &IrExpr) -> bool {
         match expr {
-            IrExpr::Call { ret_ty, .. } => *ret_ty != IrType::Void,
+            IrExpr::Call { ret_ty, .. }
+            | IrExpr::CallIndirect { ret_ty, .. }
+            | IrExpr::CallExtern { ret_ty, .. } => *ret_ty != IrType::Void,
             IrExpr::Builtin { op, .. } => !matches!(
                 op,
                 BuiltinOp::PrintI64
@@ -595,6 +1070,7 @@ impl<'a> FnEmitter<'a> {
                     | BuiltinOp::PrintBool
                     | BuiltinOp::PrintStr
                     | BuiltinOp::PrintNewline
+                    | BuiltinOp::Free
             ),
             _ => true,
         }
@@ -721,7 +1197,41 @@ impl<'a> FnEmitter<'a> {
                 for a in args {
                     self.emit_expr(a);
                 }
-                self.wasm_fn.instruction(&W::Call(FIRST_USER_FN + fn_id.0));
+                self.wasm_fn
+                    .instruction(&W::Call(self.first_user_fn + fn_id.0));
+            }
+            IrExpr::CallIndirect {
+                fn_idx,
+                args,
+                param_tys,
+                ret_ty,
+            } => {
+                for a in args {
+                    self.emit_expr(a);
+                }
+                self.emit_expr(fn_idx);
+                self.wasm_fn.instruction(&W::I32WrapI64);
+                let key = SigKey {
+                    params: param_tys.iter().map(|t| ir_to_val_ty(*t)).collect(),
+                    results: match ret_ty {
+                        IrType::Void => vec![],
+                        other => vec![ir_to_val_ty(*other)],
+                    },
+                };
+                let type_index = self.type_map[&key];
+                self.wasm_fn.instruction(&W::CallIndirect {
+                    type_index,
+                    table_index: 0,
+                });
+            }
+            IrExpr::CallExtern {
+                extern_id, args, ..
+            } => {
+                for a in args {
+                    self.emit_expr(a);
+                }
+                let fn_idx = self.extern_fn_indices[*extern_id as usize];
+                self.wasm_fn.instruction(&W::Call(fn_idx));
             }
             IrExpr::Builtin { op, args } => match op {
                 BuiltinOp::PrintI64 => {
@@ -749,7 +1259,17 @@ impl<'a> FnEmitter<'a> {
                 }
                 BuiltinOp::Alloc => {
                     self.emit_expr(&args[0]);
-                    self.wasm_fn.instruction(&W::Call(HELPER_ALLOC));
+                    self.wasm_fn.instruction(&W::Call(self.helper_alloc));
+                }
+                BuiltinOp::Free => {
+                    self.emit_expr(&args[0]);
+                    self.wasm_fn.instruction(&W::Call(self.helper_free));
+                }
+                BuiltinOp::HeapLiveAllocs => {
+                    self.wasm_fn.instruction(&W::GlobalGet(GLOBAL_LIVE_ALLOCS));
+                }
+                BuiltinOp::HeapLiveBytes => {
+                    self.wasm_fn.instruction(&W::GlobalGet(GLOBAL_LIVE_BYTES));
                 }
                 BuiltinOp::LoadI64(off) => {
                     self.emit_expr(&args[0]);
@@ -772,7 +1292,7 @@ impl<'a> FnEmitter<'a> {
                 BuiltinOp::StrEq => {
                     self.emit_expr(&args[0]);
                     self.emit_expr(&args[1]);
-                    self.wasm_fn.instruction(&W::Call(HELPER_STR_EQ));
+                    self.wasm_fn.instruction(&W::Call(self.helper_str_eq));
                 }
                 BuiltinOp::StrLen => {
                     self.emit_expr(&args[0]);
@@ -781,17 +1301,38 @@ impl<'a> FnEmitter<'a> {
                 }
                 BuiltinOp::AbsI64 => {
                     self.emit_expr(&args[0]);
-                    self.wasm_fn.instruction(&W::Call(HELPER_ABS_I64));
+                    self.wasm_fn.instruction(&W::Call(self.helper_abs_i64));
                 }
                 BuiltinOp::MinI64 => {
                     self.emit_expr(&args[0]);
                     self.emit_expr(&args[1]);
-                    self.wasm_fn.instruction(&W::Call(HELPER_MIN_I64));
+                    self.wasm_fn.instruction(&W::Call(self.helper_min_i64));
                 }
                 BuiltinOp::MaxI64 => {
                     self.emit_expr(&args[0]);
                     self.emit_expr(&args[1]);
-                    self.wasm_fn.instruction(&W::Call(HELPER_MAX_I64));
+                    self.wasm_fn.instruction(&W::Call(self.helper_max_i64));
+                }
+                BuiltinOp::F64ToStr
+                | BuiltinOp::FsRead
+                | BuiltinOp::FsWrite
+                | BuiltinOp::FsExists
+                | BuiltinOp::FsRemove
+                | BuiltinOp::NetHttpGet
+                | BuiltinOp::EnvGet
+                | BuiltinOp::ArgsLen
+                | BuiltinOp::ArgsGet
+                | BuiltinOp::ClockMs => {
+                    for a in args {
+                        self.emit_expr(a);
+                    }
+                    if let Some(slot) = optional_builtin_slot(*op)
+                        && let Some(idx) = self.opt_imports[slot]
+                    {
+                        self.wasm_fn.instruction(&W::Call(idx));
+                    } else {
+                        self.wasm_fn.instruction(&W::I64Const(0));
+                    }
                 }
             },
         }

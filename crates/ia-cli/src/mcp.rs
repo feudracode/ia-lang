@@ -11,7 +11,6 @@ use ia_diagnostics::{DiagnosticReport, Severity};
 use ia_runtime::fuzz::{fuzz_contracts, FuzzConfig, FuzzTarget};
 use ia_runtime::{run_module, run_parity, Target};
 use serde_json::{json, Value};
-use std::fs;
 use std::io::{self, BufRead, BufReader, Write};
 use std::path::Path;
 
@@ -256,19 +255,38 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn load_source(args: &Value) -> Result<(String, String), String> {
+fn load_project_from_args(
+    args: &Value,
+    include_local_tests: bool,
+) -> Result<ia_project::LoadedProject, String> {
     if let Some(src) = args.get("source").and_then(Value::as_str) {
         let name = args
             .get("file")
             .and_then(Value::as_str)
             .unwrap_or("inline.ia")
             .to_string();
-        return Ok((name, src.to_string()));
+        return Ok(ia_project::resolve_with_loader_opts(
+            &name,
+            src,
+            include_local_tests,
+            |path, from_file| {
+                let from_dir = Path::new(from_file)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| Path::new("."));
+                let rel: std::path::PathBuf = path.iter().collect();
+                let cand = from_dir.join(&rel).with_extension("ia");
+                if cand.is_file() {
+                    let s = std::fs::read_to_string(&cand)
+                        .map_err(|e| vec![format!("failed to read `{}`: {e}", cand.display())])?;
+                    return Ok((cand.display().to_string(), s));
+                }
+                Err(vec![cand.display().to_string()])
+            },
+        ));
     }
     if let Some(file) = args.get("file").and_then(Value::as_str) {
-        let src = fs::read_to_string(file)
-            .map_err(|e| format!("failed to read `{file}`: {e}"))?;
-        return Ok((file.to_string(), src));
+        return ia_project::load_from_path_with_options(Path::new(file), include_local_tests);
     }
     Err("expected either `file` or `source` argument".to_string())
 }
@@ -292,16 +310,19 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
         );
     }
 
-    let (file_name, source) = match load_source(args) {
+    let loaded = match load_project_from_args(args, name == "ia_test") {
         Ok(v) => v,
         Err(e) => return (true, json!({ "ok": false, "error": e })),
     };
 
     match name {
         "ia_check" => {
-            let parsed = ia_parser::parse(&source, &file_name);
-            let mut diags = parsed.diagnostics;
-            let checked = ia_typeck::check(&parsed.program, &source, &file_name);
+            let mut diags = loaded.diagnostics;
+            let checked = ia_typeck::check(
+                &loaded.program,
+                &loaded.entry_source,
+                &loaded.entry_file,
+            );
             diags.extend(checked.diagnostics);
             let report = DiagnosticReport::from_diagnostics(diags);
             let ok = report.ok;
@@ -312,27 +333,26 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 .get("include_private")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let parsed = ia_parser::parse(&source, &file_name);
-            let mod_name = Path::new(&file_name)
+            let mod_name = Path::new(&loaded.entry_file)
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("main");
             let surface = ia_surface::extract_surface(
                 mod_name,
-                &parsed.program,
+                &loaded.program,
                 &ia_surface::SurfaceOptions { include_private },
             );
-            let reduction_pct = if source.is_empty() {
+            let reduction_pct = if loaded.entry_source.is_empty() {
                 0.0
             } else {
-                (100.0 * (1.0 - surface.len() as f64 / source.len() as f64)).max(0.0)
+                (100.0 * (1.0 - surface.len() as f64 / loaded.entry_source.len() as f64)).max(0.0)
             };
             (
                 false,
                 json!({
                     "ok": true,
                     "module": mod_name,
-                    "source_chars": source.len(),
+                    "source_chars": loaded.entry_source.len(),
                     "surface_chars": surface.len(),
                     "reduction_pct": (reduction_pct * 10.0).round() / 10.0,
                     "surface": surface,
@@ -340,9 +360,12 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
             )
         }
         "ia_test" => {
-            let parsed = ia_parser::parse(&source, &file_name);
-            let mut diags = parsed.diagnostics;
-            let checked = ia_typeck::check(&parsed.program, &source, &file_name);
+            let mut diags = loaded.diagnostics;
+            let checked = ia_typeck::check(
+                &loaded.program,
+                &loaded.entry_source,
+                &loaded.entry_file,
+            );
             diags.extend(checked.diagnostics.clone());
             if diags.iter().any(|d| d.severity == Severity::Error) {
                 let report = DiagnosticReport::from_diagnostics(diags);
@@ -353,7 +376,7 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 .get("target")
                 .and_then(Value::as_str)
                 .unwrap_or("both");
-            let ir = ia_ir::lower(&parsed.program, &checked);
+            let ir = ia_ir::lower(&loaded.program, &checked);
 
             let mut cases = Vec::new();
             let mut passed = 0usize;
@@ -393,7 +416,7 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                     seed,
                     target: parse_fuzz_target(target_str),
                 };
-                match fuzz_contracts(&parsed.program, &checked, &ir, &cfg) {
+                match fuzz_contracts(&loaded.program, &checked, &ir, &cfg) {
                     Ok(rep) => Some(rep),
                     Err(e) => return (true, json!({ "ok": false, "error": e })),
                 }
@@ -415,15 +438,18 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
             )
         }
         "ia_fuzz" => {
-            let parsed = ia_parser::parse(&source, &file_name);
-            let mut diags = parsed.diagnostics;
-            let checked = ia_typeck::check(&parsed.program, &source, &file_name);
+            let mut diags = loaded.diagnostics;
+            let checked = ia_typeck::check(
+                &loaded.program,
+                &loaded.entry_source,
+                &loaded.entry_file,
+            );
             diags.extend(checked.diagnostics.clone());
             if diags.iter().any(|d| d.severity == Severity::Error) {
                 let report = DiagnosticReport::from_diagnostics(diags);
                 return (true, serde_json::to_value(report).unwrap());
             }
-            let ir = ia_ir::lower(&parsed.program, &checked);
+            let ir = ia_ir::lower(&loaded.program, &checked);
             let cases = args.get("cases").and_then(Value::as_u64).unwrap_or(64) as usize;
             let seed = args
                 .get("seed")
@@ -439,25 +465,28 @@ fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
                 seed,
                 target,
             };
-            match fuzz_contracts(&parsed.program, &checked, &ir, &cfg) {
+            match fuzz_contracts(&loaded.program, &checked, &ir, &cfg) {
                 Ok(rep) => (!rep.ok, serde_json::to_value(rep).unwrap()),
                 Err(e) => (true, json!({ "ok": false, "error": e })),
             }
         }
         "ia_run" => {
-            let parsed = ia_parser::parse(&source, &file_name);
-            let mut diags = parsed.diagnostics;
-            let checked = ia_typeck::check(&parsed.program, &source, &file_name);
+            let mut diags = loaded.diagnostics;
+            let checked = ia_typeck::check(
+                &loaded.program,
+                &loaded.entry_source,
+                &loaded.entry_file,
+            );
             diags.extend(checked.diagnostics.clone());
             if diags.iter().any(|d| d.severity == Severity::Error) {
                 let report = DiagnosticReport::from_diagnostics(diags);
                 return (true, serde_json::to_value(report).unwrap());
             }
-            let ir = ia_ir::lower(&parsed.program, &checked);
+            let ir = ia_ir::lower(&loaded.program, &checked);
             if ir.main_fn.is_none() {
                 return (
                     true,
-                    json!({ "ok": false, "error": format!("`{file_name}` defines no `main` function") }),
+                    json!({ "ok": false, "error": format!("`{}` defines no `main` function", loaded.entry_file) }),
                 );
             }
             let target_str = args.get("target").and_then(Value::as_str).unwrap_or("wasm");

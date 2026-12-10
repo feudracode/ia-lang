@@ -31,20 +31,76 @@ impl LspServer {
     }
 
     fn analyze_doc(&mut self, uri: &str, text: String) -> Value {
-        let parsed = ia_parser::parse(&text, uri);
-        let mut diags = parsed.diagnostics;
-        let checked = ia_typeck::check(&parsed.program, &text, uri);
+        let local_parsed = ia_parser::parse(&text, uri);
+        let has_uses = local_parsed
+            .program
+            .items
+            .iter()
+            .any(|it| matches!(it, Item::Use(_)));
+
+        let (merged_program, mut diags) = if has_uses && let Some(fs_path) = uri_to_fs_path(uri) {
+            let manifest_info = ia_project::find_manifest(&fs_path);
+            let project_root = manifest_info.as_ref().map(|(r, _)| r.clone());
+            let deps = manifest_info
+                .map(|(_, m)| m.dependencies)
+                .unwrap_or_default();
+            let entry_str = fs_path.display().to_string();
+            let loaded = ia_project::resolve_with_loader(&entry_str, &text, |mod_path, from| {
+                let from_dir = std::path::Path::new(from)
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty())
+                    .unwrap_or_else(|| std::path::Path::new("."));
+                let rel: std::path::PathBuf = mod_path.iter().collect();
+                let mut cands = vec![
+                    from_dir.join(&rel).with_extension("ia"),
+                    from_dir.join(&rel).join("mod.ia"),
+                ];
+                if let Some(ref root) = project_root {
+                    cands.push(root.join("src").join(&rel).with_extension("ia"));
+                    cands.push(root.join("src").join(&rel).join("mod.ia"));
+                }
+                if let Some(first) = mod_path.first()
+                    && let Some(dep_dir) = deps.get(first)
+                {
+                    if mod_path.len() == 1 {
+                        cands.push(dep_dir.join("src").join("lib.ia"));
+                    } else {
+                        let tail: std::path::PathBuf = mod_path[1..].iter().collect();
+                        cands.push(dep_dir.join("src").join(&tail).with_extension("ia"));
+                    }
+                }
+                let mut searched = Vec::new();
+                for c in cands {
+                    if c.is_file() {
+                        let s = std::fs::read_to_string(&c)
+                            .map_err(|e| vec![format!("read `{}`: {e}", c.display())])?;
+                        return Ok((c.display().to_string(), s));
+                    }
+                    searched.push(c.display().to_string());
+                }
+                Err(searched)
+            });
+            (loaded.program, loaded.diagnostics)
+        } else {
+            (local_parsed.program.clone(), local_parsed.diagnostics)
+        };
+
+        let checked = ia_typeck::check(&merged_program, &text, uri);
         diags.extend(checked.diagnostics);
 
+        let entry_fs = uri_to_fs_path(uri).map(|p| p.display().to_string());
         let lsp_diags: Vec<Value> = diags
             .iter()
+            .filter(|d| {
+                d.file == uri || entry_fs.as_ref().is_some_and(|ef| ef == &d.file)
+            })
             .map(|d| diagnostic_to_lsp(d, &text))
             .collect();
         self.docs.insert(
             uri.to_string(),
             DocState {
                 text,
-                program: parsed.program,
+                program: local_parsed.program,
                 diagnostics: diags,
             },
         );
@@ -318,6 +374,34 @@ impl LspServer {
                         "contents": { "kind": "markdown", "value": md }
                     }));
                 }
+                Item::Trait(tr) if tr.name == word => {
+                    let md = format!("```ia\ntrait {} ({} method(s))\n```", tr.name, tr.methods.len());
+                    return Some(json!({
+                        "contents": { "kind": "markdown", "value": md }
+                    }));
+                }
+                Item::ExternFn(ef) if ef.name == word => {
+                    let ps: Vec<String> = ef
+                        .params
+                        .iter()
+                        .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
+                        .collect();
+                    let ret = ef
+                        .return_type
+                        .as_ref()
+                        .map(|r| format!(" -> {}", format_type_expr(r)))
+                        .unwrap_or_default();
+                    let md = format!(
+                        "```ia\nextern \"{}\" fn {}({}){ret} {}\n```",
+                        ef.abi,
+                        ef.name,
+                        ps.join(", "),
+                        ef.effects
+                    );
+                    return Some(json!({
+                        "contents": { "kind": "markdown", "value": md }
+                    }));
+                }
                 _ => {}
             }
         }
@@ -338,9 +422,9 @@ impl LspServer {
         let mut items = Vec::new();
 
         for kw in [
-            "fn", "let", "mut", "pub", "struct", "enum", "type", "use", "if", "else", "match",
-            "for", "in", "while", "return", "break", "continue", "requires", "ensures", "test",
-            "assert", "ok", "err", "some", "none", "true", "false",
+            "fn", "let", "mut", "pub", "struct", "enum", "trait", "impl", "extern", "type", "use",
+            "if", "else", "match", "for", "in", "while", "return", "break", "continue", "requires",
+            "ensures", "test", "assert", "ok", "err", "some", "none", "true", "false",
         ] {
             items.push(json!({
                 "label": kw,
@@ -385,6 +469,16 @@ impl LspServer {
                             }));
                         }
                     }
+                    Item::Trait(tr) => items.push(json!({
+                        "label": tr.name,
+                        "kind": 8, // Interface
+                        "detail": format!("trait {}", tr.name)
+                    })),
+                    Item::ExternFn(ef) => items.push(json!({
+                        "label": ef.name,
+                        "kind": 3, // Function
+                        "detail": format!("extern \"{}\" fn {}", ef.abi, ef.name)
+                    })),
                     _ => {}
                 }
             }
@@ -508,6 +602,28 @@ impl LspServer {
                     "range": span_to_lsp_range(t.span, &doc.text),
                     "selectionRange": span_to_lsp_range(t.span, &doc.text),
                 })),
+                Item::Trait(tr) => syms.push(json!({
+                    "name": tr.name,
+                    "kind": 11, // Interface
+                    "range": span_to_lsp_range(tr.span, &doc.text),
+                    "selectionRange": span_to_lsp_range(tr.span, &doc.text),
+                })),
+                Item::Impl(imp) => syms.push(json!({
+                    "name": match &imp.trait_name {
+                        Some(t) => format!("impl {t} for {}", format_type_expr(&imp.target_type)),
+                        None => format!("impl {}", format_type_expr(&imp.target_type)),
+                    },
+                    "kind": 5, // Class
+                    "range": span_to_lsp_range(imp.span, &doc.text),
+                    "selectionRange": span_to_lsp_range(imp.span, &doc.text),
+                })),
+                Item::ExternFn(ef) => syms.push(json!({
+                    "name": ef.name,
+                    "detail": format!("extern \"{}\" {}", ef.abi, ef.effects),
+                    "kind": 12,
+                    "range": span_to_lsp_range(ef.span, &doc.text),
+                    "selectionRange": span_to_lsp_range(ef.span, &doc.text),
+                })),
                 Item::Use(_) => {}
             }
         }
@@ -527,6 +643,8 @@ impl LspServer {
                 Item::Struct(s) if s.name == word => Some(s.span),
                 Item::Enum(e) if e.name == word => Some(e.span),
                 Item::TypeAlias(t) if t.name == word => Some(t.span),
+                Item::Trait(tr) if tr.name == word => Some(tr.span),
+                Item::ExternFn(ef) if ef.name == word => Some(ef.span),
                 _ => None,
             };
             if let Some(sp) = span {
@@ -538,6 +656,16 @@ impl LspServer {
         }
         None
     }
+}
+
+fn uri_to_fs_path(uri: &str) -> Option<std::path::PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let trimmed = if rest.starts_with('/') && rest.as_bytes().get(2) == Some(&b':') {
+        &rest[1..]
+    } else {
+        rest
+    };
+    Some(std::path::PathBuf::from(trimmed.replace("%20", " ")))
 }
 
 fn char_col_to_utf16(text: &str, line_0: usize, col_1: usize) -> usize {
@@ -695,6 +823,33 @@ const BUILTIN_DOCS: &[(&str, &str, &str)] = &[
     ("ptr_read_i64", "fn ptr_read_i64(addr: u64) -> i64 [unsafe]", "Unchecked raw 64-bit read (requires `[unsafe]`)."),
     ("ptr_write_i64", "fn ptr_write_i64(addr: u64, v: i64) [unsafe]", "Unchecked raw 64-bit write (requires `[unsafe]`)."),
     ("mem_copy", "fn mem_copy(dst: u64, src: u64, len: u64) [unsafe]", "Overlap-safe raw byte copy (requires `[unsafe]`)."),
+    ("mem_free", "fn mem_free(addr: u64) [unsafe]", "Manually release a heap allocation (requires `[unsafe]`)."),
+    ("heap_live_allocs", "fn heap_live_allocs() -> i64 [pure]", "Current number of live heap allocations (for leak verification)."),
+    ("heap_live_bytes", "fn heap_live_bytes() -> i64 [pure]", "Current total live heap bytes allocated."),
+    ("buf_free", "fn buf_free(b: Buffer) [pure]", "Deterministically free a `Buffer` and its header."),
+    ("arena_free", "fn arena_free(a: Arena) [pure]", "Deterministically free an `Arena` slab and its header."),
+    ("f64_to_str", "fn f64_to_str(v: f64) -> str [pure]", "Convert a 64-bit float to canonical decimal string."),
+    ("str_slice", "fn str_slice(s: str, start: i64, end: i64) -> str [pure]", "Return clamped byte slice `s[start..end]`."),
+    ("str_contains", "fn str_contains(s: str, pat: str) -> bool [pure]", "Check whether `s` contains substring `pat`."),
+    ("str_starts_with", "fn str_starts_with(s: str, prefix: str) -> bool [pure]", "Check whether `s` starts with `prefix`."),
+    ("str_ends_with", "fn str_ends_with(s: str, suffix: str) -> bool [pure]", "Check whether `s` ends with `suffix`."),
+    ("str_trim", "fn str_trim(s: str) -> str [pure]", "Strip leading and trailing ASCII whitespace."),
+    ("str_split", "fn str_split(s: str, sep: str) -> List<str> [pure]", "Split string `s` by separator `sep`."),
+    ("str_replace", "fn str_replace(s: str, from: str, to: str) -> str [pure]", "Replace all occurrences of `from` with `to`."),
+    ("str_index_of", "fn str_index_of(s: str, pat: str) -> Option<i64> [pure]", "Return byte offset of first occurrence of `pat` in `s`."),
+    ("str_parse_i64", "fn str_parse_i64(s: str) -> Result<i64, str> [pure]", "Parse signed 64-bit decimal integer from string."),
+    ("list_map", "fn list_map(xs: List<T>, f: fn(T) -> U) -> List<U> [pure]", "Transform each element of `xs` using function/closure `f`."),
+    ("list_filter", "fn list_filter(xs: List<T>, f: fn(T) -> bool) -> List<T> [pure]", "Filter elements of `xs` matching predicate `f`."),
+    ("list_fold", "fn list_fold(xs: List<T>, init: A, f: fn(A, T) -> A) -> A [pure]", "Left-fold elements of `xs` starting from `init`."),
+    ("fs_read", "fn fs_read(path: str) -> Result<str, str> [fs]", "Read UTF-8 text file (requires `[fs]`)."),
+    ("fs_write", "fn fs_write(path: str, content: str) -> Result<(), str> [fs]", "Write file contents (requires `[fs]`)."),
+    ("fs_exists", "fn fs_exists(path: str) -> bool [fs]", "Check whether path exists on filesystem (requires `[fs]`)."),
+    ("fs_remove", "fn fs_remove(path: str) -> Result<(), str> [fs]", "Delete a file (requires `[fs]`)."),
+    ("net_http_get", "fn net_http_get(url: str) -> Result<str, str> [net]", "Perform an HTTP/1.1 GET request (requires `[net]`)."),
+    ("env_get", "fn env_get(name: str) -> Option<str> [io]", "Read an environment variable (requires `[io]`)."),
+    ("args_len", "fn args_len() -> i64 [io]", "Return CLI argument count (requires `[io]`)."),
+    ("args_get", "fn args_get(idx: i64) -> Option<str> [io]", "Return CLI argument at index (requires `[io]`)."),
+    ("clock_ms", "fn clock_ms() -> i64 [io]", "Unix epoch timestamp in milliseconds (requires `[io]`)."),
 ];
 
 pub fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<Value>> {

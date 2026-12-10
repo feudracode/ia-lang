@@ -21,6 +21,14 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
             let arg_s: Vec<String> = args.iter().map(format_type_expr).collect();
             format!("{name}<{}>", arg_s.join(", "))
         }
+        TypeExprKind::Fn {
+            params,
+            ret,
+            effects,
+        } => {
+            let ps: Vec<String> = params.iter().map(format_type_expr).collect();
+            format!("fn({}) -> {} {effects}", ps.join(", "), format_type_expr(ret))
+        }
         TypeExprKind::Unit => "unit".to_string(),
     }
 }
@@ -77,7 +85,7 @@ fn format_item(item: &Item, out: &mut String) {
             }
             out.push_str("struct ");
             out.push_str(&s.name);
-            format_type_params(&s.type_params, out);
+            format_type_params_with_bounds(&s.type_params, &s.type_param_bounds, out);
             out.push_str(" {\n");
             for f in &s.fields {
                 out.push_str(&format!("    {}: {},\n", f.name, format_type_expr(&f.ty)));
@@ -91,7 +99,7 @@ fn format_item(item: &Item, out: &mut String) {
             }
             out.push_str("enum ");
             out.push_str(&e.name);
-            format_type_params(&e.type_params, out);
+            format_type_params_with_bounds(&e.type_params, &e.type_param_bounds, out);
             out.push_str(" {\n");
             for v in &e.variants {
                 if v.fields.is_empty() {
@@ -103,57 +111,174 @@ fn format_item(item: &Item, out: &mut String) {
             }
             out.push('}');
         }
-        Item::Fn(f) => {
-            format_attrs(&f.attrs, out);
-            if f.is_pub {
+        Item::Trait(tr) => {
+            format_attrs(&tr.attrs, out);
+            if tr.is_pub {
                 out.push_str("pub ");
             }
-            out.push_str("fn ");
-            out.push_str(&f.name);
-            format_type_params(&f.type_params, out);
-            out.push('(');
-            let ps: Vec<String> = f
-                .params
-                .iter()
-                .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
-                .collect();
-            out.push_str(&ps.join(", "));
+            out.push_str("trait ");
+            out.push_str(&tr.name);
+            format_type_params(&tr.type_params, out);
+            out.push_str(" {\n");
+            for m in &tr.methods {
+                out.push_str("    fn ");
+                out.push_str(&m.name);
+                out.push('(');
+                format_fn_params(&m.params, out);
+                out.push(')');
+                if let Some(rt) = &m.return_type {
+                    out.push_str(" -> ");
+                    out.push_str(&format_type_expr(rt));
+                }
+                out.push(' ');
+                out.push_str(&m.effects.to_string());
+                if let Some(body) = &m.default_body {
+                    out.push(' ');
+                    format_block(body, 1, out);
+                }
+                out.push('\n');
+            }
+            out.push('}');
+        }
+        Item::Impl(imp) => {
+            out.push_str("impl");
+            format_type_params_with_bounds(&imp.type_params, &imp.type_param_bounds, out);
+            out.push(' ');
+            if let Some(tr) = &imp.trait_name {
+                out.push_str(tr);
+                out.push_str(" for ");
+            }
+            out.push_str(&format_type_expr(&imp.target_type));
+            out.push_str(" {\n");
+            for (i, m) in imp.methods.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                format_fn_with_indent(m, 1, out);
+                out.push('\n');
+            }
+            out.push('}');
+        }
+        Item::ExternFn(ef) => {
+            format_attrs(&ef.attrs, out);
+            if ef.is_pub {
+                out.push_str("pub ");
+            }
+            out.push_str(&format!("extern \"{}\" fn {}(", escape_str(&ef.abi), ef.name));
+            format_fn_params(&ef.params, out);
             out.push(')');
-            if let Some(rt) = &f.return_type {
+            if let Some(rt) = &ef.return_type {
                 out.push_str(" -> ");
                 out.push_str(&format_type_expr(rt));
             }
             out.push(' ');
-            out.push_str(&f.effects.to_string());
-            if f.contracts.is_empty() {
-                out.push(' ');
-            } else {
-                out.push('\n');
-                for c in &f.contracts {
-                    match c {
-                        Contract::Requires { expr, .. } => {
-                            out.push_str("    requires(");
-                            format_expr(expr, 1, out);
-                            out.push_str(")\n");
-                        }
-                        Contract::Ensures { binding, expr, .. } => {
-                            out.push_str("    ensures(");
-                            if let Some(b) = binding {
-                                out.push_str(b);
-                                out.push_str(" => ");
-                            }
-                            format_expr(expr, 1, out);
-                            out.push_str(")\n");
-                        }
-                    }
-                }
-            }
-            format_block(&f.body, 0, out);
+            out.push_str(&ef.effects.to_string());
         }
+        Item::Fn(f) => format_fn_with_indent(f, 0, out),
         Item::Test(t) => {
             out.push_str(&format!("test \"{}\" ", escape_str(&t.name)));
             format_block(&t.body, 0, out);
         }
+    }
+}
+
+fn format_fn_params(params: &[Param], out: &mut String) {
+    let ps: Vec<String> = params
+        .iter()
+        .map(|p| {
+            if p.name == "self" {
+                "self".to_string()
+            } else {
+                format!("{}: {}", p.name, format_type_expr(&p.ty))
+            }
+        })
+        .collect();
+    out.push_str(&ps.join(", "));
+}
+
+fn format_fn_with_indent(f: &FnDecl, indent: usize, out: &mut String) {
+    let pad = "    ".repeat(indent);
+    for attr in &f.attrs {
+        out.push_str(&pad);
+        out.push('@');
+        out.push_str(&attr.name);
+        if !attr.args.is_empty() {
+            out.push('(');
+            out.push_str(&attr.args.join(", "));
+            out.push(')');
+        }
+        out.push('\n');
+    }
+    out.push_str(&pad);
+    if f.is_pub {
+        out.push_str("pub ");
+    }
+    out.push_str("fn ");
+    out.push_str(&f.name);
+    format_type_params_with_bounds(&f.type_params, &f.type_param_bounds, out);
+    out.push('(');
+    format_fn_params(&f.params, out);
+    out.push(')');
+    if let Some(rt) = &f.return_type {
+        out.push_str(" -> ");
+        out.push_str(&format_type_expr(rt));
+    }
+    out.push(' ');
+    out.push_str(&f.effects.to_string());
+    if f.contracts.is_empty() {
+        out.push(' ');
+    } else {
+        out.push('\n');
+        let cpad = "    ".repeat(indent + 1);
+        for c in &f.contracts {
+            match c {
+                Contract::Requires { expr, .. } => {
+                    out.push_str(&cpad);
+                    out.push_str("requires(");
+                    format_expr(expr, indent + 1, out);
+                    out.push_str(")\n");
+                }
+                Contract::Ensures { binding, expr, .. } => {
+                    out.push_str(&cpad);
+                    out.push_str("ensures(");
+                    if let Some(b) = binding {
+                        out.push_str(b);
+                        out.push_str(" => ");
+                    }
+                    format_expr(expr, indent + 1, out);
+                    out.push_str(")\n");
+                }
+            }
+        }
+        out.push_str(&pad);
+    }
+    format_block(&f.body, indent, out);
+}
+
+fn format_type_params_with_bounds(
+    params: &[String],
+    bounds: &[(String, Vec<String>)],
+    out: &mut String,
+) {
+    if !params.is_empty() {
+        out.push('<');
+        let items: Vec<String> = params
+            .iter()
+            .map(|p| {
+                let b = bounds
+                    .iter()
+                    .find(|(n, _)| n == p)
+                    .map(|(_, bs)| bs.as_slice())
+                    .unwrap_or(&[]);
+                if b.is_empty() {
+                    p.clone()
+                } else {
+                    format!("{p}: {}", b.join(" + "))
+                }
+            })
+            .collect();
+        out.push_str(&items.join(", "));
+        out.push('>');
     }
 }
 
@@ -255,6 +380,23 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
         }
         ExprKind::BoolLit(v) => out.push_str(if *v { "true" } else { "false" }),
         ExprKind::StrLit(s) => out.push_str(&format!("\"{}\"", escape_str(s))),
+        ExprKind::FormatStr(parts) => {
+            out.push_str("f\"");
+            for part in parts {
+                match part {
+                    FormatPart::Literal(lit) => {
+                        let escaped = escape_str(lit).replace('{', "{{").replace('}', "}}");
+                        out.push_str(&escaped);
+                    }
+                    FormatPart::Expr(e) => {
+                        out.push('{');
+                        format_expr(e, indent, out);
+                        out.push('}');
+                    }
+                }
+            }
+            out.push('"');
+        }
         ExprKind::UnitLit => out.push_str("()"),
         ExprKind::Ident(name) => out.push_str(name),
         ExprKind::Binary { op, left, right } => {
@@ -299,8 +441,16 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
                 format_expr(operand, indent, out);
             }
         }
-        ExprKind::Call { callee, args } => {
+        ExprKind::Call {
+            callee,
+            type_args,
+            args,
+        } => {
             format_expr(callee, indent, out);
+            if !type_args.is_empty() {
+                let ts: Vec<String> = type_args.iter().map(format_type_expr).collect();
+                out.push_str(&format!("::<{}>", ts.join(", ")));
+            }
             out.push('(');
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
@@ -309,6 +459,26 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
                 format_expr(a, indent, out);
             }
             out.push(')');
+        }
+        ExprKind::Closure { params, ret, body } => {
+            out.push('|');
+            for (i, (pname, pty)) in params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(pname);
+                if let Some(t) = pty {
+                    out.push_str(": ");
+                    out.push_str(&format_type_expr(t));
+                }
+            }
+            out.push('|');
+            if let Some(r) = ret {
+                out.push_str(" -> ");
+                out.push_str(&format_type_expr(r));
+            }
+            out.push(' ');
+            format_expr(body, indent, out);
         }
         ExprKind::Field { target, field } => {
             format_expr(target, indent, out);
@@ -321,8 +491,16 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
             format_expr(index, indent, out);
             out.push(']');
         }
-        ExprKind::StructLit { name, fields } => {
+        ExprKind::StructLit {
+            name,
+            type_args,
+            fields,
+        } => {
             out.push_str(name);
+            if !type_args.is_empty() {
+                let ts: Vec<String> = type_args.iter().map(format_type_expr).collect();
+                out.push_str(&format!("<{}>", ts.join(", ")));
+            }
             out.push_str(" { ");
             for (i, (fname, fexpr)) in fields.iter().enumerate() {
                 if i > 0 {
@@ -336,10 +514,16 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
         }
         ExprKind::EnumLit {
             enum_name,
+            type_args,
             variant,
             args,
         } => {
-            out.push_str(&format!("{enum_name}::{variant}"));
+            out.push_str(enum_name);
+            if !type_args.is_empty() {
+                let ts: Vec<String> = type_args.iter().map(format_type_expr).collect();
+                out.push_str(&format!("<{}>", ts.join(", ")));
+            }
+            out.push_str(&format!("::{variant}"));
             if !args.is_empty() {
                 out.push('(');
                 for (i, a) in args.iter().enumerate() {
@@ -394,6 +578,10 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
             for arm in arms {
                 out.push_str(&inner);
                 format_pattern(&arm.pattern, out);
+                if let Some(g) = &arm.guard {
+                    out.push_str(" if ");
+                    format_expr(g, indent + 1, out);
+                }
                 out.push_str(" => ");
                 format_expr(&arm.body, indent + 1, out);
                 out.push_str(",\n");
@@ -459,6 +647,19 @@ fn format_pattern(pat: &Pattern, out: &mut String) {
                 }
                 out.push(')');
             }
+        }
+        PatternKind::Struct { name, fields } => {
+            out.push_str(name);
+            out.push_str(" { ");
+            for (i, (fname, fpat)) in fields.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(fname);
+                out.push_str(": ");
+                format_pattern(fpat, out);
+            }
+            out.push_str(" }");
         }
     }
 }

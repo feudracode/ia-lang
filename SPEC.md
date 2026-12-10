@@ -1,4 +1,4 @@
-# IA Language Specification (`SPEC.md`) — v0.1
+# IA Language Specification (`SPEC.md`) — v0.2
 
 ## 1. Design Goals
 
@@ -16,9 +16,16 @@
   - Integers: decimal (`42`, `1_000_000`) and hexadecimal (`0xff`, `0xDEAD_BEEF`).
   - Floats: `3.14`, `0.5`.
   - Booleans: `true`, `false`.
-  - Strings: `"..."` supporting escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\0`.
-- **Reserved Keywords (27)**:
-  `fn`, `let`, `mut`, `type`, `struct`, `enum`, `pub`, `use`, `if`, `else`, `match`, `for`, `in`, `while`, `return`, `break`, `continue`, `true`, `false`, `ok`, `err`, `some`, `none`, `requires`, `ensures`, `test`, `assert`.
+  - Strings: `"..."` supporting escapes `\n`, `\r`, `\t`, `\\`, `\"`, `\0`, and interpolated `f"..."` strings (`{expr}`, escaped braces `{{` / `}}`).
+- **Reserved Keywords (30)**:
+  `fn`, `let`, `mut`, `type`, `struct`, `enum`, `trait`, `impl`, `extern`, `pub`, `use`, `if`, `else`, `match`, `for`, `in`, `while`, `return`, `break`, `continue`, `true`, `false`, `ok`, `err`, `some`, `none`, `requires`, `ensures`, `test`, `assert`.
+
+## 2b. Modules, Projects, Generics, Traits, Closures & FFI
+
+- **Projects & Multi-file Modules**: `ia.toml` manifest (`[package] name, version, entry`), `use mod::{sym, ...}` imports, private symbol isolation, and cycle detection (`E0501–E0504`).
+- **Generics & Traits**: `struct S<T>`, `enum E<T>`, `fn f<T: Trait>(...)`, monomorphization, inherent `impl Type`, `impl Trait for Type` (including default methods and `Drop` deterministic RAII).
+- **First-class Functions & Closures**: `fn(T1, ...) -> R [eff]` types, capturing `|x: T| expr` closures, function values, and `list_map`/`list_filter`/`list_fold`.
+- **C FFI**: `extern "C" fn name(args...) -> R [unsafe]` (with optional `@link_name("sym")`), statically required to carry `[unsafe]` (`E0305`).
 
 ## 3. Types
 
@@ -67,6 +74,7 @@ Functions may attach zero or more preconditions and postconditions:
 | :--- | :--- | :--- |
 | `E0001–E0099` | Lexer | `E0001` unexpected char, `E0002` unterminated block comment, `E0004` unterminated string |
 | `E0100–E0199` | Syntax | `E0100` syntax error, `E0101` `function`/`def` → `fn` patch, `E0102` `null`/`nil` → `none` patch |
-| `E0200–E0299` | Types & Names | `E0201` unknown symbol (+ Levenshtein hints), `E0204` type mismatch, `E0205` immutable assign (+ `let mut` patch), `E0206` invalid `?` |
-| `E0300–E0399` | Effects | `E0301` unknown effect, `E0302` effect violation (+ signature patch), `E0303` non-pure contract, `E0304` non-pure `@hot_reload` / MVU function |
+| `E0200–E0299` | Types & Names | `E0201` unknown symbol (+ Levenshtein hints), `E0204` type mismatch, `E0205` immutable assign (+ `let mut` patch), `E0206` invalid `?`, `E0210` unsatisfied trait bound, `E0211` missing trait method, `E0212` monomorphization depth exceeded |
+| `E0300–E0399` | Effects | `E0301` unknown effect, `E0302` effect violation (+ signature patch), `E0303` non-pure contract, `E0304` non-pure `@hot_reload` / MVU function, `E0305` `extern` fn without `[unsafe]` |
 | `E0400–E0499` | Safety | `E0401` non-exhaustive `match` (lists exact missing variants), `E0402` non-serializable field inside `@hot_reload struct` |
+| `E0500–E0599` | Modules | `E0501` missing module file, `E0502` module cycle, `E0503` unknown export, `E0504` private symbol import |

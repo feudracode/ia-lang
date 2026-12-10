@@ -41,22 +41,23 @@ enum TestTargetArg {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Type-check, effect-check, and validate contracts in a `.ia` file
+    /// Check, type-check, effect-check, and validate contracts in a `.ia` file or `ia.toml` project
     Check {
-        file: PathBuf,
+        /// Path to `.ia` file, `ia.toml`, or project directory (defaults to `.`)
+        file: Option<PathBuf>,
         /// Emit structured JSON diagnostics for AI coding agents
         #[arg(long)]
         json: bool,
     },
     /// Compile and run `main()` on WebAssembly (wasmtime) or native CPU (Cranelift JIT)
     Run {
-        file: PathBuf,
+        file: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "wasm")]
         target: TargetArg,
     },
-    /// Compile a `.ia` file to a `.wasm` module or a standalone native binary
+    /// Compile a `.ia` file or `ia.toml` project to a `.wasm` module or standalone native binary
     Build {
-        file: PathBuf,
+        file: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "wasm")]
         target: TargetArg,
         #[arg(short, long)]
@@ -64,7 +65,7 @@ enum Cmd {
     },
     /// Run all `test "..."` blocks (defaults to verifying parity across BOTH WASM and Native!)
     Test {
-        file: PathBuf,
+        file: Option<PathBuf>,
         #[arg(long, value_enum, default_value = "both")]
         target: TestTargetArg,
         /// Automatically fuzz all contracted `[pure]` functions with N random/edge inputs (e.g. `--fuzz` or `--fuzz 100`)
@@ -78,7 +79,7 @@ enum Cmd {
     },
     /// Property-based contract fuzzer for all `[pure]` functions with `requires`/`ensures`
     Fuzz {
-        file: PathBuf,
+        file: Option<PathBuf>,
         /// Number of generated inputs per contracted `[pure]` function
         #[arg(long, default_value_t = 100)]
         cases: usize,
@@ -90,6 +91,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Scaffold a new multi-file IA project (`ia.toml` + `src/main.ia` + `src/math.ia`)
+    New {
+        name: PathBuf,
+    },
     /// Format a `.ia` file to canonical style
     Fmt {
         file: PathBuf,
@@ -99,14 +104,14 @@ enum Cmd {
     },
     /// Extract compact public API surface (types, signatures, effects, contracts) for LLM context
     Surface {
-        file: PathBuf,
+        file: Option<PathBuf>,
         /// Include private items in the extracted surface
         #[arg(long)]
         all: bool,
     },
     /// Print lowered backend-agnostic TypedIR (for compiler inspection)
     Ir {
-        file: PathBuf,
+        file: Option<PathBuf>,
     },
     /// Start the <20ms Hot Reload WebAssembly dev server for a `.ia` web app
     Dev {
@@ -122,30 +127,54 @@ enum Cmd {
     Lsp,
 }
 
-fn compile_frontend(
-    path: &Path,
-) -> Result<(String, ia_ast::Program, ia_typeck::CheckedProgram, Vec<Diagnostic>), String> {
-    let source =
-        fs::read_to_string(path).map_err(|e| format!("failed to read `{}`: {e}", path.display()))?;
-    let file_str = path.display().to_string();
-    let parsed = ia_parser::parse(&source, &file_str);
-    let mut diags = parsed.diagnostics;
-    let checked = ia_typeck::check(&parsed.program, &source, &file_str);
+fn resolve_target_path(file: Option<PathBuf>) -> PathBuf {
+    file.unwrap_or_else(|| PathBuf::from("."))
+}
+
+struct FrontendBundle {
+    entry_file: PathBuf,
+    entry_source: String,
+    sources: std::collections::HashMap<String, String>,
+    program: ia_ast::Program,
+    checked: ia_typeck::CheckedProgram,
+    diags: Vec<Diagnostic>,
+}
+
+fn compile_frontend(path: &Path, include_local_tests: bool) -> Result<FrontendBundle, String> {
+    let loaded = ia_project::load_from_path_with_options(path, include_local_tests)?;
+    let mut diags = loaded.diagnostics;
+    let checked = ia_typeck::check(&loaded.program, &loaded.entry_source, &loaded.entry_file);
     diags.extend(checked.diagnostics.clone());
-    Ok((source, parsed.program, checked, diags))
+    Ok(FrontendBundle {
+        entry_file: PathBuf::from(&loaded.entry_file),
+        entry_source: loaded.entry_source,
+        sources: loaded.sources,
+        program: loaded.program,
+        checked,
+        diags,
+    })
 }
 
 fn has_errors(diags: &[Diagnostic]) -> bool {
     diags.iter().any(|d| d.severity == Severity::Error)
 }
 
-fn print_diagnostics(diags: &[Diagnostic], source: &str, as_json: bool) {
+fn print_diagnostics(
+    diags: &[Diagnostic],
+    sources: &std::collections::HashMap<String, String>,
+    fallback_source: &str,
+    as_json: bool,
+) {
     if as_json {
         let report = DiagnosticReport::from_diagnostics(diags.to_vec());
         println!("{}", report.to_json_pretty());
     } else {
         for d in diags {
-            eprintln!("{}", d.render_human(source));
+            let src = sources
+                .get(&d.file)
+                .map(String::as_str)
+                .unwrap_or(fallback_source);
+            eprintln!("{}", d.render_human(src));
         }
     }
 }
@@ -200,38 +229,49 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.cmd {
         Cmd::Check { file, json } => {
-            let Ok((source, _prog, _checked, diags)) = compile_frontend(&file) else {
-                eprintln!("error: could not read `{}`", file.display());
-                return ExitCode::FAILURE;
+            let target = resolve_target_path(file);
+            let bundle = match compile_frontend(&target, false) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
             };
             if json {
-                print_diagnostics(&diags, &source, true);
-            } else if diags.is_empty() {
-                println!("ok: {} passed type, effect, and contract checks", file.display());
+                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, true);
+            } else if bundle.diags.is_empty() {
+                println!(
+                    "ok: {} passed type, effect, and contract checks",
+                    bundle.entry_file.display()
+                );
             } else {
-                print_diagnostics(&diags, &source, false);
+                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, false);
             }
-            if has_errors(&diags) {
+            if has_errors(&bundle.diags) {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
             }
         }
         Cmd::Run { file, target } => {
-            let (source, prog, checked, diags) = match compile_frontend(&file) {
+            let path = resolve_target_path(file);
+            let bundle = match compile_frontend(&path, false) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            if has_errors(&diags) {
-                print_diagnostics(&diags, &source, false);
+            if has_errors(&bundle.diags) {
+                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, false);
                 return ExitCode::FAILURE;
             }
-            let ir = ia_ir::lower(&prog, &checked);
+            let ir = ia_ir::lower(&bundle.program, &bundle.checked);
             if ir.main_fn.is_none() {
-                eprintln!("error: `{}` defines no `main` function", file.display());
+                eprintln!(
+                    "error: `{}` defines no `main` function",
+                    bundle.entry_file.display()
+                );
                 return ExitCode::FAILURE;
             }
             let rt_target = match target {
@@ -254,21 +294,22 @@ fn main() -> ExitCode {
             }
         }
         Cmd::Build { file, target, out } => {
-            let (source, prog, checked, diags) = match compile_frontend(&file) {
+            let path = resolve_target_path(file);
+            let bundle = match compile_frontend(&path, false) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            if has_errors(&diags) {
-                print_diagnostics(&diags, &source, false);
+            if has_errors(&bundle.diags) {
+                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, false);
                 return ExitCode::FAILURE;
             }
-            let ir = ia_ir::lower(&prog, &checked);
+            let ir = ia_ir::lower(&bundle.program, &bundle.checked);
             match target {
                 TargetArg::Wasm => {
-                    let out_path = out.unwrap_or_else(|| file.with_extension("wasm"));
+                    let out_path = out.unwrap_or_else(|| bundle.entry_file.with_extension("wasm"));
                     match compile_wasm(&ir) {
                         Ok(bytes) => {
                             if let Err(e) = fs::write(&out_path, &bytes) {
@@ -292,11 +333,11 @@ fn main() -> ExitCode {
                     let out_path = out.unwrap_or_else(|| {
                         #[cfg(windows)]
                         {
-                            file.with_extension("exe")
+                            bundle.entry_file.with_extension("exe")
                         }
                         #[cfg(not(windows))]
                         {
-                            file.with_extension("")
+                            bundle.entry_file.with_extension("")
                         }
                     });
                     let obj_bytes = match compile_object(&ir) {
@@ -326,18 +367,21 @@ fn main() -> ExitCode {
             seed,
             json,
         } => {
-            let (source, prog, checked, diags) = match compile_frontend(&file) {
+            let path = resolve_target_path(file);
+            let include_local = path.is_dir()
+                || path.file_name().and_then(|s| s.to_str()) == Some("ia.toml");
+            let bundle = match compile_frontend(&path, include_local) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            if has_errors(&diags) {
-                print_diagnostics(&diags, &source, json);
+            if has_errors(&bundle.diags) {
+                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, json);
                 return ExitCode::FAILURE;
             }
-            let ir = ia_ir::lower(&prog, &checked);
+            let ir = ia_ir::lower(&bundle.program, &bundle.checked);
             let mut cases = Vec::new();
             let mut passed = 0usize;
             let mut failed = 0usize;
@@ -382,7 +426,7 @@ fn main() -> ExitCode {
                     seed,
                     target: to_fuzz_target(target),
                 };
-                match fuzz_contracts(&prog, &checked, &ir, &cfg) {
+                match fuzz_contracts(&bundle.program, &bundle.checked, &ir, &cfg) {
                     Ok(rep) => Some(rep),
                     Err(e) => {
                         eprintln!("fuzz error: {e}");
@@ -436,24 +480,25 @@ fn main() -> ExitCode {
             target,
             json,
         } => {
-            let (source, prog, checked, diags) = match compile_frontend(&file) {
+            let path = resolve_target_path(file);
+            let bundle = match compile_frontend(&path, false) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            if has_errors(&diags) {
-                print_diagnostics(&diags, &source, json);
+            if has_errors(&bundle.diags) {
+                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, json);
                 return ExitCode::FAILURE;
             }
-            let ir = ia_ir::lower(&prog, &checked);
+            let ir = ia_ir::lower(&bundle.program, &bundle.checked);
             let cfg = FuzzConfig {
                 cases_per_fn: cases,
                 seed,
                 target: to_fuzz_target(target),
             };
-            let report = match fuzz_contracts(&prog, &checked, &ir, &cfg) {
+            let report = match fuzz_contracts(&bundle.program, &bundle.checked, &ir, &cfg) {
                 Ok(r) => r,
                 Err(e) => {
                     eprintln!("fuzz error: {e}");
@@ -478,16 +523,32 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
+        Cmd::New { name } => match ia_project::scaffold_new_project(&name) {
+            Ok(()) => {
+                println!(
+                    "created IA project at `{}` (run `ia test {}` or `ia run {}`)",
+                    name.display(),
+                    name.display(),
+                    name.display()
+                );
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::FAILURE
+            }
+        },
         Cmd::Fmt { file, check } => {
-            let (source, prog, _checked, diags) = match compile_frontend(&file) {
-                Ok(v) => v,
+            let source = match fs::read_to_string(&file) {
+                Ok(s) => s,
                 Err(e) => {
-                    eprintln!("error: {e}");
+                    eprintln!("error: failed to read `{}`: {e}", file.display());
                     return ExitCode::FAILURE;
                 }
             };
-            // Only abort formatting on lexer/syntax errors
-            let parse_errs: Vec<_> = diags
+            let parsed = ia_parser::parse(&source, &file.display().to_string());
+            let parse_errs: Vec<_> = parsed
+                .diagnostics
                 .into_iter()
                 .filter(|d| {
                     matches!(
@@ -498,10 +559,12 @@ fn main() -> ExitCode {
                 })
                 .collect();
             if !parse_errs.is_empty() {
-                print_diagnostics(&parse_errs, &source, false);
+                let mut m = std::collections::HashMap::new();
+                m.insert(file.display().to_string(), source.clone());
+                print_diagnostics(&parse_errs, &m, &source, false);
                 return ExitCode::FAILURE;
             }
-            let formatted = ia_ast::fmt_ast::format_program(&prog);
+            let formatted = ia_ast::fmt_ast::format_program(&parsed.program);
             if check {
                 if formatted == source {
                     println!("ok: {} is formatted", file.display());
@@ -520,51 +583,54 @@ fn main() -> ExitCode {
             }
         }
         Cmd::Surface { file, all } => {
-            let (source, prog, _checked, _diags) = match compile_frontend(&file) {
+            let path = resolve_target_path(file);
+            let bundle = match compile_frontend(&path, false) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            let mod_name = file
+            let mod_name = bundle
+                .entry_file
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or("main");
             let surface = ia_surface::extract_surface(
                 mod_name,
-                &prog,
+                &bundle.program,
                 &ia_surface::SurfaceOptions {
                     include_private: all,
                 },
             );
-            let reduction = if source.is_empty() {
+            let reduction = if bundle.entry_source.is_empty() {
                 0.0
             } else {
-                100.0 * (1.0 - (surface.len() as f64 / source.len() as f64))
+                100.0 * (1.0 - (surface.len() as f64 / bundle.entry_source.len() as f64))
             };
             println!(
                 "// surface: {} chars ({:.1}% smaller than {} chars)\n{}",
                 surface.len(),
                 reduction.max(0.0),
-                source.len(),
+                bundle.entry_source.len(),
                 surface
             );
             ExitCode::SUCCESS
         }
         Cmd::Ir { file } => {
-            let (source, prog, checked, diags) = match compile_frontend(&file) {
+            let path = resolve_target_path(file);
+            let bundle = match compile_frontend(&path, false) {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("error: {e}");
                     return ExitCode::FAILURE;
                 }
             };
-            if has_errors(&diags) {
-                print_diagnostics(&diags, &source, false);
+            if has_errors(&bundle.diags) {
+                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, false);
                 return ExitCode::FAILURE;
             }
-            let ir = ia_ir::lower(&prog, &checked);
+            let ir = ia_ir::lower(&bundle.program, &bundle.checked);
             use std::io::Write;
             let _ = writeln!(std::io::stdout(), "{ir}");
             ExitCode::SUCCESS

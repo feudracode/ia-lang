@@ -34,9 +34,13 @@ jobs:
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/shapes_and_fib.ia
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/collections_and_memory.ia
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/counter_mvu.ia
+          cargo run -p ia-cli -- test --target both --fuzz 64 examples/systems_v2.ia
+          cargo run -p ia-cli -- test --target both examples/multi_file_app
           cargo run -p ia-cli -- build --target wasm examples/transfer.ia -o /tmp/transfer.wasm
           cargo run -p ia-cli -- build --target native examples/collections_and_memory.ia -o /tmp/collections_native
           /tmp/collections_native
+          cargo run -p ia-cli -- build --target native examples/systems_v2.ia -o /tmp/systems_v2
+          /tmp/systems_v2
       - name: Build & verify zero-backend Browser Playground WASM compiler
         run: |
           cargo build --profile playground --target wasm32-unknown-unknown -p ia-playground-wasm

@@ -538,7 +538,7 @@ pub fn fuzz_contracts(
 
     for item in &program.items {
         let Item::Fn(f) = item else { continue };
-        if !f.effects.is_pure() || f.contracts.is_empty() {
+        if !f.type_params.is_empty() || !f.effects.is_pure() || f.contracts.is_empty() {
             continue;
         }
         let Some(sig) = checked.functions.get(&f.name) else {
