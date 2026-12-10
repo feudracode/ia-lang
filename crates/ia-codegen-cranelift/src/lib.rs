@@ -118,6 +118,13 @@ extern "C" fn rt_free(ptr: i64) {
     });
 }
 
+extern "C" fn rt_is_live(ptr: i64) -> i64 {
+    if ptr == 0 {
+        return 0;
+    }
+    JIT_CTX.with(|c| i64::from(c.borrow().allocations.contains_key(&ptr)))
+}
+
 extern "C" fn rt_live_allocs() -> i64 {
     JIT_CTX.with(|c| c.borrow().live_allocs)
 }
@@ -327,6 +334,7 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("ia_rt_print_newline", rt_print_newline as *const u8);
     jit_builder.symbol("ia_rt_alloc", rt_alloc as *const u8);
     jit_builder.symbol("ia_rt_free", rt_free as *const u8);
+    jit_builder.symbol("ia_rt_is_live", rt_is_live as *const u8);
     jit_builder.symbol("ia_rt_live_allocs", rt_live_allocs as *const u8);
     jit_builder.symbol("ia_rt_live_bytes", rt_live_bytes as *const u8);
     jit_builder.symbol("ia_rt_str_eq", rt_str_eq as *const u8);
@@ -685,6 +693,19 @@ void ia_rt_free(int64_t ptr) {
         }
         idx = (idx + 1) & (g_alloc_cap - 1);
     }
+}
+
+int64_t ia_rt_is_live(int64_t ptr) {
+    if (!ptr || !g_alloc_tbl || !g_alloc_cap) return 0;
+    void* p = (void*)(uintptr_t)ptr;
+    size_t idx = ia_hash_ptr(p) & (g_alloc_cap - 1);
+    for (size_t probe = 0; probe < g_alloc_cap; probe++) {
+        uint8_t st = g_alloc_tbl[idx].state;
+        if (st == 0) return 0;
+        if (st == 1 && g_alloc_tbl[idx].ptr == p) return 1;
+        idx = (idx + 1) & (g_alloc_cap - 1);
+    }
+    return 0;
 }
 
 int64_t ia_rt_live_allocs(void) { return g_live_allocs; }
@@ -1090,6 +1111,7 @@ struct RtFuncs {
     print_newline: FuncId,
     alloc: FuncId,
     free: FuncId,
+    is_live: FuncId,
     live_allocs: FuncId,
     live_bytes: FuncId,
     str_eq: FuncId,
@@ -1126,6 +1148,7 @@ fn compile_into_module<M: Module>(
         print_newline: declare_rt(module, "ia_rt_print_newline", &[], &[])?,
         alloc: declare_rt(module, "ia_rt_alloc", &[types::I64], &[types::I64])?,
         free: declare_rt(module, "ia_rt_free", &[types::I64], &[])?,
+        is_live: declare_rt(module, "ia_rt_is_live", &[types::I64], &[types::I64])?,
         live_allocs: declare_rt(module, "ia_rt_live_allocs", &[], &[types::I64])?,
         live_bytes: declare_rt(module, "ia_rt_live_bytes", &[], &[types::I64])?,
         str_eq: declare_rt(module, "ia_rt_str_eq", &[types::I64, types::I64], &[types::I64])?,
@@ -1798,6 +1821,10 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     let p = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.free, &[p]);
                     self.builder.ins().iconst(types::I64, 0)
+                }
+                BuiltinOp::IsLivePtr => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.is_live, &[p])[0]
                 }
                 BuiltinOp::HeapLiveAllocs => self.call_rt(self.rt.live_allocs, &[])[0],
                 BuiltinOp::HeapLiveBytes => self.call_rt(self.rt.live_bytes, &[])[0],

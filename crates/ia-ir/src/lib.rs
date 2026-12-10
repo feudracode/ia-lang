@@ -95,6 +95,7 @@ pub enum BuiltinOp {
     PrintNewline,
     Alloc,
     Free,
+    IsLivePtr,
     HeapLiveAllocs,
     HeapLiveBytes,
     LoadI64(i32),
@@ -4425,6 +4426,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let cnt = self.alloc_local("__rc_cnt", IrType::I64);
                 let rv = self.lower_expr(&args[0], out);
                 out.push(IrStmt::SetLocal { local: r, value: rv });
+                let msg = self.lowerer.intern_str("cannot clone dropped Rc");
+                out.push(IrStmt::TrapIfFalse {
+                    cond: IrExpr::Builtin {
+                        op: BuiltinOp::IsLivePtr,
+                        args: vec![IrExpr::LocalGet(r)],
+                    },
+                    msg,
+                });
                 out.push(IrStmt::SetLocal {
                     local: cnt,
                     value: IrExpr::Builtin {
@@ -4432,7 +4441,6 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         args: vec![IrExpr::LocalGet(r)],
                     },
                 });
-                let msg = self.lowerer.intern_str("cannot clone dropped Rc");
                 out.push(IrStmt::TrapIfFalse {
                     cond: IrExpr::BinOp {
                         op: IrBinOp::I64SGt,
@@ -4462,6 +4470,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 out.push(IrStmt::SetLocal { local: r, value: rv });
                 let msg = self.lowerer.intern_str("cannot read dropped Rc");
                 out.push(IrStmt::TrapIfFalse {
+                    cond: IrExpr::Builtin {
+                        op: BuiltinOp::IsLivePtr,
+                        args: vec![IrExpr::LocalGet(r)],
+                    },
+                    msg,
+                });
+                out.push(IrStmt::TrapIfFalse {
                     cond: IrExpr::BinOp {
                         op: IrBinOp::I64SGt,
                         lhs: Box::new(IrExpr::Builtin {
@@ -4483,11 +4498,28 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 }
             }
             "rc_count" => {
+                let r = self.alloc_local("__rc_k", IrType::I64);
+                let res = self.alloc_local("__rc_kr", IrType::I64);
                 let rv = self.lower_expr(&args[0], out);
-                IrExpr::Builtin {
-                    op: BuiltinOp::LoadI64(0),
-                    args: vec![rv],
-                }
+                out.push(IrStmt::SetLocal { local: r, value: rv });
+                out.push(IrStmt::If {
+                    cond: IrExpr::Builtin {
+                        op: BuiltinOp::IsLivePtr,
+                        args: vec![IrExpr::LocalGet(r)],
+                    },
+                    then_body: vec![IrStmt::SetLocal {
+                        local: res,
+                        value: IrExpr::Builtin {
+                            op: BuiltinOp::LoadI64(0),
+                            args: vec![IrExpr::LocalGet(r)],
+                        },
+                    }],
+                    else_body: vec![IrStmt::SetLocal {
+                        local: res,
+                        value: IrExpr::ConstI64(0),
+                    }],
+                });
+                IrExpr::LocalGet(res)
             }
             "rc_drop" => {
                 let r = self.alloc_local("__rc_d", IrType::I64);
@@ -4495,6 +4527,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let next = self.alloc_local("__rc_dn", IrType::I64);
                 let rv = self.lower_expr(&args[0], out);
                 out.push(IrStmt::SetLocal { local: r, value: rv });
+                let msg = self.lowerer.intern_str("double drop on Rc");
+                out.push(IrStmt::TrapIfFalse {
+                    cond: IrExpr::Builtin {
+                        op: BuiltinOp::IsLivePtr,
+                        args: vec![IrExpr::LocalGet(r)],
+                    },
+                    msg,
+                });
                 out.push(IrStmt::SetLocal {
                     local: cnt,
                     value: IrExpr::Builtin {
@@ -4502,7 +4542,6 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         args: vec![IrExpr::LocalGet(r)],
                     },
                 });
-                let msg = self.lowerer.intern_str("double drop on Rc");
                 out.push(IrStmt::TrapIfFalse {
                     cond: IrExpr::BinOp {
                         op: IrBinOp::I64SGt,

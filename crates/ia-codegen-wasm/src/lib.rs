@@ -265,15 +265,17 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
     // Internal runtime helpers
     let helper_alloc = next_import_idx;
     let helper_free = next_import_idx + 1;
-    let helper_str_eq = next_import_idx + 2;
-    let helper_abs_i64 = next_import_idx + 3;
-    let helper_min_i64 = next_import_idx + 4;
-    let helper_max_i64 = next_import_idx + 5;
-    let helper_memcpy = next_import_idx + 6;
-    let first_user_fn = next_import_idx + 7;
+    let helper_is_live = next_import_idx + 2;
+    let helper_str_eq = next_import_idx + 3;
+    let helper_abs_i64 = next_import_idx + 4;
+    let helper_min_i64 = next_import_idx + 5;
+    let helper_max_i64 = next_import_idx + 6;
+    let helper_memcpy = next_import_idx + 7;
+    let first_user_fn = next_import_idx + 8;
 
     functions.function(t_i64_i64); // __ia_alloc: (i64) -> i64
     functions.function(t_i64_v); // __ia_free: (i64) -> ()
+    functions.function(t_i64_i64); // __ia_is_live: (i64) -> i64
     functions.function(t_i64i64_i64); // __ia_str_eq: (i64, i64) -> i64
     functions.function(t_i64_i64); // __ia_abs_i64: (i64) -> i64
     functions.function(t_i64i64_i64); // __ia_min_i64: (i64, i64) -> i64
@@ -382,6 +384,7 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
     // Emit helper function bodies
     codes.function(&emit_alloc_helper());
     codes.function(&emit_free_helper(heap_start));
+    codes.function(&emit_is_live_helper(heap_start));
     codes.function(&emit_str_eq_helper());
     codes.function(&emit_abs_helper());
     codes.function(&emit_min_helper());
@@ -401,6 +404,7 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
             extern_fn_indices: &extern_fn_indices,
             helper_alloc,
             helper_free,
+            helper_is_live,
             helper_str_eq,
             helper_abs_i64,
             helper_min_i64,
@@ -667,6 +671,7 @@ fn emit_alloc_helper() -> Function {
     f
 }
 
+
 /// `__ia_free(ptr: i64)`: safely returns heap blocks to free list; ignores null/static/double-free.
 fn emit_free_helper(heap_start: i32) -> Function {
     // param 0: ptr64 (i64), local 1: p (i32), local 2: req (i32)
@@ -731,6 +736,50 @@ fn emit_free_helper(heap_start: i32) -> Function {
     f.instruction(&W::I64Sub);
     f.instruction(&W::GlobalSet(GLOBAL_LIVE_BYTES));
 
+    f.instruction(&W::End);
+    f
+}
+
+
+/// `__ia_is_live(ptr: i64) -> i64`: returns 1 iff `ptr` is a currently live heap allocation.
+fn emit_is_live_helper(heap_start: i32) -> Function {
+    // param 0: ptr64 (i64), local 1: p (i32)
+    let mut f = Function::new([(1, ValType::I32)]);
+
+    f.instruction(&W::LocalGet(0));
+    f.instruction(&W::I64Const(i64::from(heap_start + 8)));
+    f.instruction(&W::I64LtS);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::I64Const(0));
+    f.instruction(&W::Return);
+    f.instruction(&W::End);
+
+    f.instruction(&W::LocalGet(0));
+    f.instruction(&W::GlobalGet(GLOBAL_HEAP_PTR));
+    f.instruction(&W::I64ExtendI32U);
+    f.instruction(&W::I64GeS);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::I64Const(0));
+    f.instruction(&W::Return);
+    f.instruction(&W::End);
+
+    f.instruction(&W::LocalGet(0));
+    f.instruction(&W::I32WrapI64);
+    f.instruction(&W::LocalTee(1));
+    f.instruction(&W::I32Const(7));
+    f.instruction(&W::I32And);
+    f.instruction(&W::If(BlockType::Empty));
+    f.instruction(&W::I64Const(0));
+    f.instruction(&W::Return);
+    f.instruction(&W::End);
+
+    f.instruction(&W::LocalGet(1));
+    f.instruction(&W::I32Const(4));
+    f.instruction(&W::I32Sub);
+    f.instruction(&W::I32Load(mem_arg(0, 2)));
+    f.instruction(&W::I32Const(0));
+    f.instruction(&W::I32Ne);
+    f.instruction(&W::I64ExtendI32U);
     f.instruction(&W::End);
     f
 }
@@ -812,6 +861,7 @@ fn emit_str_eq_helper() -> Function {
     f
 }
 
+
 fn emit_abs_helper() -> Function {
     let mut f = Function::new([]);
     f.instruction(&W::LocalGet(0));
@@ -828,6 +878,7 @@ fn emit_abs_helper() -> Function {
     f
 }
 
+
 fn emit_min_helper() -> Function {
     let mut f = Function::new([]);
     f.instruction(&W::LocalGet(0));
@@ -840,6 +891,7 @@ fn emit_min_helper() -> Function {
     f
 }
 
+
 fn emit_max_helper() -> Function {
     let mut f = Function::new([]);
     f.instruction(&W::LocalGet(0));
@@ -851,6 +903,7 @@ fn emit_max_helper() -> Function {
     f.instruction(&W::End);
     f
 }
+
 
 /// `__ia_memcpy(dst: i64, src: i64, len: i64)` — overlap-safe byte copy (memmove).
 fn emit_memcpy_helper() -> Function {
@@ -922,6 +975,7 @@ fn emit_memcpy_helper() -> Function {
     f
 }
 
+
 struct FnEmitter<'a> {
     str_addrs: &'a [i64],
     ret_ty: IrType,
@@ -934,6 +988,7 @@ struct FnEmitter<'a> {
     extern_fn_indices: &'a [u32],
     helper_alloc: u32,
     helper_free: u32,
+    helper_is_live: u32,
     helper_str_eq: u32,
     helper_abs_i64: u32,
     helper_min_i64: u32,
@@ -1264,6 +1319,10 @@ impl<'a> FnEmitter<'a> {
                 BuiltinOp::Free => {
                     self.emit_expr(&args[0]);
                     self.wasm_fn.instruction(&W::Call(self.helper_free));
+                }
+                BuiltinOp::IsLivePtr => {
+                    self.emit_expr(&args[0]);
+                    self.wasm_fn.instruction(&W::Call(self.helper_is_live));
                 }
                 BuiltinOp::HeapLiveAllocs => {
                     self.wasm_fn.instruction(&W::GlobalGet(GLOBAL_LIVE_ALLOCS));
