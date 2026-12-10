@@ -10,6 +10,7 @@ use ia_ir::IrModule;
 use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
