@@ -19,7 +19,7 @@ pub enum Event {
     StepDown,
 }
 
-pub fn init() -> State [pure] {
+pub fn init() -> State {
     State {
         count: 0,
         step: 1,

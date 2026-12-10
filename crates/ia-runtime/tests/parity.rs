@@ -2312,3 +2312,21 @@ fn unannotated_fns_infer_effects_but_explicit_pure_is_enforced() {
     let (_, _, diags) = check_source("fn d(x: i64) [pure] { println(x) }\npub fn main() { d(1) }\n");
     assert!(diags.iter().any(|d| d.code == "E0302"), "{diags:#?}");
 }
+
+#[test]
+fn parity_struct_update_syntax_copies_unlisted_fields() {
+    let out = eval_parity(
+        r#"
+struct S { a: i64, name: str, b: i64 }
+fn bump(s: S) -> S { S { ..s, b: s.b + 1 } }
+pub fn main() {
+    let s = S { a: 1, name: f"n{1}", b: 2 }
+    let t = S { ..s, b: 5 }
+    let u = bump(bump(t))
+    let w = S { name: "w", ..u }
+    println(f"{t.a} {t.name} {t.b} {u.b} {w.name} {w.b} {s.name}")
+}
+"#,
+    );
+    assert_eq!(out.stdout, "1 n1 5 7 w 7 n1\n", "{out:?}");
+}

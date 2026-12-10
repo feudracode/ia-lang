@@ -586,8 +586,12 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                out.push_str(fname);
-                out.push_str(": ");
+                if fname == ".." {
+                    out.push_str("..");
+                } else {
+                    out.push_str(fname);
+                    out.push_str(": ");
+                }
                 format_expr(fexpr, indent, out);
             }
             out.push_str(" }");

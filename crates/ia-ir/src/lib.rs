@@ -1401,7 +1401,7 @@ impl<'a> Lowerer<'a> {
         IrFunction {
             id: fid,
             name: f.name.clone(),
-            exported: f.is_pub || f.name == "main" || (!f.contracts.is_empty() && f.effects.is_pure()),
+            exported: f.is_pub || f.name == "main" || (!f.contracts.is_empty() && sig.effects.is_pure()),
             params,
             locals,
             stack_slots: Vec::new(),
@@ -3693,6 +3693,22 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     },
                 });
                 for (fname, fexpr) in fields {
+                    if fname == ".." {
+                        // `..base`: copy the fields that are not written explicitly.
+                        let bv = self.lower_expr(fexpr, out);
+                        let base = self.alloc_local("__struct_base", IrType::I64);
+                        out.push(IrStmt::SetLocal { local: base, value: bv });
+                        for (dname, _) in &def.fields {
+                            if fields.iter().any(|(n, _)| n == dname) {
+                                continue;
+                            }
+                            if let Some((fl, fty)) = self.struct_field_info(&effective_name, dname) {
+                                let v = self.emit_layout_load(IrExpr::LocalGet(base), &fl, &fty);
+                                self.emit_layout_store(IrExpr::LocalGet(ptr_loc), &fl, &fty, v, out);
+                            }
+                        }
+                        continue;
+                    }
                     let fval = self.lower_expr(fexpr, out);
                     if let Some((fl, fty)) = self.struct_field_info(&effective_name, fname) {
                         self.emit_layout_store(IrExpr::LocalGet(ptr_loc), &fl, &fty, fval, out);

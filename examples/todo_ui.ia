@@ -22,7 +22,7 @@ pub enum Event {
     ClearDone,
 }
 
-pub fn init() -> State [pure] {
+pub fn init() -> State {
     State { draft: "", next_id: 3, filter: "all", items: [TodoItem { id: 1, text: "Ship IA v0.3 Vibe Coding Edition", done: true }, TodoItem { id: 2, text: "Build WebAssembly Calculator UI", done: false }] }
 }
 
@@ -38,9 +38,9 @@ pub fn count_open(items: List<TodoItem>) -> i64 [pure]
     open
 }
 
-pub fn update(state: State, event: Event) -> State [pure] {
+pub fn update(state: State, event: Event) -> State {
     match event {
-        Event::SetDraft(v) => State { draft: v, next_id: state.next_id, filter: state.filter, items: state.items },
+        Event::SetDraft(v) => State { ..state, draft: v },
         Event::Add => {
             let trimmed = state.draft.trim()
             if trimmed.len() == 0 {
@@ -57,26 +57,26 @@ pub fn update(state: State, event: Event) -> State [pure] {
             let mut next_items: List<TodoItem> = []
             for it in state.items {
                 if it.id == target_id {
-                    next_items.push(TodoItem { id: it.id, text: it.text, done: !it.done })
+                    next_items.push(TodoItem { ..it, done: !it.done })
                 } else {
                     next_items.push(it)
                 }
             }
-            State { draft: state.draft, next_id: state.next_id, filter: state.filter, items: next_items }
+            State { ..state, items: next_items }
         },
         Event::Remove(target_id) => {
             let next_items = state.items.filter(|it: TodoItem| it.id != target_id)
-            State { draft: state.draft, next_id: state.next_id, filter: state.filter, items: next_items }
+            State { ..state, items: next_items }
         },
-        Event::SetFilter(f) => State { draft: state.draft, next_id: state.next_id, filter: f, items: state.items },
+        Event::SetFilter(f) => State { ..state, filter: f },
         Event::ClearDone => {
             let next_items = state.items.filter(|it: TodoItem| !it.done)
-            State { draft: state.draft, next_id: state.next_id, filter: state.filter, items: next_items }
+            State { ..state, items: next_items }
         },
     }
 }
 
-pub fn view(state: State) -> Html [pure] {
+pub fn view(state: State) -> Html {
     let open = count_open(state.items)
     let mut rows: List<Html> = []
     for it in state.items {

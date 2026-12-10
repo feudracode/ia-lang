@@ -8,7 +8,7 @@ pub struct KvStore {
     data: Map<str, str>,
 }
 
-pub fn kv_new() -> KvStore [pure] {
+pub fn kv_new() -> KvStore {
     KvStore { data: map_new() }
 }
 
@@ -19,15 +19,15 @@ pub fn kv_set(store: KvStore, key: str, val: str) -> KvStore [pure]
     store
 }
 
-pub fn kv_get(store: KvStore, key: str) -> Option<str> [pure] {
+pub fn kv_get(store: KvStore, key: str) -> Option<str> {
     store.data.get(key)
 }
 
-pub fn kv_delete(store: KvStore, key: str) -> Option<str> [pure] {
+pub fn kv_delete(store: KvStore, key: str) -> Option<str> {
     store.data.remove(key)
 }
 
-pub fn kv_export_lines(store: KvStore, keys: List<str>) -> str [pure] {
+pub fn kv_export_lines(store: KvStore, keys: List<str>) -> str {
     let mut out = ""
     for k in keys {
         if let some(v) = store.data.get(k) {
@@ -38,7 +38,7 @@ pub fn kv_export_lines(store: KvStore, keys: List<str>) -> str [pure] {
     out
 }
 
-pub fn kv_import_lines(raw: str) -> Result<KvStore, str> [pure] {
+pub fn kv_import_lines(raw: str) -> Result<KvStore, str> {
     let mut store = kv_new()
     for line in raw.split("\n") {
         let trimmed = line.trim()
@@ -74,10 +74,7 @@ test "kv store roundtrips derived json records" {
     s = kv_set(s, "target", "WASM+Native")
     assert kv_get(s, "lang") == some("IA")
     let dumped = kv_export_lines(s, ["lang", "target"])
-    let restored = match kv_import_lines(dumped) {
-        ok(st) => st,
-        err(_) => kv_new(),
-    }
+    let restored = kv_import_lines(dumped) ?? kv_new()
     assert kv_get(restored, "target") == some("WASM+Native")
     assert kv_delete(restored, "lang") == some("IA")
     assert kv_get(restored, "lang") == none

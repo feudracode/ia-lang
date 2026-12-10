@@ -8,7 +8,7 @@ pub fn escape_html(raw: str) -> str [pure]
     s
 }
 
-pub fn render_inline_delim(text_in: str, delim: str, open_tag: str, close_tag: str) -> str [pure] {
+pub fn render_inline_delim(text_in: str, delim: str, open_tag: str, close_tag: str) -> str {
     let dlen = delim.len()
     let mut rest = text_in
     let mut out = ""
@@ -33,13 +33,13 @@ pub fn render_inline_delim(text_in: str, delim: str, open_tag: str, close_tag: s
     out
 }
 
-pub fn render_inline(raw: str) -> str [pure] {
+pub fn render_inline(raw: str) -> str {
     let escaped = escape_html(raw)
     let with_code = render_inline_delim(escaped, "`", "<code>", "</code>")
     render_inline_delim(with_code, "**", "<strong>", "</strong>")
 }
 
-pub fn compile_markdown(md: str) -> str [pure] {
+pub fn compile_markdown(md: str) -> str {
     let lines = md.split("\n")
     let mut out = ""
     let mut in_list = false

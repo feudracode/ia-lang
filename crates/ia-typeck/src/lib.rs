@@ -3567,6 +3567,14 @@ impl<'a> Checker<'a> {
                 if let Some(def) = self.structs.get(&effective_name).cloned() {
                     let mut provided = HashSet::new();
                     for (fname, fexpr) in fields {
+                        if fname == ".." {
+                            // `..base`: every field not listed is copied from `base`.
+                            let base_ty = Ty::Struct(effective_name.clone());
+                            let actual = self.check_expr(fexpr, Some(&base_ty));
+                            self.expect_type(&base_ty, &actual, fexpr.span, "`..base` must be the same struct");
+                            provided.extend(def.fields.iter().map(|(n, _)| n.as_str()));
+                            continue;
+                        }
                         provided.insert(fname.as_str());
                         if let Some((_, expected_fty)) = def.fields.iter().find(|(n, _)| n == fname) {
                             let actual = self.check_expr(fexpr, Some(expected_fty));

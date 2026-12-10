@@ -1684,6 +1684,15 @@ impl<'a> Parser<'a> {
                     self.advance(); // {
                     let mut fields = Vec::new();
                     while !matches!(self.cur().kind, TokenKind::RBrace | TokenKind::Eof) {
+                        // `..base` copies every field not listed (stored as the pseudo-field "..").
+                        if self.eat(&TokenKind::DotDot) {
+                            let base = self.parse_expr(true)?;
+                            fields.push(("..".to_string(), base));
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                            continue;
+                        }
                         let (fname, _) = self.expect_ident("field name")?;
                         self.expect(&TokenKind::Colon, "`:`")?;
                         let fval = self.parse_expr(true)?;
