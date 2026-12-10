@@ -2162,3 +2162,15 @@ pub fn main() [io] {
     assert!(out.trap.is_none(), "{out:?}");
     assert!(out.stdout.ends_with("leaked=0\nL#7|#8|L#7|n3\n"), "{out:?}");
 }
+
+#[test]
+fn closure_bare_return_with_inferred_value_type_is_rejected() {
+    let (_, _, diags) = check_source(
+        "pub fn main() [io] {\n    let g = |x: i64| { if x > 9 { return }\n x + 1 }\n    println(g(1))\n}\n",
+    );
+    assert!(diags.iter().any(|d| d.code == "E0204"), "{diags:#?}");
+    let out = eval_parity(
+        "pub fn main() [io] {\n    let g = |x: i64| { if x > 0 { return x * 10 }\n 0 }\n    println(g(3))\n}\n",
+    );
+    assert_eq!(out.stdout, "30\n");
+}

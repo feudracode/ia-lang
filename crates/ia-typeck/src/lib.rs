@@ -352,6 +352,8 @@ struct Checker<'a> {
     current_type_param_bounds: HashMap<String, Vec<String>>,
     current_self_ty: Option<Ty>,
     current_ret: Ty,
+    /// `return`s inside closures whose return type is inferred from the body, checked once it is known.
+    closure_returns: Vec<Vec<(Ty, Span)>>,
     current_effects: EffectSet,
     current_fn_name: String,
     current_fn_sig_line: usize,
@@ -406,6 +408,7 @@ impl<'a> Checker<'a> {
             current_type_param_bounds: HashMap::new(),
             current_self_ty: None,
             current_ret: Ty::Unit,
+            closure_returns: Vec::new(),
             current_effects: EffectSet::pure(),
             current_fn_name: String::new(),
             current_fn_sig_line: 1,
@@ -3094,6 +3097,11 @@ impl<'a> Checker<'a> {
                 } else {
                     (Ty::Unit, stmt.span)
                 };
+                if expected == Ty::Unknown
+                    && let Some(rets) = self.closure_returns.last_mut()
+                {
+                    rets.push((found.clone(), err_span));
+                }
                 self.expect_type(&expected, &found, err_span, "return value type mismatch");
             }
             StmtKind::For { var, iter, body } => {
@@ -3272,7 +3280,9 @@ impl<'a> Checker<'a> {
                     ann_ret.clone().unwrap_or(Ty::Unknown),
                 );
                 let mut body_effects = EffectSet::pure();
+                self.closure_returns.push(Vec::new());
                 let body_ty = self.check_expr_tracking_effects(body, ann_ret.as_ref(), &mut body_effects);
+                let early_returns = self.closure_returns.pop().unwrap_or_default();
 
                 self.current_ret = saved_ret;
                 self.current_effects = saved_effects;
@@ -3291,6 +3301,9 @@ impl<'a> Checker<'a> {
                 } else {
                     body_ty
                 };
+                for (found, span) in early_returns {
+                    self.expect_type(&final_ret, &found, span, "return value type mismatch");
+                }
 
                 Ty::Fn {
                     params: resolved_params.into_iter().map(|(_, t)| t).collect(),
