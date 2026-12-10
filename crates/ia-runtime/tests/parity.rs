@@ -2100,7 +2100,5 @@ pub fn main() [io] {
 "#,
     );
     assert!(out.trap.is_none(), "{out:?}");
-    assert!(out.stdout.ends_with("20 leaked=0
-kept1|stored2
-"), "{out:?}");
+    assert!(out.stdout.ends_with("20 leaked=0\nkept1|stored2\n"), "{out:?}");
 }
