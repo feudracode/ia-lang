@@ -258,6 +258,35 @@ test "v0.3 tuples if let derive json sha256 and channels" {
 }
 ```
 
+## v0.4: Methods, `dyn Trait`, `async`, Auto-Free {#v04}
+
+- Prefer receiver methods: `s.len()`, `s.trim().split(",")`, `xs.push(v)`, `xs.get(i)`, `m.set(k, v)`, `xs.map(f).filter(p).fold(0, g)`, `opt.unwrap_or(d)`, `"42".parse_i64()`. They cost 25-40% fewer tokens than `str_len(s)`-style calls.
+- `.char_at(i)` returns the byte as `Option<i64>`.
+- `List<dyn Trait>` holds mixed implementors; `s.area()` dispatches dynamically.
+- `async fn` returns `Future<T>`; `await f(x)` inside `async fn`; `block_on(fut)` from sync code.
+- Memory is automatic: non-escaping strings, f-strings, struct/list/map literals, and fresh string args to read-only params are freed at scope exit. No annotations needed.
+
+```rust
+trait Shape { fn area(self) -> i64 }
+struct Sq { s: i64 }
+struct Rect { w: i64, h: i64 }
+impl Shape for Sq { fn area(self) -> i64 { self.s * self.s } }
+impl Shape for Rect { fn area(self) -> i64 { self.w * self.h } }
+
+async fn twice(x: i64) -> i64 { x * 2 }
+async fn sum() -> i64 { await twice(20) + await twice(1) }
+
+test "v0.4 methods, dyn and async" {
+    let words = "  vibe,code,ia  ".trim().split(",")
+    assert words.map(|w: str| w.len()).filter(|n: i64| n > 2).len() == 2
+    assert f"{words.get(5).unwrap_or("none")}" == "none"
+    let shapes: List<dyn Shape> = [Sq { s: 3 }, Rect { w: 2, h: 5 }]
+    assert shapes.map(|s: dyn Shape| s.area()).fold(0, |a: i64, b: i64| a + b) == 19
+    assert block_on(sum()) == 42
+    assert "42".parse_i64().unwrap_or(0) == 42
+}
+```
+
 ## CLI & AI Agent Tooling
 
 - `ia new <dir> [--template cli|web|api]` — scaffold a CLI, `@hot_reload` Web MVU, or HTTP JSON API project.
@@ -274,3 +303,4 @@ test "v0.3 tuples if let derive json sha256 and channels" {
 - `ia run --target wasm|native <file.ia>` — compiles and executes `main()`.
 - `ia build --target wasm|native <file.ia>` — emits `.wasm` module or standalone native executable.
 - `ia fmt <file.ia>` — canonical formatter.
+- `ia repl` — interactive REPL; `ia package <file.ia> --format windows-zip|linux-deb|linux-app-image|linux-tar|macos-app|macos-dmg` — distributable app; `ia install-assoc` — double-click `.ia` files to run them.
