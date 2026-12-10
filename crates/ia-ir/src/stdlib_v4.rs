@@ -12,13 +12,13 @@ use crate::{
     BuiltinOp, FnBuilder, FnId, IrBinOp, IrExpr, IrFunction, IrLocal, IrStmt, IrType, LocalId,
 };
 
-fn add(a: IrExpr, b: IrExpr) -> IrExpr {
+pub(crate) fn add(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::I64Add, lhs: Box::new(a), rhs: Box::new(b) }
 }
-fn sub(a: IrExpr, b: IrExpr) -> IrExpr {
+pub(crate) fn sub(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::I64Sub, lhs: Box::new(a), rhs: Box::new(b) }
 }
-fn mul(a: IrExpr, b: IrExpr) -> IrExpr {
+pub(crate) fn mul(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::I64Mul, lhs: Box::new(a), rhs: Box::new(b) }
 }
 fn sdiv(a: IrExpr, b: IrExpr) -> IrExpr {
@@ -27,13 +27,13 @@ fn sdiv(a: IrExpr, b: IrExpr) -> IrExpr {
 fn srem(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::I64SRem, lhs: Box::new(a), rhs: Box::new(b) }
 }
-fn eq(a: IrExpr, b: IrExpr) -> IrExpr {
+pub(crate) fn eq(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::I64Eq, lhs: Box::new(a), rhs: Box::new(b) }
 }
-fn ne(a: IrExpr, b: IrExpr) -> IrExpr {
+pub(crate) fn ne(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::I64Ne, lhs: Box::new(a), rhs: Box::new(b) }
 }
-fn lt(a: IrExpr, b: IrExpr) -> IrExpr {
+pub(crate) fn lt(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::I64SLt, lhs: Box::new(a), rhs: Box::new(b) }
 }
 fn le(a: IrExpr, b: IrExpr) -> IrExpr {
@@ -42,10 +42,10 @@ fn le(a: IrExpr, b: IrExpr) -> IrExpr {
 fn gt(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::I64SGt, lhs: Box::new(a), rhs: Box::new(b) }
 }
-fn ge(a: IrExpr, b: IrExpr) -> IrExpr {
+pub(crate) fn ge(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::I64SGe, lhs: Box::new(a), rhs: Box::new(b) }
 }
-fn band(a: IrExpr, b: IrExpr) -> IrExpr {
+pub(crate) fn band(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::BitAnd, lhs: Box::new(a), rhs: Box::new(b) }
 }
 fn bor(a: IrExpr, b: IrExpr) -> IrExpr {
@@ -54,13 +54,13 @@ fn bor(a: IrExpr, b: IrExpr) -> IrExpr {
 fn shl(a: IrExpr, b: IrExpr) -> IrExpr {
     IrExpr::BinOp { op: IrBinOp::Shl, lhs: Box::new(a), rhs: Box::new(b) }
 }
-fn c(v: i64) -> IrExpr {
+pub(crate) fn c(v: i64) -> IrExpr {
     IrExpr::ConstI64(v)
 }
-fn get(l: LocalId) -> IrExpr {
+pub(crate) fn get(l: LocalId) -> IrExpr {
     IrExpr::LocalGet(l)
 }
-fn set(l: LocalId, v: IrExpr) -> IrStmt {
+pub(crate) fn set(l: LocalId, v: IrExpr) -> IrStmt {
     IrStmt::SetLocal { local: l, value: v }
 }
 fn load_str_len(s: LocalId) -> IrExpr {
@@ -82,16 +82,16 @@ fn in_range(v: IrExpr, lo: i64, hi: i64) -> IrExpr {
     band(ge(v.clone(), c(lo)), le(v, c(hi)))
 }
 
-struct HelperBuilder {
-    locals: Vec<IrLocal>,
+pub(crate) struct HelperBuilder {
+    pub(crate) locals: Vec<IrLocal>,
     next_id: u32,
 }
 
 impl HelperBuilder {
-    fn new(num_params: u32) -> Self {
+    pub(crate) fn new(num_params: u32) -> Self {
         Self { locals: Vec::new(), next_id: num_params }
     }
-    fn loc(&mut self, name: &str) -> LocalId {
+    pub(crate) fn loc(&mut self, name: &str) -> LocalId {
         let id = LocalId(self.next_id);
         self.next_id += 1;
         self.locals.push(IrLocal { id, name: name.into(), ty: IrType::I64 });
@@ -99,7 +99,7 @@ impl HelperBuilder {
     }
 }
 
-fn make_params(names: &[&str]) -> Vec<IrLocal> {
+pub(crate) fn make_params(names: &[&str]) -> Vec<IrLocal> {
     names
         .iter()
         .enumerate()

@@ -2263,3 +2263,12 @@ pub fn main() [io] {
     assert!(out.trap.is_none(), "{out:?}");
     assert!(out.stdout.contains(" leaked=0 "), "{out:?}");
 }
+
+#[test]
+fn parity_hashed_map_matches_reference_and_options_do_not_leak() {
+    let src = include_str!("data/map_stress.ia");
+    let out = eval_parity(src);
+    assert!(out.trap.is_none(), "{out:?}");
+    // Reference values computed with Python dict semantics (see data/map_stress.ia).
+    assert_eq!(out.stdout, "225 535453903 87 82235\nleaked=0\n");
+}

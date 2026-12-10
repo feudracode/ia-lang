@@ -1,0 +1,35 @@
+pub fn main() [io] {
+    let m: Map<i64, i64> = map_new()
+    let mut x = 12345
+    let mut check = 0
+    for step in 0..20000 {
+        x = (x * 1103515245 + 12345) % 2147483648
+        let k = x % 300
+        let op = (x / 300) % 4
+        if op == 0 {
+            let _ = m.remove(k)
+        } else {
+            m.set(k, m.get(k).unwrap_or(0) + step)
+        }
+        if m.has(k) { check = (check + m.get(k).unwrap_or(0)) % 1000000007 }
+    }
+    let s: Map<str, i64> = map_new()
+    for i in 0..500 {
+        let key = f"key-{i % 97}"
+        s.set(key, s.get(key).unwrap_or(0) + i)
+        if i % 5 == 0 { let _ = s.remove(f"key-{(i * 7) % 97}") }
+    }
+    let mut total = 0
+    for i in 0..97 { total = total + s.get(f"key-{i}").unwrap_or(0) }
+    println(f"{m.len()} {check} {s.len()} {total}")
+    let b = heap_live_allocs()
+    for i in 0..300 {
+        let v = m.get(i).unwrap_or(0)
+        let o = m.get(i)
+        let z = match o { some(q) => q, none => 0 }
+        if let some(q) = m.get(i + 1) { check = check + q }
+        let n: Option<i64> = none
+    }
+    let leaked = heap_live_allocs() - b
+    println(f"leaked={leaked}")
+}

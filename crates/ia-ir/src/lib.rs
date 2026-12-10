@@ -8,6 +8,7 @@
 //!   For `Option` and `Result`, `tag == 0` always denotes success (`some`/`ok`) and `tag == 1` denotes `none`/`err`.
 
 pub mod async_ir;
+mod map_index;
 mod methods_v4;
 pub mod opt;
 pub mod stdlib_ir;
@@ -421,6 +422,8 @@ struct Lowerer<'a> {
     borrowed_params: HashMap<String, Vec<bool>>,
     /// Plain user fns returning `str` whose every result is a fresh allocation (callers own it).
     fresh_ret_fns: std::collections::HashSet<String>,
+    /// While lowering a method on a fresh `Option`/`Result` receiver: (receiver span, temp).
+    recv_override: Option<((usize, usize), LocalId)>,
     strings: Vec<String>,
     string_map: HashMap<String, StrId>,
     fn_ids: HashMap<String, FnId>,
@@ -457,6 +460,7 @@ impl<'a> Lowerer<'a> {
             checked,
             borrowed_params: HashMap::new(),
             fresh_ret_fns: std::collections::HashSet::new(),
+            recv_override: None,
             strings: Vec::new(),
             string_map: HashMap::new(),
             fn_ids: HashMap::new(),
@@ -546,6 +550,24 @@ impl<'a> Lowerer<'a> {
             ExprKind::Binary { op: BinOp::Add, .. } => true,
             // Callers only ask in a struct-typed context: a literal is a fresh flat block.
             ExprKind::StructLit { .. } => true,
+            // Option/Result constructors and producers allocate a new tagged wrapper.
+            ExprKind::Some(_) | ExprKind::None | ExprKind::Ok(_) | ExprKind::Err(_) => true,
+            ExprKind::Call { callee, .. }
+                if matches!(cx.ty(value), Some(Ty::Option(_) | Ty::Result(..))) =>
+            {
+                match &callee.kind {
+                    ExprKind::Ident(n) => {
+                        is_fresh_wrapper_builtin(n) && !self.fn_ids.contains_key(n)
+                    }
+                    ExprKind::Field { target, field } => {
+                        matches!(
+                            cx.ty(target),
+                            Some(Ty::List(_) | Ty::Map(..) | Ty::Str | Ty::Option(_) | Ty::Result(..))
+                        ) && is_fresh_wrapper_method(field)
+                    }
+                    _ => false,
+                }
+            }
             ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::Ident(n) => {
                     self.fresh_ret_fns.contains(n)
@@ -1711,6 +1733,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         }),
                         IrStmt::Expr(IrExpr::Builtin {
                             op: BuiltinOp::Free,
+                            args: vec![IrExpr::Builtin {
+                                op: BuiltinOp::LoadI64(32),
+                                args: vec![IrExpr::LocalGet(lid)],
+                            }],
+                        }),
+                        IrStmt::Expr(IrExpr::Builtin {
+                            op: BuiltinOp::Free,
                             args: vec![IrExpr::LocalGet(lid)],
                         }),
                         IrStmt::SetLocal {
@@ -2013,7 +2042,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         {
                             Some(DropAction::FreeFlat)
                         }
-                        Ty::Str
+                        Ty::Str | Ty::Option(_) | Ty::Result(..)
                             if self.is_fresh_str_init(value)
                                 && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
@@ -2561,6 +2590,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn lower_expr(&mut self, expr: &Expr, out: &mut Vec<IrStmt>) -> IrExpr {
+        if let Some((span, l)) = self.lowerer.recv_override
+            && span == (expr.span.start, expr.span.end)
+        {
+            return IrExpr::LocalGet(l);
+        }
         let raw = self.lower_expr_inner(expr, out);
         if let Some((concrete, tr_name)) = self.dyn_coercion(expr.span) {
             self.emit_dyn_box(raw, &concrete, &tr_name, out)
@@ -3087,6 +3121,28 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             return self.lower_dyn_method_call(target, tr_name, m_name, args, &ty, out);
                         }
                         if resolved_fn.starts_with("__method__") {
+                            let consumes = resolved_fn
+                                .rsplit("__")
+                                .next()
+                                .is_some_and(is_option_consuming_method);
+                            if consumes
+                                && matches!(self.expr_ty(target), Ty::Option(_) | Ty::Result(..))
+                                && self.is_fresh_str_init(target)
+                            {
+                                let tv = self.lower_expr(target, out);
+                                let t = self.alloc_local("__recv_tmp", IrType::I64);
+                                out.push(IrStmt::SetLocal { local: t, value: tv });
+                                let saved = self
+                                    .lowerer
+                                    .recv_override
+                                    .replace(((target.span.start, target.span.end), t));
+                                let r = self.lower_builtin_method_call(&resolved_fn, target, args, &ty, out);
+                                self.lowerer.recv_override = saved;
+                                let res = self.alloc_local("__recv_res", IrType::slot_type(&ty));
+                                out.push(IrStmt::SetLocal { local: res, value: r });
+                                emit_free(IrExpr::LocalGet(t), out);
+                                return IrExpr::LocalGet(res);
+                            }
                             return self.lower_builtin_method_call(&resolved_fn, target, args, &ty, out);
                         }
                         if let Some(&fid) = self.lowerer.fn_ids.get(&resolved_fn) {
@@ -3747,22 +3803,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let val = self.lower_expr(inner, out);
                 self.alloc_tagged_1(1, &inner_ty, val, out)
             }
-            ExprKind::None => {
-                let ptr_loc = self.alloc_local("__none", IrType::I64);
-                out.push(IrStmt::SetLocal {
-                    local: ptr_loc,
-                    value: IrExpr::Builtin {
-                        op: BuiltinOp::Alloc,
-                        args: vec![IrExpr::ConstI64(8)],
-                    },
-                });
-                out.push(IrStmt::StoreI64 {
-                    ptr: IrExpr::LocalGet(ptr_loc),
-                    offset: 0,
-                    value: IrExpr::ConstI64(1),
-                });
-                IrExpr::LocalGet(ptr_loc)
-            }
+            ExprKind::None => self.alloc_none(out),
             ExprKind::Try(inner) => {
                 let inner_ty = self.expr_ty(inner);
                 let scr_val = self.lower_expr(inner, out);
@@ -3894,6 +3935,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         else_body: else_stmts,
                     }),
                 }
+                if matches!(val_ty, Ty::Option(_) | Ty::Result(..))
+                    && self.is_fresh_str_init(value)
+                    && !pattern_binds_whole(pattern)
+                {
+                    emit_free(IrExpr::LocalGet(val_loc), out);
+                }
                 res_loc.map(IrExpr::LocalGet).unwrap_or(IrExpr::ConstI64(0))
             }
             ExprKind::Match { scrutinee, arms } => {
@@ -3911,6 +3958,13 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 };
                 let chain = self.lower_match_arms(scr_loc, &scr_ty, arms, res_loc);
                 out.extend(chain);
+                // `match m.get(k) { ... }`: arms only extract payloads, so the wrapper dies here.
+                if matches!(scr_ty, Ty::Option(_) | Ty::Result(..))
+                    && self.is_fresh_str_init(scrutinee)
+                    && !arms.iter().any(|a| pattern_binds_whole(&a.pattern))
+                {
+                    emit_free(IrExpr::LocalGet(scr_loc), out);
+                }
                 res_loc.map(IrExpr::LocalGet).unwrap_or(IrExpr::ConstI64(0))
             }
             ExprKind::Block(b) => self
@@ -5164,21 +5218,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
-    fn alloc_none(&mut self, out: &mut Vec<IrStmt>) -> IrExpr {
-        let ptr_loc = self.alloc_local("__none", IrType::I64);
-        out.push(IrStmt::SetLocal {
-            local: ptr_loc,
-            value: IrExpr::Builtin {
-                op: BuiltinOp::Alloc,
-                args: vec![IrExpr::ConstI64(8)],
-            },
-        });
-        out.push(IrStmt::StoreI64 {
-            ptr: IrExpr::LocalGet(ptr_loc),
-            offset: 0,
-            value: IrExpr::ConstI64(1),
-        });
-        IrExpr::LocalGet(ptr_loc)
+    /// The shared immutable `none`: an `Option` is `{ tag @0, payload @8 }` and `none` only
+    /// needs tag 1, which is exactly the layout of the static 1-byte string "\0" (len @0 = 1).
+    /// `Free` ignores static data on both backends, so no allocation and nothing to release.
+    fn alloc_none(&mut self, _out: &mut Vec<IrStmt>) -> IrExpr {
+        IrExpr::StrConst(self.lowerer.intern_str("\0"))
     }
 
     fn emit_list_alloc(&mut self, len: i64, cap: i64, out: &mut Vec<IrStmt>) -> LocalId {
@@ -5704,13 +5748,21 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 let hdr = self.alloc_local("__map_hdr", IrType::I64);
                 let kp = self.alloc_local("__map_kp", IrType::I64);
                 let vp = self.alloc_local("__map_vp", IrType::I64);
+                // 32-byte entry header + hash index fields (table @32, slots @40, indexed @48).
                 out.push(IrStmt::SetLocal {
                     local: hdr,
                     value: IrExpr::Builtin {
                         op: BuiltinOp::Alloc,
-                        args: vec![IrExpr::ConstI64(32)],
+                        args: vec![IrExpr::ConstI64(56)],
                     },
                 });
+                for off in [32, 40, 48] {
+                    out.push(IrStmt::StoreI64 {
+                        ptr: IrExpr::LocalGet(hdr),
+                        offset: off,
+                        value: IrExpr::ConstI64(0),
+                    });
+                }
                 out.push(IrStmt::SetLocal {
                     local: kp,
                     value: IrExpr::Builtin {
@@ -5802,10 +5854,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         args: vec![IrExpr::LocalGet(m)],
                     },
                 });
-                out.push(IrStmt::SetLocal {
-                    local: idx,
-                    value: IrExpr::ConstI64(0),
-                });
+                let start = self.map_scan_start(&kt, m, k);
+                out.push(IrStmt::SetLocal { local: idx, value: start });
                 out.push(IrStmt::SetLocal {
                     local: found,
                     value: IrExpr::ConstI64(0),
@@ -5993,6 +6043,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                                         rhs: Box::new(IrExpr::ConstI64(8)),
                                     },
                                 },
+                                IrStmt::Expr(IrExpr::Builtin {
+                                    op: BuiltinOp::Free,
+                                    args: vec![IrExpr::LocalGet(kp)],
+                                }),
+                                IrStmt::Expr(IrExpr::Builtin {
+                                    op: BuiltinOp::Free,
+                                    args: vec![IrExpr::LocalGet(vp)],
+                                }),
                                 IrStmt::StoreI64 {
                                     ptr: IrExpr::LocalGet(m),
                                     offset: 8,
@@ -6072,10 +6130,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         args: vec![IrExpr::LocalGet(m)],
                     },
                 });
-                out.push(IrStmt::SetLocal {
-                    local: idx,
-                    value: IrExpr::ConstI64(0),
-                });
+                let start = self.map_scan_start(&kt, m, k);
+                out.push(IrStmt::SetLocal { local: idx, value: start });
                 if name == "map_has" {
                     out.push(IrStmt::SetLocal {
                         local: res,
@@ -6141,6 +6197,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         value: IrExpr::ConstI64(1),
                     });
                 } else {
+                    // Replace the pre-allocated `none` result.
+                    emit_free(IrExpr::LocalGet(res), &mut on_hit);
                     let sval = self.alloc_tagged_1(
                         0,
                         &vt,
@@ -6224,6 +6282,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             ptr: IrExpr::LocalGet(m),
                             offset: 0,
                             value: IrExpr::LocalGet(last),
+                        });
+                        // Swap-with-last moved an entry: force a hash index rebuild.
+                        on_hit.push(IrStmt::StoreI64 {
+                            ptr: IrExpr::LocalGet(m),
+                            offset: 40,
+                            value: IrExpr::ConstI64(0),
                         });
                     }
                 }
@@ -10653,7 +10717,34 @@ fn is_scalar_read_method(method: &str) -> bool {
         method,
         "len" | "is_empty" | "contains" | "starts_with" | "ends_with" | "index_of" | "chars_len"
             | "graphemes_len"
+    ) || is_option_consuming_method(method)
+}
+
+/// Option/Result methods that read the tag or payload and never keep the wrapper itself.
+fn is_option_consuming_method(method: &str) -> bool {
+    matches!(method, "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap" | "unwrap_or")
+}
+
+/// Builtins returning a newly allocated `Option`/`Result` wrapper.
+fn is_fresh_wrapper_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "map_get" | "map_remove" | "list_get" | "list_pop" | "list_find" | "str_parse_i64"
+            | "str_parse_f64" | "str_char_at" | "str_index_of" | "chan_recv" | "chan_try_recv"
     )
+}
+
+/// Receiver methods of builtin types returning a newly allocated `Option`/`Result` wrapper.
+fn is_fresh_wrapper_method(method: &str) -> bool {
+    matches!(
+        method,
+        "get" | "pop" | "find" | "remove" | "parse_i64" | "parse_f64" | "char_at" | "index_of" | "map"
+    )
+}
+
+/// A pattern that binds the whole matched value (aliasing it), not just its payloads.
+fn pattern_binds_whole(p: &Pattern) -> bool {
+    matches!(p.kind, PatternKind::Ident(_))
 }
 
 /// `xs.push(v)` / `m.set(k, v)` borrow the receiver exactly like `list_push(xs, v)` / `map_set(m, k, v)`.
@@ -10796,19 +10887,22 @@ fn expr_escapes(cx: &EscCx, name: &str, expr: &Expr) -> bool {
                     .is_some_and(|e| expr_escapes(cx, name, e))
         }
         ExprKind::IfLet {
+            pattern,
             value,
             then_branch,
             else_branch,
-            ..
         } => {
-            expr_escapes(cx, name, value)
+            let scrutinee_kept = !rooted_at(name, value) || pattern_binds_whole(pattern);
+            (scrutinee_kept && expr_escapes(cx, name, value))
                 || block_escapes(cx, name, then_branch)
                 || else_branch
                     .as_ref()
                     .is_some_and(|e| expr_escapes(cx, name, e))
         }
         ExprKind::Match { scrutinee, arms } => {
-            expr_escapes(cx, name, scrutinee)
+            let scrutinee_kept = !rooted_at(name, scrutinee)
+                || arms.iter().any(|arm| pattern_binds_whole(&arm.pattern));
+            (scrutinee_kept && expr_escapes(cx, name, scrutinee))
                 || arms.iter().any(|arm| {
                     arm.guard
                         .as_ref()
