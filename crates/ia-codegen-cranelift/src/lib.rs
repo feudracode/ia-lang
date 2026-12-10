@@ -227,7 +227,8 @@ impl SharedJitCtx {
 
 thread_local! {
     static JIT_CTX: RefCell<Option<Arc<SharedJitCtx>>> = const { RefCell::new(None) };
-    static TRACE_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Frame labels as pointers to static IA strings: decoded only when a trap is formatted.
+    static TRACE_STACK: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Lock the current thread's JIT state without cloning its `Arc` (hot path for alloc/free).
@@ -424,11 +425,10 @@ pub fn fs_list_dir_sorted(path: &str) -> Result<Vec<String>, String> {
 }
 
 extern "C" fn rt_trace_push(label_ptr: i64) {
-    let label = unsafe { read_ia_str(label_ptr) };
     TRACE_STACK.with(|s| {
         let mut v = s.borrow_mut();
         if v.len() < 128 {
-            v.push(label);
+            v.push(label_ptr);
         }
     });
 }
@@ -1135,7 +1135,9 @@ extern "C" fn rt_str_eq(a: i64, b: i64) -> i64 {
 
 extern "C" fn rt_trap(msg_ptr: i64) {
     let msg = unsafe { read_ia_str(msg_ptr) };
-    let full = TRACE_STACK.with(|s| format_trap_with_trace(&msg, &s.borrow()));
+    let frames: Vec<String> =
+        TRACE_STACK.with(|s| s.borrow().iter().map(|&p| unsafe { read_ia_str(p) }).collect());
+    let full = format_trap_with_trace(&msg, &frames);
     let ctx = current_ctx();
     let mut st = ctx.inner.lock().unwrap();
     if st.trap.is_none() {
