@@ -406,6 +406,9 @@ enum DropAction {
     FreeChannel,
     FreeTask,
     FreeFlat,
+    /// Free the owned `str` stored at this byte offset of the struct (the struct itself
+    /// is released by the `FreeFlat` registered just before it).
+    FreeStrField(i32),
 }
 
 struct Lowerer<'a> {
@@ -1438,10 +1441,18 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         }
     }
 
+    fn esc_cx(&self) -> EscCx<'_> {
+        EscCx {
+            fn_types: self.lowerer.checked.fn_expr_types.get(&self.fn_name),
+            global_types: &self.lowerer.checked.expr_types,
+        }
+    }
+
     fn remove_drop_var(&mut self, name: &str) {
         for scope in self.scope_drops.iter_mut().rev() {
             if let Some(pos) = scope.iter().rposition(|(n, _, _)| n == name) {
-                scope.remove(pos);
+                let lid = scope[pos].1;
+                scope.retain(|(_, l, _)| *l != lid);
                 return;
             }
         }
@@ -1654,6 +1665,23 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     else_body: vec![],
                 });
             }
+            DropAction::FreeStrField(off) => {
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64Ne,
+                        lhs: Box::new(IrExpr::LocalGet(lid)),
+                        rhs: Box::new(IrExpr::ConstI64(0)),
+                    },
+                    then_body: vec![IrStmt::Expr(IrExpr::Builtin {
+                        op: BuiltinOp::Free,
+                        args: vec![IrExpr::Builtin {
+                            op: BuiltinOp::LoadI64(off),
+                            args: vec![IrExpr::LocalGet(lid)],
+                        }],
+                    })],
+                    else_body: vec![],
+                });
+            }
             DropAction::FreeFlat => {
                 out.push(IrStmt::If {
                     cond: IrExpr::BinOp {
@@ -1699,12 +1727,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         skip_var: Option<&str>,
         out: &mut Vec<IrStmt>,
     ) {
-        let mut skipped = false;
+        let mut skipped: Option<LocalId> = None;
         for level in (min_depth..self.scope_drops.len()).rev() {
             if let Some(items) = self.scope_drops.get(level) {
                 for (name, lid, action) in items.iter().rev() {
-                    if !skipped && skip_var == Some(name.as_str()) {
-                        skipped = true;
+                    if skipped == Some(*lid)
+                        || (skipped.is_none() && skip_var == Some(name.as_str()))
+                    {
+                        skipped = Some(*lid);
                         continue;
                     }
                     self.emit_single_drop(*lid, *action, out);
@@ -1818,83 +1848,97 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         }
                         Ty::Buffer
                             if is_owned_buffer_init(value)
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeBuffer)
                         }
                         Ty::Arena
                             if is_owned_arena_init(value)
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeArena)
                         }
                         Ty::List(_)
                             if is_owned_list_init(value)
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeList)
                         }
                         Ty::Map(_, _)
                             if is_owned_map_init(value)
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeMap)
                         }
                         Ty::Channel(_)
                             if is_owned_channel_init(value)
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeChannel)
                         }
                         Ty::Task(_)
                             if is_owned_task_init(value)
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeTask)
                         }
                         Ty::Array(_, _)
                             if matches!(value.kind, ExprKind::ListLit(_) | ExprKind::ArrayRepeat { .. })
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeFlat)
                         }
                         Ty::Tuple(_)
                             if matches!(value.kind, ExprKind::TupleLit(_))
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeFlat)
                         }
                         Ty::Option(_)
                             if matches!(value.kind, ExprKind::Some(_) | ExprKind::None)
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeFlat)
                         }
                         Ty::Result(_, _)
                             if matches!(value.kind, ExprKind::Ok(_) | ExprKind::Err(_))
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeFlat)
                         }
                         Ty::Struct(sname)
                             if !self.lowerer.checked.drop_types.contains(sname)
                                 && matches!(value.kind, ExprKind::StructLit { .. })
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeFlat)
                         }
                         Ty::Str
                             if self.is_fresh_str_init(value)
-                                && !local_escapes_block(name, enclosing) =>
+                                && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeFlat)
                         }
                         _ => None,
                     };
+                    let mut field_drops = Vec::new();
+                    if let (Some(DropAction::FreeFlat), Ty::Struct(sname), ExprKind::StructLit { fields, .. }) =
+                        (drop_action, &ty, &value.kind)
+                    {
+                        for (fname, fexpr) in fields {
+                            if let Some((fl, Ty::Str)) = self.struct_field_info(sname, fname)
+                                && self.is_fresh_str_init(fexpr)
+                            {
+                                field_drops.push(DropAction::FreeStrField(fl.offset as i32));
+                            }
+                        }
+                    }
                     if let Some(act) = drop_action
                         && let Some(drops) = self.scope_drops.last_mut()
                     {
                         drops.push((name.clone(), lid, act));
+                        // Pushed after the struct so the reverse-order exit frees fields first.
+                        drops.extend(field_drops.into_iter().map(|a| (name.clone(), lid, a)));
                     }
                 }
             }
@@ -10267,25 +10311,43 @@ fn is_owned_task_init(expr: &Expr) -> bool {
     )
 }
 
-fn local_escapes_block(name: &str, block: &Block) -> bool {
-    block_escapes(name, block)
+/// Expression types of the function being lowered, so reads of scalar values
+/// (`p.x`, `xs[i]` on `List<i64>`) are known not to leak a heap reference.
+struct EscCx<'a> {
+    fn_types: Option<&'a HashMap<(usize, usize), Ty>>,
+    global_types: &'a HashMap<(usize, usize), Ty>,
 }
 
-fn block_escapes(name: &str, block: &Block) -> bool {
+impl EscCx<'_> {
+    fn is_scalar(&self, e: &Expr) -> bool {
+        let key = (e.span.start, e.span.end);
+        // U64 is excluded: raw pointers (`buf_ptr`) are U64.
+        matches!(
+            self.fn_types.and_then(|m| m.get(&key)).or_else(|| self.global_types.get(&key)),
+            Some(Ty::I64 | Ty::F64 | Ty::Bool)
+        )
+    }
+}
+
+fn local_escapes_block(cx: &EscCx, name: &str, block: &Block) -> bool {
+    block_escapes(cx, name, block)
+}
+
+fn block_escapes(cx: &EscCx, name: &str, block: &Block) -> bool {
     for stmt in &block.stmts {
-        if stmt_escapes(name, stmt) {
+        if stmt_escapes(cx, name, stmt) {
             return true;
         }
     }
     if let Some(tail) = &block.tail_expr
-        && expr_escapes(name, tail)
+        && expr_escapes(cx, name, tail)
     {
         return true;
     }
     false
 }
 
-fn stmt_escapes(name: &str, stmt: &Stmt) -> bool {
+fn stmt_escapes(cx: &EscCx, name: &str, stmt: &Stmt) -> bool {
     match &stmt.kind {
         StmtKind::Let {
             name: bind_name,
@@ -10293,33 +10355,42 @@ fn stmt_escapes(name: &str, stmt: &Stmt) -> bool {
             ..
         } => {
             let _ = bind_name;
-            expr_escapes(name, value)
+            expr_escapes(cx, name, value)
         }
-        StmtKind::LetTuple { value, .. } => expr_escapes(name, value),
+        StmtKind::LetTuple { value, .. } => expr_escapes(cx, name, value),
         StmtKind::Assign { target, value } => {
-            if expr_escapes(name, value) {
+            if expr_escapes(cx, name, value) {
                 return true;
             }
             match &target.kind {
                 ExprKind::Index { target: arr, index } => {
-                    !matches!(&arr.kind, ExprKind::Ident(n) if n == name) && expr_escapes(name, arr)
-                        || expr_escapes(name, index)
+                    !matches!(&arr.kind, ExprKind::Ident(n) if n == name) && expr_escapes(cx, name, arr)
+                        || expr_escapes(cx, name, index)
                 }
-                _ => expr_escapes(name, target),
+                _ => expr_escapes(cx, name, target),
             }
         }
-        StmtKind::Expr(e) | StmtKind::Assert { cond: e, .. } => expr_escapes(name, e),
-        StmtKind::Return(Some(e)) => expr_escapes(name, e),
+        StmtKind::Expr(e) | StmtKind::Assert { cond: e, .. } => expr_escapes(cx, name, e),
+        StmtKind::Return(Some(e)) => expr_escapes(cx, name, e),
         StmtKind::Return(None) | StmtKind::Break | StmtKind::Continue => false,
-        StmtKind::While { cond, body } => expr_escapes(name, cond) || block_escapes(name, body),
+        StmtKind::While { cond, body } => expr_escapes(cx, name, cond) || block_escapes(cx, name, body),
         StmtKind::WhileLet { value, body, .. } => {
-            expr_escapes(name, value) || block_escapes(name, body)
+            expr_escapes(cx, name, value) || block_escapes(cx, name, body)
         }
         StmtKind::For { iter, body, .. } => {
             let iter_esc = !matches!(&iter.kind, ExprKind::Ident(n) if n == name)
-                && expr_escapes(name, iter);
-            iter_esc || block_escapes(name, body)
+                && expr_escapes(cx, name, iter);
+            iter_esc || block_escapes(cx, name, body)
         }
+    }
+}
+
+/// `name`, `name.f`, `name.f.g`, `name.0`: a read path starting at the binding.
+fn rooted_at(name: &str, e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Ident(n) => n == name,
+        ExprKind::Field { target, .. } | ExprKind::TupleIndex { target, .. } => rooted_at(name, target),
+        _ => false,
     }
 }
 
@@ -10386,7 +10457,7 @@ fn is_borrowing_first_arg(fn_name: &str) -> bool {
     )
 }
 
-fn expr_escapes(name: &str, expr: &Expr) -> bool {
+fn expr_escapes(cx: &EscCx, name: &str, expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::IntLit(_)
         | ExprKind::FloatLit(_)
@@ -10397,7 +10468,7 @@ fn expr_escapes(name: &str, expr: &Expr) -> bool {
         ExprKind::Ident(n) => n == name,
         ExprKind::FormatStr(parts) => parts.iter().any(|p| match p {
             FormatPart::Literal(_) => false,
-            FormatPart::Expr(e) => expr_escapes(name, e),
+            FormatPart::Expr(e) => expr_escapes(cx, name, e),
         }),
         // No operator overloading: binary ops copy or compare, never keep a direct operand.
         ExprKind::Binary { left, right, .. }
@@ -10407,7 +10478,12 @@ fn expr_escapes(name: &str, expr: &Expr) -> bool {
             ..
         } => [left, right]
             .iter()
-            .any(|e| !matches!(&e.kind, ExprKind::Ident(_)) && expr_escapes(name, e)),
+            .any(|e| !matches!(&e.kind, ExprKind::Ident(_)) && expr_escapes(cx, name, e)),
+        ExprKind::Field { .. } | ExprKind::TupleIndex { .. } | ExprKind::Index { .. }
+            if cx.is_scalar(expr) =>
+        {
+            false
+        }
         ExprKind::Unary { operand, .. }
         | ExprKind::Ok(operand)
         | ExprKind::Err(operand)
@@ -10420,24 +10496,24 @@ fn expr_escapes(name: &str, expr: &Expr) -> bool {
         }
         | ExprKind::TupleIndex {
             target: operand, ..
-        } => expr_escapes(name, operand),
+        } => expr_escapes(cx, name, operand),
         ExprKind::Index { target, index } => {
             let t_esc = !matches!(&target.kind, ExprKind::Ident(n) if n == name)
-                && expr_escapes(name, target);
-            t_esc || expr_escapes(name, index)
+                && expr_escapes(cx, name, target);
+            t_esc || expr_escapes(cx, name, index)
         }
         ExprKind::Call { callee, args, .. } => {
-            let direct = |a: &Expr| matches!(&a.kind, ExprKind::Ident(n) if n == name);
+            let direct = |a: &Expr| rooted_at(name, a);
             if let ExprKind::Ident(fn_name) = &callee.kind
                 && borrows_all_args(fn_name)
             {
-                return args.iter().any(|a| !direct(a) && expr_escapes(name, a));
+                return args.iter().any(|a| !direct(a) && expr_escapes(cx, name, a));
             }
             if let ExprKind::Field { target, field } = &callee.kind
                 && direct(target)
                 && is_scalar_read_method(field)
             {
-                return args.iter().any(|a| expr_escapes(name, a));
+                return args.iter().any(|a| expr_escapes(cx, name, a));
             }
             if let ExprKind::Ident(fn_name) = &callee.kind
                 && is_borrowing_first_arg(fn_name)
@@ -10446,27 +10522,27 @@ fn expr_escapes(name: &str, expr: &Expr) -> bool {
                     if idx == 0 && matches!(&arg.kind, ExprKind::Ident(n) if n == name) {
                         false
                     } else {
-                        expr_escapes(name, arg)
+                        expr_escapes(cx, name, arg)
                     }
                 });
             }
-            expr_escapes(name, callee) || args.iter().any(|a| expr_escapes(name, a))
+            expr_escapes(cx, name, callee) || args.iter().any(|a| expr_escapes(cx, name, a))
         }
-        ExprKind::Closure { body, .. } => expr_escapes(name, body),
-        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_escapes(name, e)),
+        ExprKind::Closure { body, .. } => expr_escapes(cx, name, body),
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|(_, e)| expr_escapes(cx, name, e)),
         ExprKind::EnumLit { args, .. } | ExprKind::ListLit(args) | ExprKind::TupleLit(args) => {
-            args.iter().any(|a| expr_escapes(name, a))
+            args.iter().any(|a| expr_escapes(cx, name, a))
         }
         ExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            expr_escapes(name, cond)
-                || block_escapes(name, then_branch)
+            expr_escapes(cx, name, cond)
+                || block_escapes(cx, name, then_branch)
                 || else_branch
                     .as_ref()
-                    .is_some_and(|e| expr_escapes(name, e))
+                    .is_some_and(|e| expr_escapes(cx, name, e))
         }
         ExprKind::IfLet {
             value,
@@ -10474,21 +10550,21 @@ fn expr_escapes(name: &str, expr: &Expr) -> bool {
             else_branch,
             ..
         } => {
-            expr_escapes(name, value)
-                || block_escapes(name, then_branch)
+            expr_escapes(cx, name, value)
+                || block_escapes(cx, name, then_branch)
                 || else_branch
                     .as_ref()
-                    .is_some_and(|e| expr_escapes(name, e))
+                    .is_some_and(|e| expr_escapes(cx, name, e))
         }
         ExprKind::Match { scrutinee, arms } => {
-            expr_escapes(name, scrutinee)
+            expr_escapes(cx, name, scrutinee)
                 || arms.iter().any(|arm| {
                     arm.guard
                         .as_ref()
-                        .is_some_and(|g| expr_escapes(name, g))
-                        || expr_escapes(name, &arm.body)
+                        .is_some_and(|g| expr_escapes(cx, name, g))
+                        || expr_escapes(cx, name, &arm.body)
                 })
         }
-        ExprKind::Block(b) => block_escapes(name, b),
+        ExprKind::Block(b) => block_escapes(cx, name, b),
     }
 }

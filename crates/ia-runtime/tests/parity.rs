@@ -2038,3 +2038,38 @@ pub fn main() [io] {
     assert_eq!(lines[50], "0", "string temporaries leaked: {out:?}");
     assert_eq!(lines[51], "a2|b2|r7");
 }
+
+#[test]
+fn parity_v4_struct_string_fields_freed_and_moved_structs_survive() {
+    let out = eval_parity(
+        r#"
+struct P { x: i64, name: str }
+fn keep(i: i64) -> P {
+    let p = P { x: i, name: f"k{i}" }
+    p
+}
+pub fn main() [io] {
+    let base = heap_live_allocs()
+    for i in 0..20 {
+        let p = P { x: i, name: f"n{i}" }
+        let k = p.x + p.name.len()
+        let t = (i, 2)
+        let z = t.0 + k
+    }
+    println(heap_live_allocs() - base)
+    let ps: List<P> = []
+    let mut kept = P { x: 0, name: "z" }
+    for i in 0..3 {
+        let p = P { x: i, name: f"p{i}" }
+        list_push(ps, p)
+        let q = P { x: i, name: f"q{i}" }
+        kept = q
+    }
+    match list_get(ps, 2) { some(v) => println(v.name), none => println("?") }
+    println(f"{kept.name}|{keep(5).name}")
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert_eq!(out.stdout, "0\np2\nq2|k5\n");
+}
