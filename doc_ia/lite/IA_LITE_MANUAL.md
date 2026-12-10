@@ -12,8 +12,8 @@
 7. **Automatic memory** — non-escaping strings, f-strings, structs, lists, and maps are auto-freed at scope exit.
 8. **Prefer receiver methods** (`s.trim().split(",")`, `xs.push(v)`, `xs.map(f)`, `opt.unwrap_or(d)`) over `str_*`/`list_*` free functions.
 
-## 2. Keywords (33) & Operators
-Keywords: `fn` `let` `mut` `type` `struct` `enum` `trait` `impl` `extern` `pub` `use` `if` `else` `match` `for` `in` `while` `return` `break` `continue` `true` `false` `ok` `err` `some` `none` `requires` `ensures` `test` `assert` `async` `await` `dyn`
+## 2. Keywords (33 + `_` wildcard) & Operators
+Keywords: `fn` `let` `mut` `type` `struct` `enum` `trait` `impl` `extern` `pub` `use` `if` `else` `match` `for` `in` `while` `return` `break` `continue` `true` `false` `ok` `err` `some` `none` `requires` `ensures` `test` `assert` `async` `await` `dyn` (plus `_` wildcard).
 
 Operators: `+ - * / %` · `== != < <= > >=` · `&& || !` · `& | ^ << >>` · `..` (exclusive) `..=` (inclusive) · `?` (propagate `Result`/`Option`) · `->` `=>` `::`
 Comments: `// line` and nestable `/* block */`. Optional `#!/usr/bin/env ia` shebang on line 1.

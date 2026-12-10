@@ -434,6 +434,18 @@ impl LspServer {
             }));
         }
 
+        for (attr_label, attr_detail) in [
+            ("@hot_reload", "Mark MVU State struct for hot-reload state preservation"),
+            ("@derive(Show, Json)", "Derive .to_str(), .to_json(), and T::from_json(raw)"),
+            ("@repr(C)", "Use C-compatible struct layout and alignment for FFI"),
+        ] {
+            items.push(json!({
+                "label": attr_label,
+                "kind": 14, // Keyword / Attribute
+                "detail": attr_detail
+            }));
+        }
+
         for (name, sig, desc) in BUILTIN_DOCS {
             items.push(json!({
                 "label": name,

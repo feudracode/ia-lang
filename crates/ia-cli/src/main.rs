@@ -329,37 +329,74 @@ fn launch(file: &Path) -> bool {
     }
 }
 
+fn tokenize_smt_sexp(s: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut in_comment = false;
+    for ch in s.chars() {
+        if in_comment {
+            if ch == '\n' {
+                in_comment = false;
+            }
+            continue;
+        }
+        match ch {
+            ';' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                in_comment = true;
+            }
+            '(' | ')' => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+                tokens.push(ch.to_string());
+            }
+            c if c.is_whitespace() => {
+                if !cur.is_empty() {
+                    tokens.push(std::mem::take(&mut cur));
+                }
+            }
+            c => cur.push(c),
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
 fn parse_z3_model(output: &str) -> Option<BTreeMap<String, i64>> {
+    let tokens = tokenize_smt_sexp(output);
     let mut model = BTreeMap::new();
-    let lines: Vec<&str> = output.lines().collect();
     let mut i = 0usize;
-    while i < lines.len() {
-        let line = lines[i].trim();
-        if let Some(rest) = line.strip_prefix("(define-fun ") {
-            let mut parts = rest.split_whitespace();
-            if let Some(var) = parts.next() {
-                let mut val_text = String::new();
-                if line.ends_with(')') && line.matches('(').count() == line.matches(')').count() {
-                    if let Some(after_int) = rest.split("Int").nth(1) {
-                        let t = after_int.trim();
-                        val_text = t.strip_suffix(')').unwrap_or(t).trim().to_string();
-                    }
-                } else if i + 1 < lines.len() {
-                    i += 1;
-                    let t = lines[i].trim();
-                    val_text = t.strip_suffix(')').unwrap_or(t).trim().to_string();
+    while i + 5 < tokens.len() {
+        // Match: ( define-fun <var> ( ) Int <val> )
+        if tokens[i] == "("
+            && tokens[i + 1] == "define-fun"
+            && tokens[i + 3] == "("
+            && tokens[i + 4] == ")"
+            && tokens[i + 5] == "Int"
+        {
+            let var = &tokens[i + 2];
+            if i + 7 < tokens.len()
+                && tokens[i + 6] == "("
+                && tokens[i + 7] == "-"
+                && i + 9 < tokens.len()
+                && tokens[i + 9] == ")"
+            {
+                if let Ok(v) = tokens[i + 8].parse::<i64>() {
+                    model.insert(var.clone(), -v);
                 }
-                let parsed = if let Some(neg) = val_text
-                    .strip_prefix("(- ")
-                    .and_then(|s| s.strip_suffix(')'))
-                {
-                    neg.trim().parse::<i64>().ok().map(|v| -v)
-                } else {
-                    val_text.parse::<i64>().ok()
-                };
-                if let Some(v) = parsed {
-                    model.insert(var.to_string(), v);
-                }
+                i += 10;
+                continue;
+            } else if i + 6 < tokens.len()
+                && let Ok(v) = tokens[i + 6].parse::<i64>()
+            {
+                model.insert(var.clone(), v);
+                i += 7;
+                continue;
             }
         }
         i += 1;
@@ -367,46 +404,52 @@ fn parse_z3_model(output: &str) -> Option<BTreeMap<String, i64>> {
     if model.is_empty() { None } else { Some(model) }
 }
 
-fn refine_verify_report_with_z3(report: &mut VerifyReport) -> Result<(), String> {
+fn refine_verify_report_with_solver<F>(
+    report: &mut VerifyReport,
+    mut run_solver: F,
+) -> Result<(), String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
     for ob in &mut report.obligations {
-        if ob.status != ProofStatus::Unknown || ob.smt2.trim().is_empty() {
+        if ob.status != ProofStatus::Unknown {
             continue;
         }
-        let mut child = Command::new("z3")
-            .args(["-in", "-smt2"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                format!(
-                    "`--z3` requested, but failed to invoke `z3` ({e}); install Z3 and ensure it is on PATH"
-                )
-            })?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(ob.smt2.as_bytes())
-                .map_err(|e| format!("failed sending SMT-LIB2 to `z3`: {e}"))?;
+        if ob.z3_queries.is_empty() {
+            ob.note = Some("skipped z3: obligation is not faithfully expressible in QF_LIA".into());
+            continue;
         }
-        let out = child
-            .wait_with_output()
-            .map_err(|e| format!("failed waiting on `z3`: {e}"))?;
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let first_line = stdout.lines().next().unwrap_or("").trim();
-        match first_line {
-            "unsat" => {
-                ob.status = ProofStatus::Proved;
-                ob.counterexample = None;
-                ob.note = Some("proved by z3".into());
+        let mut all_unsat = true;
+        let mut refuted_cex = None;
+        let mut last_other: Option<String> = None;
+        for script in &ob.z3_queries {
+            let stdout = run_solver(script)?;
+            let first_line = stdout.lines().next().unwrap_or("").trim();
+            match first_line {
+                "unsat" => {}
+                "sat" => {
+                    all_unsat = false;
+                    refuted_cex = Some(parse_z3_model(&stdout));
+                    break;
+                }
+                other => {
+                    all_unsat = false;
+                    last_other = Some(other.to_string());
+                }
             }
-            "sat" => {
-                ob.status = ProofStatus::Refuted;
-                ob.counterexample = parse_z3_model(&stdout);
-                ob.note = Some("refuted by z3".into());
-            }
-            other => {
-                ob.note = Some(format!("z3 returned `{other}`"));
-            }
+        }
+        if let Some(cex) = refuted_cex {
+            ob.status = ProofStatus::Refuted;
+            ob.counterexample = cex;
+            ob.note = Some("refuted by z3".into());
+        } else if all_unsat && ob.z3_complete {
+            ob.status = ProofStatus::Proved;
+            ob.counterexample = None;
+            ob.note = Some("proved by z3".into());
+        } else if let Some(other) = last_other {
+            ob.note = Some(format!("z3 returned `{other}`"));
+        } else {
+            ob.note = Some("partial QF_LIA paths unsat in z3, but unmodeled paths remain".into());
         }
     }
     report.proved = report
@@ -425,6 +468,44 @@ fn refine_verify_report_with_z3(report: &mut VerifyReport) -> Result<(), String>
         .filter(|o| o.status == ProofStatus::Unknown)
         .count();
     Ok(())
+}
+
+fn refine_verify_report_with_z3(report: &mut VerifyReport) -> Result<(), String> {
+    refine_verify_report_with_solver(report, |script| {
+        let mut child = Command::new("z3")
+            .args(["-in", "-smt2"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| {
+                format!(
+                    "`--z3` requested, but failed to invoke `z3` ({e}); install Z3 and ensure it is on PATH"
+                )
+            })?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin
+                .write_all(script.as_bytes())
+                .map_err(|e| format!("failed sending SMT-LIB2 to `z3`: {e}"))?;
+        }
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("failed waiting on `z3`: {e}"))?;
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    })
+}
+
+fn resolve_manifest_root(path: PathBuf) -> PathBuf {
+    if path.file_name().and_then(|n| n.to_str()) == Some("ia.toml") {
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        }
+    } else {
+        path
+    }
 }
 
 fn report(r: Result<String, String>) -> ExitCode {
@@ -791,9 +872,16 @@ pub(crate) fn mcp_init_json(_client: &str) -> serde_json::Value {
 }
 
 fn main() -> ExitCode {
-    // Support direct `ia <file.ia>` execution (e.g. terminal shortcut or drag-and-drop onto `ia.exe`).
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    if raw_args.len() == 2 {
+    // Handle `ia --launch <file.ia> [extra_args...]` directly so Windows `%*` / drag-and-drop
+    // arguments are never rejected as unknown Clap subcommands and remain visible to `args_get()`.
+    if raw_args.len() >= 3 && raw_args[1] == "--launch" {
+        let ok = launch(Path::new(&raw_args[2]));
+        assoc::pause_before_exit(ok);
+        return if ok { ExitCode::SUCCESS } else { ExitCode::FAILURE };
+    }
+    // Support direct `ia <file.ia> [extra_args...]` execution (terminal shortcut or drag-and-drop).
+    if raw_args.len() >= 2 {
         let candidate = Path::new(&raw_args[1]);
         let is_flag = raw_args[1]
             .to_str()
@@ -1222,7 +1310,7 @@ fn main() -> ExitCode {
             version,
             manifest,
         } => {
-            let root = manifest.unwrap_or_else(|| PathBuf::from("."));
+            let root = resolve_manifest_root(manifest.unwrap_or_else(|| PathBuf::from(".")));
             match ia_project::add_dependency_with_version(
                 &root,
                 &name,
@@ -1245,7 +1333,7 @@ fn main() -> ExitCode {
             }
         }
         Cmd::Install { dir, manifest } => {
-            let root = manifest.or(dir).unwrap_or_else(|| PathBuf::from("."));
+            let root = resolve_manifest_root(manifest.or(dir).unwrap_or_else(|| PathBuf::from(".")));
             match ia_project::install_dependencies(&root) {
                 Ok(summary) => {
                     if summary.is_empty() {
@@ -1553,9 +1641,115 @@ mod tests {
 
     #[test]
     fn parses_z3_model_positive_and_negative_values() {
-        let sample = "sat\n(\n  (define-fun x () Int\n    (- 5))\n  (define-fun y () Int\n    12)\n)\n";
+        let sample = "sat\n(\n  (define-fun x () Int\n    (- 5))\n  (define-fun myInt () Int (- 12))\n  (define-fun y () Int\n    12)\n)\n";
         let m = parse_z3_model(sample).expect("model");
         assert_eq!(m.get("x"), Some(&-5));
+        assert_eq!(m.get("myInt"), Some(&-12));
         assert_eq!(m.get("y"), Some(&12));
+
+        let single = "sat\n(model (define-fun a () Int (- 3)) (define-fun b () Int 7))";
+        let m2 = parse_z3_model(single).expect("single-line model");
+        assert_eq!(m2.get("a"), Some(&-3));
+        assert_eq!(m2.get("b"), Some(&7));
+    }
+
+    #[test]
+    fn z3_refinement_is_sound_for_unmodeled_and_multipath_obligations() {
+        // 1. Unmodeled obligation (e.g. `match` postcondition) MUST NOT be sent to Z3 or falsely proved!
+        let transfer_src = include_str!("../../../examples/transfer.ia");
+        let parsed = ia_parser::parse(transfer_src, "transfer.ia");
+        let checked = ia_typeck::check(&parsed.program, transfer_src, "transfer.ia");
+        let mut rep = ia_ir::verify::verify_program(&parsed.program, &checked);
+        assert_eq!(rep.unknown, 1);
+        assert!(
+            rep.obligations[0].z3_queries.is_empty(),
+            "match-based ensures must not emit bogus QF_LIA query"
+        );
+        refine_verify_report_with_solver(&mut rep, |_| {
+            panic!("solver must not be invoked on unmodeled obligation")
+        })
+        .unwrap();
+        assert_eq!(rep.proved, 0);
+        assert_eq!(rep.unknown, 1);
+
+        // 2. Buggy loop mutating variable must NEVER be marked PROVED!
+        let loop_src = r#"
+pub fn buggy_loop(n: i64) -> i64 [pure]
+    requires(n > 0)
+    ensures(r => r >= 0)
+{
+    let mut x = 1
+    let mut i = 0
+    while i < n {
+        x = -100
+        i = i + 1
+    }
+    x
+}
+"#;
+        let lp = ia_parser::parse(loop_src, "loop.ia");
+        let lc = ia_typeck::check(&lp.program, loop_src, "loop.ia");
+        let lrep = ia_ir::verify::verify_program(&lp.program, &lc);
+        assert_eq!(lrep.proved, 0, "buggy loop must NEVER be PROVED");
+        assert_eq!(lrep.unknown, 1);
+
+        // 3. Complete exact QF_LIA obligation becomes PROVED when all queries return unsat,
+        //    and REFUTED with counterexample when any query returns sat.
+        let mut mock_rep = VerifyReport {
+            obligations: vec![
+                ia_ir::verify::ProofObligation {
+                    function: "f".into(),
+                    kind: "ensures".into(),
+                    line: 1,
+                    description: "exact".into(),
+                    status: ProofStatus::Unknown,
+                    counterexample: None,
+                    smt2: "(check-sat)".into(),
+                    z3_queries: vec!["q1".into(), "q2".into()],
+                    z3_complete: true,
+                    note: None,
+                },
+                ia_ir::verify::ProofObligation {
+                    function: "g".into(),
+                    kind: "ensures".into(),
+                    line: 2,
+                    description: "partial".into(),
+                    status: ProofStatus::Unknown,
+                    counterexample: None,
+                    smt2: "(check-sat)".into(),
+                    z3_queries: vec!["q3".into()],
+                    z3_complete: false,
+                    note: None,
+                },
+            ],
+            proved: 0,
+            refuted: 0,
+            unknown: 2,
+        };
+        refine_verify_report_with_solver(&mut mock_rep, |_| Ok("unsat\n".into())).unwrap();
+        assert_eq!(mock_rep.obligations[0].status, ProofStatus::Proved);
+        assert_eq!(
+            mock_rep.obligations[1].status,
+            ProofStatus::Unknown,
+            "incomplete multi-path obligation must stay Unknown"
+        );
+        assert_eq!(mock_rep.proved, 1);
+        assert_eq!(mock_rep.unknown, 1);
+    }
+
+    #[test]
+    fn resolves_manifest_file_or_dir_path() {
+        assert_eq!(
+            resolve_manifest_root(PathBuf::from("examples/multi_file_app/ia.toml")),
+            PathBuf::from("examples/multi_file_app")
+        );
+        assert_eq!(
+            resolve_manifest_root(PathBuf::from("ia.toml")),
+            PathBuf::from(".")
+        );
+        assert_eq!(
+            resolve_manifest_root(PathBuf::from("examples/multi_file_app")),
+            PathBuf::from("examples/multi_file_app")
+        );
     }
 }

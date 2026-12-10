@@ -108,6 +108,50 @@ fn is_host_triple(triple: &str) -> bool {
     arch_ok && os_ok
 }
 
+fn debian_package_name(raw: &str) -> String {
+    let mut s: String = raw
+        .chars()
+        .map(|c| {
+            let lc = c.to_ascii_lowercase();
+            if lc.is_ascii_lowercase() || lc.is_ascii_digit() || lc == '-' || lc == '+' || lc == '.' {
+                lc
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while s.contains("--") {
+        s = s.replace("--", "-");
+    }
+    let s = s.trim_matches(|c| c == '-' || c == '.' || c == '+').to_string();
+    let mut out = if s.chars().next().is_some_and(|c| c.is_ascii_alphanumeric()) {
+        s
+    } else if s.is_empty() {
+        "ia-app".to_string()
+    } else {
+        format!("ia-{s}")
+    };
+    if out.len() < 2 {
+        out.push_str("-app");
+    }
+    out
+}
+
+fn debian_version(raw: &str) -> String {
+    let stripped = raw.trim().trim_start_matches(['v', 'V']);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '~' | '-' | ':'))
+        .collect();
+    if cleaned.chars().next().is_some_and(|c| c.is_ascii_digit()) {
+        cleaned
+    } else if cleaned.is_empty() {
+        "0.1.0".to_string()
+    } else {
+        format!("0.{cleaned}")
+    }
+}
+
 fn compile_target_payload(
     ir: &IrModule,
     opts: &PackageOptions,
@@ -139,11 +183,11 @@ fn compile_target_payload(
         let obj = compile_object_for_target(ir, Some(triple), &opts.source_file, opts.debug_info)?;
         let launcher = if opts.format == PackageFormat::WindowsZip {
             format!(
-                "@echo off\r\nREM Portable IA launcher (cross-packaged for target `{triple}`)\r\nsetlocal\r\nset \"DIR=%~dp0\"\r\nwhere ia >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  ia --launch \"%DIR%{bin_name}.ia\" %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\necho Install `ia` on Windows to run {bin_name} (or link {bin_name}.obj + ia_runtime_shim.c). 1>&2\r\nexit /b 1\r\n"
+                "@echo off\r\nREM Portable IA launcher (cross-packaged for target {triple})\r\nsetlocal\r\nset \"DIR=%~dp0\"\r\nwhere ia >nul 2>nul\r\nif %ERRORLEVEL%==0 (\r\n  ia --launch \"%DIR%{bin_name}.ia\" %*\r\n  exit /b %ERRORLEVEL%\r\n)\r\necho Install 'ia' on Windows to run {bin_name} (or link {bin_name}.obj + ia_runtime_shim.c). 1>&2\r\nexit /b 1\r\n"
             )
         } else {
             format!(
-                "#!/bin/sh\n# Portable IA launcher (cross-packaged on host for target `{triple}`)\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nSRC=\"$DIR/../Resources/{bin_name}.ia\"\nif [ ! -f \"$SRC\" ]; then SRC=\"$DIR/../share/{bin_name}/{bin_name}.ia\"; fi\nif command -v ia >/dev/null 2>&1 && [ -f \"$SRC\" ]; then\n  exec ia --launch \"$SRC\" \"$@\"\nfi\nOBJ=\"$DIR/{bin_name}.o\"\nSHIM=\"$DIR/ia_runtime_shim.c\"\nif [ ! -f \"$OBJ\" ]; then OBJ=\"$DIR/../share/{bin_name}/{bin_name}.o\"; SHIM=\"$DIR/../share/{bin_name}/ia_runtime_shim.c\"; fi\nif [ -f \"$OBJ\" ] && [ -f \"$SHIM\" ] && command -v cc >/dev/null 2>&1; then\n  TMPBIN=\"${{TMPDIR:-/tmp}}/{bin_name}.bin\"\n  cc \"$OBJ\" \"$SHIM\" -lm -lpthread -o \"$TMPBIN\" && exec \"$TMPBIN\" \"$@\"\nfi\necho \"Install `ia` or `cc` on target `{triple}` to run {bin_name}.\" >&2\nexit 1\n"
+                "#!/bin/sh\n# Portable IA launcher (cross-packaged on host for target {triple})\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nSRC=\"$DIR/../Resources/{bin_name}.ia\"\nif [ ! -f \"$SRC\" ]; then SRC=\"$DIR/../share/{bin_name}/{bin_name}.ia\"; fi\nif command -v ia >/dev/null 2>&1 && [ -f \"$SRC\" ]; then\n  exec ia --launch \"$SRC\" \"$@\"\nfi\nOBJ=\"$DIR/{bin_name}.o\"\nSHIM=\"$DIR/ia_runtime_shim.c\"\nif [ ! -f \"$OBJ\" ]; then OBJ=\"$DIR/../share/{bin_name}/{bin_name}.o\"; SHIM=\"$DIR/../share/{bin_name}/ia_runtime_shim.c\"; fi\nif [ -f \"$OBJ\" ] && [ -f \"$SHIM\" ] && command -v cc >/dev/null 2>&1; then\n  TMPBIN=\"${{TMPDIR:-/tmp}}/{bin_name}.$$.bin\"\n  trap 'rm -f \"$TMPBIN\"' EXIT\n  if cc \"$OBJ\" \"$SHIM\" -lm -lpthread -o \"$TMPBIN\"; then\n    \"$TMPBIN\" \"$@\"\n    exit $?\n  fi\nfi\necho \"Install 'ia' or 'cc' on target '{triple}' to run {bin_name}.\" >&2\nexit 1\n"
             )
         };
         let note = format!(
@@ -322,8 +366,8 @@ fn build_macos_dmg(
         let mut files: Vec<(String, Vec<u8>)> = Vec::new();
         let plist_bytes = info_plist(&opts.app_name, bin_name, &opts.version).into_bytes();
         let readme = format!(
-            "{} v{}\nBuilt with IA v0.4 (`ia package --format macos-dmg`).\n\nDrag the .app bundle into Applications or run Contents/MacOS/{bin_name}.\n",
-            opts.app_name, opts.version
+            "{} v{}\nBuilt with IA v0.4 (`ia package --format macos-dmg`).\n\nExtract APP.TGZ (double-click APP.TGZ or run `tar -xzf APP.TGZ`) to unpack {}.app,\nthen drag {}.app into /Applications (or run {}.app/Contents/MacOS/{bin_name}).\n",
+            opts.app_name, opts.version, opts.app_name, opts.app_name, opts.app_name
         );
         // Include a tar.gz of the full .app bundle + flat files in the ISO-9660 volume
         let mut app_tar_entries: Vec<(String, Vec<u8>, u32)> = vec![
@@ -403,12 +447,14 @@ fn build_linux_deb(
     let arch = opts
         .target_triple
         .as_deref()
-        .map(|t| if t.contains("aarch64") { "arm64" } else { "amd64" })
-        .unwrap_or("amd64");
+        .map(|t| if t.contains("aarch64") || t.contains("arm64") { "arm64" } else { "amd64" })
+        .unwrap_or_else(|| if cfg!(target_arch = "aarch64") { "arm64" } else { "amd64" });
+    let deb_pkg = debian_package_name(&opts.app_name);
+    let deb_ver = debian_version(&opts.version);
 
     let control = format!(
-        "Package: {bin_name}\nVersion: {}\nSection: utils\nPriority: optional\nArchitecture: {arch}\nMaintainer: IA Packager <packages@ia-lang.org>\nDescription: {} built with IA v0.4\n",
-        opts.version, opts.app_name
+        "Package: {deb_pkg}\nVersion: {deb_ver}\nSection: utils\nPriority: optional\nArchitecture: {arch}\nMaintainer: IA Packager <packages@ia-lang.org>\nDescription: {} built with IA v0.4\n",
+        opts.app_name
     );
     let control_tgz = build_tar_gz(&[("./control".to_string(), control.into_bytes(), 0o644)])?;
 
@@ -474,7 +520,7 @@ fn build_linux_tar(
 
     let root = format!("{bin_name}-{}", opts.version);
     let install_sh = format!(
-        "#!/bin/sh\nset -e\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nmkdir -p \"$HOME/.local/bin\"\ncp \"$DIR/bin/{bin_name}\" \"$HOME/.local/bin/{bin_name}\"\nchmod +x \"$HOME/.local/bin/{bin_name}\"\necho \"Installed {bin_name} to $HOME/.local/bin/{bin_name}\"\n"
+        "#!/bin/sh\nset -e\nDIR=\"$(cd \"$(dirname \"$0\")\" && pwd)\"\nmkdir -p \"$HOME/.local/bin\" \"$HOME/.local/share/{bin_name}\"\nif [ -f \"$DIR/Resources/{bin_name}.ia\" ]; then\n  cp \"$DIR/Resources/{bin_name}.ia\" \"$HOME/.local/share/{bin_name}/{bin_name}.ia\"\nfi\nif [ -f \"$DIR/bin/{bin_name}.o\" ] && [ -f \"$DIR/bin/ia_runtime_shim.c\" ]; then\n  cp \"$DIR/bin/{bin_name}.o\" \"$HOME/.local/share/{bin_name}/{bin_name}.o\"\n  cp \"$DIR/bin/ia_runtime_shim.c\" \"$HOME/.local/share/{bin_name}/ia_runtime_shim.c\"\n  if command -v cc >/dev/null 2>&1; then\n    cc \"$DIR/bin/{bin_name}.o\" \"$DIR/bin/ia_runtime_shim.c\" -lm -lpthread -o \"$HOME/.local/bin/{bin_name}\"\n    chmod +x \"$HOME/.local/bin/{bin_name}\"\n    echo \"Linked and installed native {bin_name} to $HOME/.local/bin/{bin_name}\"\n    exit 0\n  fi\nfi\ncp \"$DIR/bin/{bin_name}\" \"$HOME/.local/bin/{bin_name}\"\nchmod +x \"$HOME/.local/bin/{bin_name}\"\necho \"Installed {bin_name} to $HOME/.local/bin/{bin_name}\"\n"
     );
     let mut entries = vec![
         (format!("{root}/bin/{bin_name}"), bin_bytes, 0o755),
@@ -540,6 +586,15 @@ fn build_linux_appimage(
         fs::write(appdir.join(format!("{bin_name}.desktop")), &desktop).map_err(|e| e.to_string())?;
         fs::write(appdir.join(format!("{bin_name}.svg")), &svg).map_err(|e| e.to_string())?;
         fs::write(appdir.join("usr/bin").join(bin_name), &bin_bytes).map_err(|e| e.to_string())?;
+        if let Some(ref obj) = cross_obj {
+            fs::write(appdir.join("usr/bin").join(format!("{bin_name}.o")), obj)
+                .map_err(|e| e.to_string())?;
+            fs::write(
+                appdir.join("usr/bin/ia_runtime_shim.c"),
+                NATIVE_RUNTIME_SHIM_C,
+            )
+            .map_err(|e| e.to_string())?;
+        }
         fs::write(appdir.join("usr/Resources").join(format!("{bin_name}.ia")), &opts.source_text)
             .map_err(|e| e.to_string())?;
         use std::os::unix::fs::PermissionsExt;
@@ -622,14 +677,22 @@ fn build_windows_zip(
         bin_name,
     )?;
 
-    let readme = format!(
-        "{} v{}\r\nDouble-click {bin_name}.exe to run.\r\n",
-        opts.app_name, opts.version
-    );
-    let exe_filename = if cross_obj.is_none() {
-        format!("{bin_name}.exe")
+    let (exe_filename, readme) = if cross_obj.is_none() {
+        (
+            format!("{bin_name}.exe"),
+            format!(
+                "{} v{}\r\nDouble-click {bin_name}.exe to run.\r\n",
+                opts.app_name, opts.version
+            ),
+        )
     } else {
-        format!("{bin_name}.cmd")
+        (
+            format!("{bin_name}.cmd"),
+            format!(
+                "{} v{}\r\nCross-packaged for Windows. Double-click {bin_name}.cmd (requires `ia` on PATH)\r\nor link {bin_name}.obj + ia_runtime_shim.c on Windows for a standalone .exe.\r\n",
+                opts.app_name, opts.version
+            ),
+        )
     };
     let mut files = vec![
         (exe_filename, bin_bytes),
@@ -727,8 +790,8 @@ pub fn build_zip(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
         out.extend_from_slice(&8u16.to_le_bytes()); // Deflate
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time (00:00:00)
+        out.extend_from_slice(&0x5C21u16.to_le_bytes()); // mod date (2026-01-01)
         out.extend_from_slice(&crc.to_le_bytes());
         out.extend_from_slice(&(comp.len() as u32).to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -743,8 +806,8 @@ pub fn build_zip(files: &[(String, Vec<u8>)]) -> Result<Vec<u8>, String> {
         central.extend_from_slice(&20u16.to_le_bytes()); // version needed
         central.extend_from_slice(&0u16.to_le_bytes()); // flags
         central.extend_from_slice(&8u16.to_le_bytes()); // Deflate
-        central.extend_from_slice(&0u16.to_le_bytes()); // mod time
-        central.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        central.extend_from_slice(&0u16.to_le_bytes()); // mod time (00:00:00)
+        central.extend_from_slice(&0x5C21u16.to_le_bytes()); // mod date (2026-01-01)
         central.extend_from_slice(&crc.to_le_bytes());
         central.extend_from_slice(&(comp.len() as u32).to_le_bytes());
         central.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -804,13 +867,22 @@ fn iso_dir_record(lba: u32, size: u32, flags: u8, ident: &[u8]) -> Vec<u8> {
 }
 
 /// Build a spec-compliant ISO-9660 (ECMA-119) disk image (2048-byte sectors),
-/// usable directly as a cross-platform `.dmg` image mountable on macOS.
+/// including L-Path and M-Path tables and valid PVD timestamps, usable directly
+/// as a cross-platform `.dmg` image mountable on macOS.
 #[cfg(not(target_os = "macos"))]
 pub fn build_iso9660_image(volume_name: &str, files: &[(String, Vec<u8>)]) -> Vec<u8> {
     const SEC: usize = 2048;
-    // LBA 0..16: system area, LBA 16: PVD, LBA 17: VDST, LBA 18: root dir, LBA 19+: file extents
-    let root_lba: u32 = 18;
-    let mut cur_lba: u32 = 19;
+    // LBA 0..16: system area
+    // LBA 16: Primary Volume Descriptor (PVD)
+    // LBA 17: Volume Descriptor Set Terminator (VDST)
+    // LBA 18: Type-L Path Table (little-endian)
+    // LBA 19: Type-M Path Table (big-endian)
+    // LBA 20: Root Directory
+    // LBA 21+: File data extents
+    let l_path_lba: u32 = 18;
+    let m_path_lba: u32 = 19;
+    let root_lba: u32 = 20;
+    let mut cur_lba: u32 = 21;
     let mut file_extents: Vec<(u32, u32, String, &[u8])> = Vec::new();
     for (fname, data) in files {
         let sectors = data.len().div_ceil(SEC).max(1) as u32;
@@ -827,6 +899,23 @@ pub fn build_iso9660_image(volume_name: &str, files: &[(String, Vec<u8>)]) -> Ve
         root_dir.extend_from_slice(&iso_dir_record(*lba, *sz, 0x00, iso_name.as_bytes()));
     }
     root_dir.resize(SEC, 0);
+
+    // Root-only Path Table (ECMA-119 §9.4): 10 bytes
+    let mut l_path = [0u8; 10];
+    l_path[0] = 1; // Length of Directory Identifier
+    l_path[1] = 0; // Extended Attribute Record Length
+    l_path[2..6].copy_from_slice(&root_lba.to_le_bytes());
+    l_path[6..8].copy_from_slice(&1u16.to_le_bytes()); // Parent directory number (1 = root)
+    l_path[8] = 0x00; // Root identifier
+    l_path[9] = 0x00; // Padding byte (even length)
+
+    let mut m_path = [0u8; 10];
+    m_path[0] = 1;
+    m_path[1] = 0;
+    m_path[2..6].copy_from_slice(&root_lba.to_be_bytes());
+    m_path[6..8].copy_from_slice(&1u16.to_be_bytes());
+    m_path[8] = 0x00;
+    m_path[9] = 0x00;
 
     let mut img = vec![0u8; total_sectors as usize * SEC];
 
@@ -851,12 +940,24 @@ pub fn build_iso9660_image(volume_name: &str, files: &[(String, Vec<u8>)]) -> Ve
         .collect();
     pvd[40..40 + vol_up.len()].copy_from_slice(vol_up.as_bytes());
     write_both_endian_u32(&mut pvd[80..88], total_sectors);
-    write_both_endian_u16(&mut pvd[120..124], 1);
-    write_both_endian_u16(&mut pvd[124..128], 1);
-    write_both_endian_u16(&mut pvd[128..132], SEC as u16);
+    write_both_endian_u16(&mut pvd[120..124], 1); // Volume Set Size
+    write_both_endian_u16(&mut pvd[124..128], 1); // Volume Sequence Number
+    write_both_endian_u16(&mut pvd[128..132], SEC as u16); // Logical Block Size
+    write_both_endian_u32(&mut pvd[132..140], l_path.len() as u32); // Path Table Size
+    pvd[140..144].copy_from_slice(&l_path_lba.to_le_bytes()); // Type-L Path Table LBA
+    pvd[148..152].copy_from_slice(&m_path_lba.to_be_bytes()); // Type-M Path Table LBA
     let root_rec = iso_dir_record(root_lba, SEC as u32, 0x02, &[0x00]);
     pvd[156..156 + root_rec.len()].copy_from_slice(&root_rec);
-    pvd[881] = 1;
+    // Space-pad identifier fields (190..813) per ECMA-119
+    pvd[190..813].fill(b' ');
+    // Valid 17-byte ISO-9660 ASCII date/time fields (813..881)
+    let ts_now = b"2026010100000000\0";
+    let ts_unset = b"0000000000000000\0";
+    pvd[813..830].copy_from_slice(ts_now); // Volume Creation Date and Time
+    pvd[830..847].copy_from_slice(ts_now); // Volume Modification Date and Time
+    pvd[847..864].copy_from_slice(ts_unset); // Volume Expiration Date and Time
+    pvd[864..881].copy_from_slice(ts_unset); // Volume Effective Date and Time
+    pvd[881] = 1; // File Structure Version
 
     // Volume Descriptor Set Terminator at LBA 17
     let term = &mut img[17 * SEC..18 * SEC];
@@ -864,10 +965,16 @@ pub fn build_iso9660_image(volume_name: &str, files: &[(String, Vec<u8>)]) -> Ve
     term[1..6].copy_from_slice(b"CD001");
     term[6] = 1;
 
-    // Root Directory at LBA 18
-    img[18 * SEC..19 * SEC].copy_from_slice(&root_dir);
+    // L-Path Table at LBA 18 & M-Path Table at LBA 19
+    img[l_path_lba as usize * SEC..l_path_lba as usize * SEC + l_path.len()]
+        .copy_from_slice(&l_path);
+    img[m_path_lba as usize * SEC..m_path_lba as usize * SEC + m_path.len()]
+        .copy_from_slice(&m_path);
 
-    // File data extents at LBA 19+
+    // Root Directory at LBA 20
+    img[root_lba as usize * SEC..(root_lba as usize + 1) * SEC].copy_from_slice(&root_dir);
+
+    // File data extents at LBA 21+
     for (lba, _, _, data) in file_extents {
         let start = lba as usize * SEC;
         img[start..start + data.len()].copy_from_slice(data);
@@ -940,16 +1047,24 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         {
             // ISO-9660 Primary Volume Descriptor magic at sector 16 offset 1
-            assert_eq!(&dmg_bytes[16 * 2048 + 1..16 * 2048 + 6], b"CD001");
+            let pvd = &dmg_bytes[16 * 2048..17 * 2048];
+            assert_eq!(&pvd[1..6], b"CD001");
+            // Valid ECMA-119 Path Table metadata (size 10, L-path LBA 18, M-path LBA 19)
+            assert_eq!(u32::from_le_bytes(pvd[132..136].try_into().unwrap()), 10);
+            assert_eq!(u32::from_be_bytes(pvd[136..140].try_into().unwrap()), 10);
+            assert_eq!(u32::from_le_bytes(pvd[140..144].try_into().unwrap()), 18);
+            assert_eq!(u32::from_be_bytes(pvd[148..152].try_into().unwrap()), 19);
         }
 
-        // 3. Linux .deb (explicit aarch64-unknown-linux-gnu)
+        // 3. Linux .deb (explicit aarch64-unknown-linux-gnu + underscore app name & v-prefixed version)
+        assert_eq!(debian_package_name("shapes_and_fib"), "shapes-and-fib");
+        assert_eq!(debian_version("v0.4.0"), "0.4.0");
         let deb = build_package(
             &ir,
             &PackageOptions {
                 format: PackageFormat::LinuxDeb,
-                app_name: "DemoApp".into(),
-                version: "0.4.0".into(),
+                app_name: "Demo_App".into(),
+                version: "v0.4.0".into(),
                 target_triple: Some("aarch64-unknown-linux-gnu".into()),
                 out_path: dir.join("demo_deb"),
                 source_file: "hello.ia".into(),

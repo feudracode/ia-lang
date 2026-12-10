@@ -140,11 +140,61 @@ pub fn install_file_association_for_exe(exe: &Path) -> Result<String, String> {
     #[cfg(target_os = "macos")]
     {
         let home = std::env::var("HOME").map_err(|_| "HOME not set".to_string())?;
-        let app_dir = PathBuf::from(&home).join("Applications").join("IA Runner.app");
-        let macos_dir = app_dir.join("Contents").join("MacOS");
-        std::fs::create_dir_all(&macos_dir).map_err(|e| e.to_string())?;
-        let plist = format!(
-            r#"<?xml version="1.0" encoding="UTF-8"?>
+        let apps_root = PathBuf::from(&home).join("Applications");
+        std::fs::create_dir_all(&apps_root).map_err(|e| e.to_string())?;
+        let app_dir = apps_root.join("IA Runner.app");
+        let _ = std::fs::remove_dir_all(&app_dir);
+
+        // Compile a real macOS AppleScript droplet via `osacompile` so Finder double-click
+        // `odoc` AppleEvents deliver the clicked `.ia` file path safely (plain shell scripts
+        // do not receive Finder document-open events via `$@`).
+        let exe_escaped = exe_str.replace('\\', "\\\\").replace('"', "\\\"");
+        let applescript = format!(
+            "on open theFiles\n\
+             \trepeat with f in theFiles\n\
+             \t\tset p to quoted form of POSIX path of f\n\
+             \t\tset cmd to \"'{exe_escaped}' --launch \" & p\n\
+             \t\ttell application \"Terminal\"\n\
+             \t\t\tactivate\n\
+             \t\t\tdo script cmd\n\
+             \t\tend tell\n\
+             \tend repeat\n\
+             end open\n"
+        );
+        let tmp_scpt = std::env::temp_dir().join(format!("ia_runner_{}.applescript", std::process::id()));
+        let compiled_droplet = std::fs::write(&tmp_scpt, &applescript).is_ok()
+            && Command::new("osacompile")
+                .args(["-o"])
+                .arg(&app_dir)
+                .arg(&tmp_scpt)
+                .status()
+                .is_ok_and(|s| s.success());
+        let _ = std::fs::remove_file(&tmp_scpt);
+
+        if compiled_droplet {
+            // Register `.ia` document extension inside the compiled droplet's Info.plist
+            let plist_path = app_dir.join("Contents").join("Info.plist");
+            if let Ok(existing) = std::fs::read_to_string(&plist_path)
+                && !existing.contains("CFBundleDocumentTypes")
+                && let Some(idx) = existing.rfind("</dict>")
+            {
+                let doc_types = "\t<key>CFBundleIdentifier</key><string>org.ia-lang.runner</string>\n\
+                    \t<key>CFBundleDocumentTypes</key>\n\
+                    \t<array><dict>\n\
+                    \t\t<key>CFBundleTypeExtensions</key><array><string>ia</string></array>\n\
+                    \t\t<key>CFBundleTypeName</key><string>IA Source Program</string>\n\
+                    \t\t<key>CFBundleTypeRole</key><string>Editor</string>\n\
+                    \t</dict></array>\n";
+                let mut updated = String::with_capacity(existing.len() + doc_types.len());
+                updated.push_str(&existing[..idx]);
+                updated.push_str(doc_types);
+                updated.push_str(&existing[idx..]);
+                let _ = std::fs::write(&plist_path, updated);
+            }
+        } else {
+            let macos_dir = app_dir.join("Contents").join("MacOS");
+            std::fs::create_dir_all(&macos_dir).map_err(|e| e.to_string())?;
+            let plist = r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>CFBundleName</key><string>IA Runner</string>
@@ -159,16 +209,16 @@ pub fn install_file_association_for_exe(exe: &Path) -> Result<String, String> {
     <key>CFBundleTypeRole</key><string>Editor</string>
   </dict></array>
 </dict></plist>
-"#
-        );
-        std::fs::write(app_dir.join("Contents").join("Info.plist"), plist)
-            .map_err(|e| e.to_string())?;
-        let script = format!(
-            "#!/bin/sh\nfor f in \"$@\"; do\n  osascript -e \"tell application \\\"Terminal\\\" to do script \\\"'{exe_str}' --launch '$f'\\\"\"\ndone\n"
-        );
-        let script_path = macos_dir.join("ia-runner");
-        std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
-        let _ = Command::new("chmod").args(["+x"]).arg(&script_path).status();
+"#;
+            std::fs::write(app_dir.join("Contents").join("Info.plist"), plist)
+                .map_err(|e| e.to_string())?;
+            let script = format!(
+                "#!/bin/sh\nfor f in \"$@\"; do\n  osascript -e 'on run argv' -e 'tell application \"Terminal\" to do script (item 1 of argv)' -e 'end run' -- \"'{exe_str}' --launch '$f'\"\ndone\n"
+            );
+            let script_path = macos_dir.join("ia-runner");
+            std::fs::write(&script_path, script).map_err(|e| e.to_string())?;
+            let _ = Command::new("chmod").args(["+x"]).arg(&script_path).status();
+        }
         let _ = Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
             .args(["-f"])
             .arg(&app_dir)

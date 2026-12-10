@@ -49,7 +49,10 @@ jobs:
           cargo run -p ia-cli -- verify examples/shapes_and_fib.ia
           cargo run -p ia-cli -- package examples/shapes_and_fib.ia --format macos-dmg --target aarch64-apple-darwin -o /tmp/shapes.dmg
           cargo run -p ia-cli -- package examples/shapes_and_fib.ia --format linux-deb -o /tmp/shapes.deb
+          dpkg-deb --info /tmp/shapes.deb
+          rm -rf /tmp/ia_ci_deb && dpkg-deb -R /tmp/shapes.deb /tmp/ia_ci_deb && dpkg-deb --build /tmp/ia_ci_deb /tmp/shapes_check.deb
           cargo run -p ia-cli -- package examples/shapes_and_fib.ia --format linux-app-image -o /tmp/shapes.AppImage
+          chmod +x /tmp/shapes.AppImage && /tmp/shapes.AppImage
           cargo run -p ia-cli -- package examples/shapes_and_fib.ia --format linux-tar -o /tmp/shapes.tar.gz
           cargo run -p ia-cli -- package examples/shapes_and_fib.ia --format windows-zip -o /tmp/shapes.zip
           ls -lh /tmp/shapes.dmg /tmp/shapes.deb /tmp/shapes.AppImage /tmp/shapes.tar.gz /tmp/shapes.zip

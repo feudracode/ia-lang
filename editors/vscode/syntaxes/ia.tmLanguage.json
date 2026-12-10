@@ -20,6 +20,10 @@
     "comments": {
       "patterns": [
         {
+          "name": "comment.line.shebang.ia",
+          "match": "\\A#!.*$"
+        },
+        {
           "name": "comment.line.double-slash.ia",
           "match": "//.*$"
         },

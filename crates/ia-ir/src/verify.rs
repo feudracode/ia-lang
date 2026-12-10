@@ -7,7 +7,7 @@
 
 use ia_ast::*;
 use ia_typeck::{CheckedProgram, Ty};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProofStatus {
@@ -35,6 +35,10 @@ pub struct ProofObligation {
     pub status: ProofStatus,
     pub counterexample: Option<BTreeMap<String, i64>>,
     pub smt2: String,
+    /// Exact QF_LIA SMT-LIB2 scripts for unresolved (`Unknown`) paths, safe to pass to Z3.
+    pub z3_queries: Vec<String>,
+    /// True iff `z3_queries` covers EVERY unresolved path soundly (so all `unsat` => `Proved`).
+    pub z3_complete: bool,
     pub note: Option<String>,
 }
 
@@ -758,7 +762,13 @@ fn eval_sym(expr: &Expr, env: &mut SymEnv) -> SymVal {
                                 non_zero: lo > 0,
                             },
                         );
-                        env.smt_asserts.push(format!("(>= {fresh} 0)"));
+                        if let SymVal::Affine(af_v) = v {
+                            let vs = af_v.to_smt2();
+                            env.smt_asserts
+                                .push(format!("(= {fresh} (ite (>= {vs} 0) {vs} (- {vs})))"));
+                        } else {
+                            env.smt_asserts.push(format!("(>= {fresh} 0)"));
+                        }
                         return SymVal::Affine(Affine::var(&fresh));
                     }
                     "min" if args.len() == 2 => {
@@ -774,6 +784,12 @@ fn eval_sym(expr: &Expr, env: &mut SymEnv) -> SymVal {
                                 non_zero: ia.lo.min(ib.lo) > 0 || ia.hi.min(ib.hi) < 0,
                             },
                         );
+                        if let (SymVal::Affine(af_a), SymVal::Affine(af_b)) = (&a, &b) {
+                            let sa = af_a.to_smt2();
+                            let sb = af_b.to_smt2();
+                            env.smt_asserts
+                                .push(format!("(= {fresh} (ite (<= {sa} {sb}) {sa} {sb}))"));
+                        }
                         if let SymVal::Affine(af_a) = a
                             && let Some((va, 1, 0)) = af_a.as_single_var()
                         {
@@ -799,6 +815,12 @@ fn eval_sym(expr: &Expr, env: &mut SymEnv) -> SymVal {
                                 non_zero: ia.lo.max(ib.lo) > 0 || ia.hi.max(ib.hi) < 0,
                             },
                         );
+                        if let (SymVal::Affine(af_a), SymVal::Affine(af_b)) = (&a, &b) {
+                            let sa = af_a.to_smt2();
+                            let sb = af_b.to_smt2();
+                            env.smt_asserts
+                                .push(format!("(= {fresh} (ite (>= {sa} {sb}) {sa} {sb}))"));
+                        }
                         if let SymVal::Affine(af_a) = a
                             && let Some((va, 1, 0)) = af_a.as_single_var()
                         {
@@ -865,7 +887,10 @@ fn eval_concrete_bool(expr: &Expr, env: &SymEnv, model: &BTreeMap<String, i64>) 
     }
 }
 
-fn cond_to_smt2(expr: &Expr, env: &SymEnv, negated: bool) -> String {
+/// Faithfully translate a boolean condition into QF_LIA SMT-LIB2.
+/// Returns `None` if ANY sub-expression is non-affine or unsupported so we never
+/// hand Z3 an unsound dummy `(assert true)` or `(assert (not true))`.
+fn cond_to_smt2(expr: &Expr, env: &SymEnv, negated: bool) -> Option<String> {
     let raw = match &expr.kind {
         ExprKind::BoolLit(b) => if *b { "true".into() } else { "false".into() },
         ExprKind::Unary {
@@ -875,21 +900,24 @@ fn cond_to_smt2(expr: &Expr, env: &SymEnv, negated: bool) -> String {
         ExprKind::Binary { op, left, right } => match op {
             BinOp::And => format!(
                 "(and {} {})",
-                cond_to_smt2(left, env, false),
-                cond_to_smt2(right, env, false)
+                cond_to_smt2(left, env, false)?,
+                cond_to_smt2(right, env, false)?
             ),
             BinOp::Or => format!(
                 "(or {} {})",
-                cond_to_smt2(left, env, false),
-                cond_to_smt2(right, env, false)
+                cond_to_smt2(left, env, false)?,
+                cond_to_smt2(right, env, false)?
             ),
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let mut e = env.clone();
                 let (SymVal::Affine(la), SymVal::Affine(ra)) =
                     (eval_sym(left, &mut e), eval_sym(right, &mut e))
                 else {
-                    return "true".into();
+                    return None;
                 };
+                if e.imprecise && !env.imprecise {
+                    return None;
+                }
                 let ls = la.to_smt2();
                 let rs = ra.to_smt2();
                 match op {
@@ -899,17 +927,17 @@ fn cond_to_smt2(expr: &Expr, env: &SymEnv, negated: bool) -> String {
                     BinOp::Le => format!("(<= {ls} {rs})"),
                     BinOp::Gt => format!("(> {ls} {rs})"),
                     BinOp::Ge => format!("(>= {ls} {rs})"),
-                    _ => "true".into(),
+                    _ => return None,
                 }
             }
-            _ => "true".into(),
+            _ => return None,
         },
-        _ => "true".into(),
+        _ => return None,
     };
     if negated {
-        format!("(not {raw})")
+        Some(format!("(not {raw})"))
     } else {
-        raw
+        Some(raw)
     }
 }
 
@@ -1049,12 +1077,18 @@ fn assume_cond(env: &SymEnv, expr: &Expr, negated: bool) -> Vec<SymEnv> {
 }
 
 /// Check if condition `cond` holds on `env` (i.e. `!cond` is UNSAT on `env`).
+/// Returns `(status, counterexample, optional_faithful_smt2)`.
 fn check_obligation_on_env(
     env: &SymEnv,
     cond: &Expr,
 ) -> (ProofStatus, Option<BTreeMap<String, i64>>, String) {
-    let neg_smt = cond_to_smt2(cond, env, true);
-    let smt2 = env.build_smt2_script(&neg_smt);
+    let smt2 = if !env.imprecise
+        && let Some(neg_smt) = cond_to_smt2(cond, env, true)
+    {
+        env.build_smt2_script(&neg_smt)
+    } else {
+        String::new()
+    };
     let violated_states = assume_cond(env, cond, true);
     if violated_states.is_empty() {
         return (ProofStatus::Proved, None, smt2);
@@ -1077,7 +1111,11 @@ fn check_affine_obligation(
     neg_smt: &str,
     concrete_violated: impl Fn(&BTreeMap<String, i64>) -> bool,
 ) -> (ProofStatus, Option<BTreeMap<String, i64>>, String) {
-    let smt2 = env.build_smt2_script(neg_smt);
+    let smt2 = if !env.imprecise {
+        env.build_smt2_script(neg_smt)
+    } else {
+        String::new()
+    };
     let mut neg = env.clone();
     check_fn(&mut neg);
     if neg.unsat {
@@ -1090,6 +1128,128 @@ fn check_affine_obligation(
         return (ProofStatus::Refuted, Some(model), smt2);
     }
     (ProofStatus::Unknown, None, smt2)
+}
+
+fn collect_assigned_vars_in_block(block: &Block, out: &mut HashSet<String>) {
+    for stmt in &block.stmts {
+        collect_assigned_vars_in_stmt(stmt, out);
+    }
+    if let Some(tail) = &block.tail_expr {
+        collect_assigned_vars_in_expr(tail, out);
+    }
+}
+
+fn collect_assigned_vars_in_stmt(stmt: &Stmt, out: &mut HashSet<String>) {
+    match &stmt.kind {
+        StmtKind::Assign { target, value } => {
+            if let ExprKind::Ident(n) = &target.kind {
+                out.insert(n.clone());
+            }
+            collect_assigned_vars_in_expr(value, out);
+        }
+        StmtKind::Let { value, .. }
+        | StmtKind::LetTuple { value, .. }
+        | StmtKind::Expr(value)
+        | StmtKind::Assert { cond: value, .. } => collect_assigned_vars_in_expr(value, out),
+        StmtKind::Return(Some(v)) => collect_assigned_vars_in_expr(v, out),
+        StmtKind::While { cond, body } => {
+            collect_assigned_vars_in_expr(cond, out);
+            collect_assigned_vars_in_block(body, out);
+        }
+        StmtKind::WhileLet { value, body, .. } => {
+            collect_assigned_vars_in_expr(value, out);
+            collect_assigned_vars_in_block(body, out);
+        }
+        StmtKind::For { iter, body, .. } => {
+            collect_assigned_vars_in_expr(iter, out);
+            collect_assigned_vars_in_block(body, out);
+        }
+        _ => {}
+    }
+}
+
+fn block_contains_return(block: &Block) -> bool {
+    for stmt in &block.stmts {
+        let has = match &stmt.kind {
+            StmtKind::Return(_) => true,
+            StmtKind::While { body, .. }
+            | StmtKind::WhileLet { body, .. }
+            | StmtKind::For { body, .. } => block_contains_return(body),
+            StmtKind::Expr(e)
+            | StmtKind::Let { value: e, .. }
+            | StmtKind::Assign { value: e, .. } => expr_contains_return(e),
+            _ => false,
+        };
+        if has {
+            return true;
+        }
+    }
+    block
+        .tail_expr
+        .as_deref()
+        .is_some_and(expr_contains_return)
+}
+
+fn expr_contains_return(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Block(b) => block_contains_return(b),
+        ExprKind::If {
+            then_branch,
+            else_branch,
+            ..
+        }
+        | ExprKind::IfLet {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            block_contains_return(then_branch)
+                || else_branch
+                    .as_deref()
+                    .is_some_and(expr_contains_return)
+        }
+        ExprKind::Match { arms, .. } => arms.iter().any(|a| expr_contains_return(&a.body)),
+        _ => false,
+    }
+}
+
+fn collect_assigned_vars_in_expr(expr: &Expr, out: &mut HashSet<String>) {
+    match &expr.kind {
+        ExprKind::Block(b) => collect_assigned_vars_in_block(b, out),
+        ExprKind::If {
+            cond,
+            then_branch,
+            else_branch,
+        } => {
+            collect_assigned_vars_in_expr(cond, out);
+            collect_assigned_vars_in_block(then_branch, out);
+            if let Some(el) = else_branch {
+                collect_assigned_vars_in_expr(el, out);
+            }
+        }
+        ExprKind::IfLet {
+            value: inner,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            collect_assigned_vars_in_expr(inner, out);
+            collect_assigned_vars_in_block(then_branch, out);
+            if let Some(el) = else_branch {
+                collect_assigned_vars_in_expr(el, out);
+            }
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            collect_assigned_vars_in_expr(scrutinee, out);
+            for arm in arms {
+                if let Some(g) = &arm.guard {
+                    collect_assigned_vars_in_expr(g, out);
+                }
+                collect_assigned_vars_in_expr(&arm.body, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn merge_status(a: ProofStatus, b: ProofStatus) -> ProofStatus {
@@ -1106,6 +1266,7 @@ struct FnVerifier<'a> {
     obligations: Vec<ProofObligation>,
     returns: Vec<(SymEnv, Option<SymVal>)>,
     max_paths: usize,
+    paths_truncated: bool,
 }
 
 impl<'a> FnVerifier<'a> {
@@ -1144,12 +1305,18 @@ impl<'a> FnVerifier<'a> {
                         }
                         SymVal::Unknown(iv) => {
                             if iv.lo > 0 || iv.hi < 0 || iv.non_zero {
-                                (ProofStatus::Proved, None, env.build_smt2_script("false"))
+                                (ProofStatus::Proved, None, String::new())
                             } else {
-                                (ProofStatus::Unknown, None, env.build_smt2_script("true"))
+                                (ProofStatus::Unknown, None, String::new())
                             }
                         }
                     };
+                    let z3_queries = if status == ProofStatus::Unknown && !smt2.is_empty() {
+                        vec![smt2.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    let z3_complete = !z3_queries.is_empty();
                     self.obligations.push(ProofObligation {
                         function: self.fn_name.clone(),
                         kind: "div_by_zero".into(),
@@ -1158,6 +1325,8 @@ impl<'a> FnVerifier<'a> {
                         status,
                         counterexample: cex,
                         smt2,
+                        z3_queries,
+                        z3_complete,
                         note: None,
                     });
                 }
@@ -1174,18 +1343,28 @@ impl<'a> FnVerifier<'a> {
                         SymVal::Affine(af) => {
                             let af1 = af.clone();
                             let af2 = af.clone();
+                            let combined_smt = if !env.imprecise {
+                                env.build_smt2_script(&format!(
+                                    "(or (< {} 0) (>= {} {}))",
+                                    af.to_smt2(),
+                                    af.to_smt2(),
+                                    len_i
+                                ))
+                            } else {
+                                String::new()
+                            };
                             // Check `af >= 0`
-                            let (s1, c1, smt1) = check_affine_obligation(
+                            let (s1, c1, _) = check_affine_obligation(
                                 env,
                                 |neg| neg.assume_le_zero(&af.add(&Affine::constant(1))),
                                 &format!("(< {} 0)", af.to_smt2()),
                                 |m| af1.eval(m) < 0,
                             );
                             if s1 == ProofStatus::Refuted {
-                                (s1, c1, smt1)
+                                (s1, c1, combined_smt)
                             } else {
                                 // Check `af < arr_len`
-                                let (s2, c2, smt2) = check_affine_obligation(
+                                let (s2, c2, _) = check_affine_obligation(
                                     env,
                                     |neg| {
                                         neg.assume_le_zero(
@@ -1195,17 +1374,23 @@ impl<'a> FnVerifier<'a> {
                                     &format!("(>= {} {})", af.to_smt2(), len_i),
                                     |m| af2.eval(m) >= len_i,
                                 );
-                                (merge_status(s1, s2), c2.or(c1), smt2)
+                                (merge_status(s1, s2), c2.or(c1), combined_smt)
                             }
                         }
                         SymVal::Unknown(rng) => {
                             if rng.lo >= 0 && rng.hi < len_i {
-                                (ProofStatus::Proved, None, env.build_smt2_script("false"))
+                                (ProofStatus::Proved, None, String::new())
                             } else {
-                                (ProofStatus::Unknown, None, env.build_smt2_script("true"))
+                                (ProofStatus::Unknown, None, String::new())
                             }
                         }
                     };
+                    let z3_queries = if status == ProofStatus::Unknown && !smt2.is_empty() {
+                        vec![smt2.clone()]
+                    } else {
+                        Vec::new()
+                    };
+                    let z3_complete = !z3_queries.is_empty();
                     self.obligations.push(ProofObligation {
                         function: self.fn_name.clone(),
                         kind: "bounds".into(),
@@ -1214,6 +1399,8 @@ impl<'a> FnVerifier<'a> {
                         status,
                         counterexample: cex,
                         smt2,
+                        z3_queries,
+                        z3_complete,
                         note: None,
                     });
                 }
@@ -1243,6 +1430,7 @@ impl<'a> FnVerifier<'a> {
             active = self.exec_stmt(stmt, active);
             if active.len() > self.max_paths {
                 active.truncate(self.max_paths);
+                self.paths_truncated = true;
                 for e in &mut active {
                     e.imprecise = true;
                 }
@@ -1304,9 +1492,47 @@ impl<'a> FnVerifier<'a> {
                     }
                 }
             }
-            StmtKind::While { .. } | StmtKind::WhileLet { .. } | StmtKind::For { .. } => {
-                // Soundly widen mutated variables across loops (prevents false PROVED)
+            StmtKind::While { cond, body } => {
+                let mut mutated = HashSet::new();
+                collect_assigned_vars_in_block(body, &mut mutated);
+                if block_contains_return(body) {
+                    self.paths_truncated = true;
+                }
                 for mut e in envs {
+                    self.verify_expr_safety(cond, &mut e);
+                    for v in &mutated {
+                        e.bindings.insert(v.clone(), SymVal::Unknown(Interval::full()));
+                    }
+                    e.imprecise = true;
+                    next_envs.push(e);
+                }
+            }
+            StmtKind::WhileLet { value, body, .. } => {
+                let mut mutated = HashSet::new();
+                collect_assigned_vars_in_block(body, &mut mutated);
+                if block_contains_return(body) {
+                    self.paths_truncated = true;
+                }
+                for mut e in envs {
+                    self.verify_expr_safety(value, &mut e);
+                    for v in &mutated {
+                        e.bindings.insert(v.clone(), SymVal::Unknown(Interval::full()));
+                    }
+                    e.imprecise = true;
+                    next_envs.push(e);
+                }
+            }
+            StmtKind::For { iter, body, .. } => {
+                let mut mutated = HashSet::new();
+                collect_assigned_vars_in_block(body, &mut mutated);
+                if block_contains_return(body) {
+                    self.paths_truncated = true;
+                }
+                for mut e in envs {
+                    self.verify_expr_safety(iter, &mut e);
+                    for v in &mutated {
+                        e.bindings.insert(v.clone(), SymVal::Unknown(Interval::full()));
+                    }
                     e.imprecise = true;
                     next_envs.push(e);
                 }
@@ -1400,6 +1626,7 @@ pub fn verify_program(program: &Program, checked: &CheckedProgram) -> VerifyRepo
             obligations: Vec::new(),
             returns: Vec::new(),
             max_paths: 32,
+            paths_truncated: false,
         };
 
         let tail_paths = verifier.exec_block(&f.body, entry_envs);
@@ -1418,7 +1645,9 @@ pub fn verify_program(program: &Program, checked: &CheckedProgram) -> VerifyRepo
             };
             let mut overall = ProofStatus::Proved;
             let mut found_cex = None;
-            let mut last_smt2 = String::new();
+            let mut repr_smt2 = String::new();
+            let mut z3_queries = Vec::new();
+            let mut all_unknown_have_smt2 = !verifier.paths_truncated;
             for (ret_env, ret_val) in &all_returns {
                 let mut check_env = ret_env.clone();
                 if let Some(bname) = binding {
@@ -1428,12 +1657,37 @@ pub fn verify_program(program: &Program, checked: &CheckedProgram) -> VerifyRepo
                     check_env.bindings.insert(bname.clone(), v);
                 }
                 let (st, cex, smt2) = check_obligation_on_env(&check_env, expr);
-                last_smt2 = smt2;
+                if !smt2.is_empty() && (st == ProofStatus::Unknown || repr_smt2.is_empty()) {
+                    repr_smt2 = smt2.clone();
+                }
+                if st == ProofStatus::Unknown {
+                    if smt2.is_empty() {
+                        all_unknown_have_smt2 = false;
+                    } else {
+                        z3_queries.push(smt2);
+                    }
+                }
                 overall = merge_status(overall, st);
                 if cex.is_some() && found_cex.is_none() {
                     found_cex = cex;
                 }
             }
+            if verifier.paths_truncated && overall == ProofStatus::Proved {
+                overall = ProofStatus::Unknown;
+                all_unknown_have_smt2 = false;
+            }
+            let z3_complete = overall == ProofStatus::Unknown
+                && all_unknown_have_smt2
+                && !z3_queries.is_empty();
+            let note = if overall == ProofStatus::Unknown {
+                if z3_complete {
+                    Some("unresolved by built-in interval/diff prover; try `--z3`".into())
+                } else {
+                    Some("uses non-linear arithmetic, loops, or match/struct expressions outside QF_LIA".into())
+                }
+            } else {
+                None
+            };
             verifier.obligations.push(ProofObligation {
                 function: f.name.clone(),
                 kind: "ensures".into(),
@@ -1441,12 +1695,10 @@ pub fn verify_program(program: &Program, checked: &CheckedProgram) -> VerifyRepo
                 description: format!("postcondition `ensures` at line {}", span.line),
                 status: overall,
                 counterexample: found_cex,
-                smt2: last_smt2,
-                note: if overall == ProofStatus::Unknown {
-                    Some("non-linear or loop-dependent; try `--z3`".into())
-                } else {
-                    None
-                },
+                smt2: repr_smt2,
+                z3_queries,
+                z3_complete,
+                note,
             });
         }
 

@@ -8,12 +8,19 @@ use gimli::{Encoding, Format, LineEncoding, LittleEndian};
 use ia_ir::IrModule;
 use object::write::{Object, Relocation, SectionId, StandardSegment, SymbolId};
 use object::{BinaryFormat, RelocationEncoding, RelocationFlags, RelocationKind, SectionKind};
+use std::collections::HashMap;
+
+#[derive(Clone)]
+enum DwarfRelocTarget {
+    FuncSymbol(usize),
+    Section(gimli::SectionId),
+}
 
 #[derive(Clone)]
 struct DwarfReloc {
     offset: u64,
     size: u8,
-    symbol: usize,
+    target: DwarfRelocTarget,
     addend: i64,
 }
 
@@ -21,13 +28,15 @@ struct DwarfReloc {
 struct DwarfWriter {
     buf: EndianVec<LittleEndian>,
     relocs: Vec<DwarfReloc>,
+    emit_section_relocs: bool,
 }
 
 impl DwarfWriter {
-    fn new() -> Self {
+    fn new(emit_section_relocs: bool) -> Self {
         Self {
             buf: EndianVec::new(LittleEndian),
             relocs: Vec::new(),
+            emit_section_relocs,
         }
     }
 }
@@ -60,11 +69,53 @@ impl Writer for DwarfWriter {
                 self.relocs.push(DwarfReloc {
                     offset,
                     size,
-                    symbol,
+                    target: DwarfRelocTarget::FuncSymbol(symbol),
                     addend,
                 });
                 self.buf.write(&0u64.to_le_bytes()[..sz])
             }
+        }
+    }
+
+    fn write_offset(
+        &mut self,
+        val: usize,
+        section: gimli::SectionId,
+        size: u8,
+    ) -> gimli::write::Result<()> {
+        if self.emit_section_relocs {
+            let offset = self.len() as u64;
+            let sz = usize::from(size).min(8);
+            self.relocs.push(DwarfReloc {
+                offset,
+                size,
+                target: DwarfRelocTarget::Section(section),
+                addend: val as i64,
+            });
+            self.buf.write(&0u64.to_le_bytes()[..sz])
+        } else {
+            self.write_udata(val as u64, size)
+        }
+    }
+
+    fn write_offset_at(
+        &mut self,
+        offset: usize,
+        val: usize,
+        section: gimli::SectionId,
+        size: u8,
+    ) -> gimli::write::Result<()> {
+        if self.emit_section_relocs {
+            let sz = usize::from(size).min(8);
+            self.relocs.push(DwarfReloc {
+                offset: offset as u64,
+                size,
+                target: DwarfRelocTarget::Section(section),
+                addend: val as i64,
+            });
+            self.buf.write_at(offset, &0u64.to_le_bytes()[..sz])
+        } else {
+            self.write_udata_at(offset, val as u64, size)
         }
     }
 }
@@ -166,14 +217,20 @@ pub fn emit_dwarf_sections(
 
     dwarf.unit.line_program = line_program;
 
-    let mut sections = Sections::new(DwarfWriter::new());
+    let format = obj.format();
+    let is_macho = format == BinaryFormat::MachO;
+    let is_coff = format == BinaryFormat::Coff;
+
+    // On ELF and COFF, cross-section DWARF offsets (e.g. `debug_abbrev_offset`, `DW_AT_stmt_list`,
+    // `DW_FORM_strp`) must carry section relocations so linking after another `-g` object does not
+    // mispoint offsets into the first object's DWARF sections. Mach-O keeps DWARF per `.o` file.
+    let mut sections = Sections::new(DwarfWriter::new(!is_macho));
     dwarf
         .write(&mut sections)
         .map_err(|e| format!("DWARF write error: {e:?}"))?;
 
-    let is_macho = obj.format() == BinaryFormat::MachO;
-    let mut section_ids: Vec<(gimli::SectionId, SectionId)> = Vec::new();
-
+    // Pass 1: create every non-empty debug section and append its raw bytes.
+    let mut section_ids: HashMap<gimli::SectionId, SectionId> = HashMap::new();
     sections.for_each(|id, writer| -> Result<(), String> {
         let data = writer.buf.slice();
         if data.is_empty() {
@@ -191,24 +248,61 @@ pub fn emit_dwarf_sections(
         };
         let sec_id = obj.add_section(segment, name.into_bytes(), SectionKind::Debug);
         obj.append_section_data(sec_id, data, 1);
+        section_ids.insert(id, sec_id);
+        Ok(())
+    })?;
+
+    // Pass 2: emit both function-address and cross-section offset relocations.
+    sections.for_each(|id, writer| -> Result<(), String> {
+        let Some(&sec_id) = section_ids.get(&id) else {
+            return Ok(());
+        };
         for reloc in &writer.relocs {
-            if let Some(&(_, sym_id, _, _, _)) = fn_symbols.get(reloc.symbol) {
-                let _ = obj.add_relocation(
-                    sec_id,
-                    Relocation {
-                        offset: reloc.offset,
-                        symbol: sym_id,
-                        addend: reloc.addend,
-                        flags: RelocationFlags::Generic {
-                            kind: RelocationKind::Absolute,
-                            encoding: RelocationEncoding::Generic,
-                            size: reloc.size * 8,
-                        },
-                    },
-                );
+            match reloc.target {
+                DwarfRelocTarget::FuncSymbol(idx) => {
+                    if let Some(&(_, sym_id, _, _, _)) = fn_symbols.get(idx) {
+                        obj.add_relocation(
+                            sec_id,
+                            Relocation {
+                                offset: reloc.offset,
+                                symbol: sym_id,
+                                addend: reloc.addend,
+                                flags: RelocationFlags::Generic {
+                                    kind: RelocationKind::Absolute,
+                                    encoding: RelocationEncoding::Generic,
+                                    size: reloc.size * 8,
+                                },
+                            },
+                        )
+                        .map_err(|e| format!("DWARF symbol relocation error: {e}"))?;
+                    }
+                }
+                DwarfRelocTarget::Section(target_id) => {
+                    if let Some(&target_sec) = section_ids.get(&target_id) {
+                        let target_sym = obj.section_symbol(target_sec);
+                        let kind = if is_coff {
+                            RelocationKind::SectionOffset
+                        } else {
+                            RelocationKind::Absolute
+                        };
+                        obj.add_relocation(
+                            sec_id,
+                            Relocation {
+                                offset: reloc.offset,
+                                symbol: target_sym,
+                                addend: reloc.addend,
+                                flags: RelocationFlags::Generic {
+                                    kind,
+                                    encoding: RelocationEncoding::Generic,
+                                    size: reloc.size * 8,
+                                },
+                            },
+                        )
+                        .map_err(|e| format!("DWARF section relocation error: {e}"))?;
+                    }
+                }
             }
         }
-        section_ids.push((id, sec_id));
         Ok(())
     })?;
 

@@ -1366,12 +1366,13 @@ pub fn compile_object_for_target(
         for func in &ir_module.functions {
             let fid = user_fn_ids[func.id.0 as usize];
             let sym_id = product.function_symbol(fid);
+            let code_size = product.object.symbol(sym_id).size.max(1) as u32;
             fn_symbols.push((
                 func.name.clone(),
                 sym_id,
                 func.source_line as u32,
                 func.source_col as u32,
-                64u32,
+                code_size,
             ));
         }
         debug_dwarf::emit_dwarf_sections(&mut product.object, ir_module, source_file, &fn_symbols)?;

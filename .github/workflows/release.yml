@@ -51,10 +51,13 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p release_artifacts
-          VER="${GITHUB_REF_NAME#v}"
-          if [ -z "$VER" ] || [ "$VER" = "main" ]; then
-            VER="${{ github.event.inputs.tag || '0.4.0' }}"
+          RAW_VER="${GITHUB_REF_NAME}"
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            RAW_VER="${{ github.event.inputs.tag || '0.4.0' }}"
           fi
+          VER="${RAW_VER#v}"
+          VER="${VER#V}"
+          if [ -z "$VER" ]; then VER="0.4.0"; fi
           BIN="target/release/ia"
           cp "$BIN" "release_artifacts/ia-${{ matrix.label }}"
           tar -czf "release_artifacts/ia-${VER}-${{ matrix.label }}.tar.gz" -C target/release ia
@@ -65,7 +68,10 @@ jobs:
             rm -rf "release_artifacts/IA-Demo-${VER}-${{ matrix.label }}.app"
           else
             "$BIN" package examples/shapes_and_fib.ia --format linux-deb --name ia-demo --version "$VER" -o "release_artifacts/ia-demo-${VER}-${{ matrix.label }}.deb"
+            dpkg-deb --info "release_artifacts/ia-demo-${VER}-${{ matrix.label }}.deb"
             "$BIN" package examples/shapes_and_fib.ia --format linux-app-image --name ia-demo --version "$VER" -o "release_artifacts/ia-demo-${VER}-${{ matrix.label }}.AppImage"
+            chmod +x "release_artifacts/ia-demo-${VER}-${{ matrix.label }}.AppImage"
+            "./release_artifacts/ia-demo-${VER}-${{ matrix.label }}.AppImage"
             "$BIN" package examples/shapes_and_fib.ia --format linux-tar --name ia-demo --version "$VER" -o "release_artifacts/ia-demo-${VER}-${{ matrix.label }}.tar.gz"
           fi
           ls -lh release_artifacts
@@ -76,7 +82,9 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path release_artifacts | Out-Null
-          $ver = if ($env:GITHUB_REF_NAME -and $env:GITHUB_REF_NAME.StartsWith("v")) { $env:GITHUB_REF_NAME.Substring(1) } else { "${{ github.event.inputs.tag || '0.4.0' }}" }
+          $rawVer = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag || '0.4.0' }}" } else { $env:GITHUB_REF_NAME }
+          $ver = $rawVer.TrimStart('v', 'V')
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.4.0" }
           $bin = "target\release\ia.exe"
           Copy-Item $bin "release_artifacts\ia-${{ matrix.label }}.exe"
           Compress-Archive -Path $bin, "README.md", "LICENSE" -DestinationPath "release_artifacts\ia-$ver-${{ matrix.label }}.zip" -Force

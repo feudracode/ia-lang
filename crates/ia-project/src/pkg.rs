@@ -22,11 +22,12 @@ pub struct SemVer {
 impl SemVer {
     pub fn parse(raw: &str) -> Option<Self> {
         let s = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-        let (core, pre) = match s.split_once('-') {
+        // Strip SemVer build metadata (`+...`) before splitting prerelease (`-...`)
+        let no_build = s.split('+').next().unwrap_or(s);
+        let (core, pre) = match no_build.split_once('-') {
             Some((c, p)) => (c, Some(p.to_string())),
-            None => (s, None),
+            None => (no_build, None),
         };
-        let core = core.split('+').next().unwrap_or(core);
         let parts: Vec<&str> = core.split('.').collect();
         if parts.is_empty() || parts.len() > 3 {
             return None;
@@ -208,7 +209,10 @@ pub fn fetch_git_dependency(
         .map_err(|e| format!("failed to create `{}`: {e}", deps_dir.display()))?;
     let target_dir = deps_dir.join(name);
 
-    if target_dir.join(".git").exists() {
+    let reuse_existing = target_dir.join(".git").exists()
+        && run_git(&["remote", "get-url", "origin"], Some(&target_dir))
+            .is_ok_and(|existing_url| existing_url.trim() == git_url.trim());
+    if reuse_existing {
         let _ = run_git(&["fetch", "--all", "--tags", "--quiet"], Some(&target_dir));
     } else {
         if target_dir.exists() {
@@ -286,6 +290,7 @@ pub enum DepSpec {
 
 /// Parse all `[dependencies]` entries from `ia.toml` with full Git/SemVer metadata.
 pub fn parse_dependency_specs(manifest_src: &str) -> Result<BTreeMap<String, DepSpec>, String> {
+    let manifest_src = manifest_src.strip_prefix('\u{feff}').unwrap_or(manifest_src);
     let mut specs = BTreeMap::new();
     let mut section = String::new();
     for (idx, raw) in manifest_src.lines().enumerate() {
@@ -462,6 +467,9 @@ mod tests {
         assert!(is_semver_constraint("^1.2.0"));
         assert!(is_semver_constraint(">=1.0.0, <2.0.0"));
         assert!(!is_semver_constraint("main"));
+        let with_meta = SemVer::parse("1.2.3-alpha.1+build.42").unwrap();
+        assert_eq!(with_meta.pre.as_deref(), Some("alpha.1"));
+        assert_eq!(with_meta.to_string(), "1.2.3-alpha.1");
     }
 
     #[test]

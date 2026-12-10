@@ -34,6 +34,7 @@ pub struct LoadedProject {
 
 /// Parse a minimal `ia.toml` project manifest (`[package]` and `[dependencies]`).
 pub fn parse_manifest(text: &str, root_dir: &Path) -> Result<IaManifest, String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut name = root_dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -1430,6 +1431,12 @@ pub fn add_dependency_with_version(
 
     if dep_path.is_none() && git_url.is_none() {
         return Err("expected either `--path <dir>` or `--git <url>`".to_string());
+    }
+    if dep_path.is_some() && git_url.is_some() {
+        return Err("cannot specify both `--path` and `--git` for the same dependency".to_string());
+    }
+    if dep_path.is_some() && (rev.is_some() || version_req.is_some()) {
+        return Err("`--rev` and `--version` can only be used with `--git`".to_string());
     }
 
     let (toml_rhs, lock_source, lock_commit, checksum_path): (
