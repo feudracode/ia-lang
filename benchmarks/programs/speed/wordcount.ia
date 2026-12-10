@@ -1,0 +1,17 @@
+fn run(n: i64) -> i64 [pure] {
+    let m: Map<i64, i64> = map_new()
+    for i in 0..n {
+        let k = (i * 7919) % 1000
+        m.set(k, m.get(k).unwrap_or(0) + 1)
+    }
+    let mut acc = 0
+    for k in 0..1000 {
+        let c = m.get(k).unwrap_or(0)
+        acc = (acc + c * c + k) % 1000000007
+    }
+    acc
+}
+
+pub fn main() [io] {
+    println(run(1000000))
+}
