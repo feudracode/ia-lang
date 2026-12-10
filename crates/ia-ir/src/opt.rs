@@ -869,7 +869,10 @@ fn expr_key(e: &IrExpr) -> Option<String> {
     }
 }
 
-fn extract_bounds_cond(cond: &IrExpr) -> Option<(LocalId, Option<LocalId>, Option<LocalId>, Option<i64>)> {
+/// (index, bound local, list local, const bound)
+type BoundsCond = (LocalId, Option<LocalId>, Option<LocalId>, Option<i64>);
+
+fn extract_bounds_cond(cond: &IrExpr) -> Option<BoundsCond> {
     // Matches `(idx >= 0) & (idx < bound_local)` or `(idx >= 0) & (idx < LoadI64(0, list_local))` or `(idx >= 0) & (idx < const)`
     if let IrExpr::BinOp {
         op: IrBinOp::BitAnd,
@@ -1214,11 +1217,7 @@ fn is_only_incremented_by_one(stmts: &[IrStmt], target: LocalId) -> bool {
                     return false;
                 }
             }
-            IrStmt::Loop(b) => {
-                if !is_only_incremented_by_one(b, target) {
-                    return false;
-                }
-            }
+            IrStmt::Loop(b) if !is_only_incremented_by_one(b, target) => return false,
             _ => {}
         }
     }
@@ -1239,11 +1238,7 @@ fn body_mutates_list_len(stmts: &[IrStmt]) -> bool {
                     return true;
                 }
             }
-            IrStmt::Loop(b) => {
-                if body_mutates_list_len(b) {
-                    return true;
-                }
-            }
+            IrStmt::Loop(b) if body_mutates_list_len(b) => return true,
             _ => {}
         }
     }

@@ -77,13 +77,16 @@ pub fn build_package(ir: &IrModule, opts: &PackageOptions) -> Result<PackageArti
     }
 }
 
+/// (binary bytes, cross-compiled object when not linkable here, note for the user)
+type TargetPayload = (Vec<u8>, Option<Vec<u8>>, Option<String>);
+
 fn compile_target_payload(
     ir: &IrModule,
     opts: &PackageOptions,
     default_triple: &str,
     native_os_matches: bool,
     bin_name: &str,
-) -> Result<(Vec<u8>, Option<Vec<u8>>, Option<String>), String> {
+) -> Result<TargetPayload, String> {
     let triple = opts
         .target_triple
         .as_deref()
@@ -766,7 +769,7 @@ pub fn build_iso9660_image(volume_name: &str, files: &[(String, Vec<u8>)]) -> Ve
     let mut cur_lba: u32 = 19;
     let mut file_extents: Vec<(u32, u32, String, &[u8])> = Vec::new();
     for (fname, data) in files {
-        let sectors = ((data.len() + SEC - 1) / SEC).max(1) as u32;
+        let sectors = data.len().div_ceil(SEC).max(1) as u32;
         let iso_name = format!("{};1", fname.to_ascii_uppercase());
         file_extents.push((cur_lba, data.len() as u32, iso_name, data.as_slice()));
         cur_lba += sectors;
