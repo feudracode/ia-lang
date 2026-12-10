@@ -141,10 +141,31 @@ struct JitTask {
     handle: Option<JoinHandle<()>>,
 }
 
+/// Hasher for 8-byte-aligned heap addresses: one multiply instead of SipHash.
+#[derive(Default)]
+struct PtrHasher(u64);
+
+impl std::hash::Hasher for PtrHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0 << 8 | u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+    fn write_i64(&mut self, v: i64) {
+        self.0 = ((v as u64) >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+type PtrMap = HashMap<i64, usize, std::hash::BuildHasherDefault<PtrHasher>>;
+
 struct JitState {
     stdout: String,
     trap: Option<String>,
-    allocations: HashMap<i64, Box<[u8]>>,
+    /// Live heap blocks (address -> byte size). Also lets `free` ignore static/foreign pointers.
+    allocations: PtrMap,
     storage: HashMap<String, String>,
     live_allocs: i64,
     live_bytes: i64,
@@ -153,12 +174,29 @@ struct JitState {
     next_handle: i64,
 }
 
+impl Drop for JitState {
+    fn drop(&mut self) {
+        self.free_all();
+    }
+}
+
+fn heap_layout(bytes: usize) -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(bytes, 8).expect("heap block layout")
+}
+
 impl JitState {
+    fn free_all(&mut self) {
+        for (ptr, bytes) in self.allocations.drain() {
+            // SAFETY: every entry was produced by `alloc_zeroed` with this exact layout.
+            unsafe { std::alloc::dealloc(ptr as *mut u8, heap_layout(bytes)) };
+        }
+    }
+
     fn new() -> Self {
         Self {
             stdout: String::new(),
             trap: None,
-            allocations: HashMap::new(),
+            allocations: PtrMap::default(),
             storage: HashMap::new(),
             live_allocs: 0,
             live_bytes: 0,
@@ -190,6 +228,15 @@ impl SharedJitCtx {
 thread_local! {
     static JIT_CTX: RefCell<Option<Arc<SharedJitCtx>>> = const { RefCell::new(None) };
     static TRACE_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Lock the current thread's JIT state without cloning its `Arc` (hot path for alloc/free).
+fn with_state<R>(f: impl FnOnce(&mut JitState) -> R) -> R {
+    JIT_CTX.with(|c| {
+        let mut opt = c.borrow_mut();
+        let ctx = opt.get_or_insert_with(|| SharedJitCtx::new(Vec::new()));
+        f(&mut ctx.inner.lock().unwrap())
+    })
 }
 
 fn current_ctx() -> Arc<SharedJitCtx> {
@@ -272,13 +319,17 @@ extern "C" fn rt_print_newline() {
 
 extern "C" fn rt_alloc(size: i64) -> i64 {
     let bytes = ((size.max(8) as usize) + 7) & !7;
-    let mut buf = vec![0u8; bytes].into_boxed_slice();
-    let ptr = buf.as_mut_ptr() as i64;
-    let ctx = current_ctx();
-    let mut st = ctx.inner.lock().unwrap();
-    st.live_allocs += 1;
-    st.live_bytes += bytes as i64;
-    st.allocations.insert(ptr, buf);
+    // SAFETY: non-zero size, valid power-of-two alignment.
+    let raw = unsafe { std::alloc::alloc_zeroed(heap_layout(bytes)) };
+    if raw.is_null() {
+        std::alloc::handle_alloc_error(heap_layout(bytes));
+    }
+    let ptr = raw as i64;
+    with_state(|st| {
+        st.live_allocs += 1;
+        st.live_bytes += bytes as i64;
+        st.allocations.insert(ptr, bytes);
+    });
     ptr
 }
 
@@ -286,11 +337,14 @@ extern "C" fn rt_free(ptr: i64) {
     if ptr == 0 {
         return;
     }
-    let ctx = current_ctx();
-    let mut st = ctx.inner.lock().unwrap();
-    if let Some(buf) = st.allocations.remove(&ptr) {
+    if let Some(bytes) = with_state(|st| {
+        let bytes = st.allocations.remove(&ptr)?;
         st.live_allocs -= 1;
-        st.live_bytes -= buf.len() as i64;
+        st.live_bytes -= bytes as i64;
+        Some(bytes)
+    }) {
+        // SAFETY: `ptr` was live in the registry, so it came from `rt_alloc` with this layout.
+        unsafe { std::alloc::dealloc(ptr as *mut u8, heap_layout(bytes)) };
     }
 }
 
@@ -298,8 +352,7 @@ extern "C" fn rt_is_live(ptr: i64) -> i64 {
     if ptr == 0 {
         return 0;
     }
-    let ctx = current_ctx();
-    i64::from(ctx.inner.lock().unwrap().allocations.contains_key(&ptr))
+    with_state(|st| i64::from(st.allocations.contains_key(&ptr)))
 }
 
 extern "C" fn rt_live_allocs() -> i64 {
@@ -1159,7 +1212,7 @@ fn finish_jit_run(shared: &Arc<SharedJitCtx>) -> NativeRunResult {
         stdout: std::mem::take(&mut st.stdout),
         trap: st.trap.take(),
     };
-    st.allocations.clear();
+    st.free_all();
     st.channels.clear();
     st.tasks.clear();
     st.live_allocs = 0;
