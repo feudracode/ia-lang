@@ -413,6 +413,9 @@ enum DropAction {
 
 struct Lowerer<'a> {
     checked: &'a CheckedProgram,
+    /// Per plain user fn: which params are only read (never stored, returned or reassigned),
+    /// so a caller may free a fresh temporary it passes there once the call returns.
+    borrowed_params: HashMap<String, Vec<bool>>,
     strings: Vec<String>,
     string_map: HashMap<String, StrId>,
     fn_ids: HashMap<String, FnId>,
@@ -447,6 +450,7 @@ impl<'a> Lowerer<'a> {
     fn new(checked: &'a CheckedProgram) -> Self {
         Self {
             checked,
+            borrowed_params: HashMap::new(),
             strings: Vec::new(),
             string_map: HashMap::new(),
             fn_ids: HashMap::new(),
@@ -514,6 +518,26 @@ impl<'a> Lowerer<'a> {
     }
 
     fn lower_program(&mut self, program: &Program) {
+        let checked = self.checked;
+        for item in &program.items {
+            // Async fns keep their params in a heap frame past the call: never borrowed.
+            if let Item::Fn(f) = item
+                && f.type_params.is_empty()
+                && !f.is_async
+            {
+                let cx = EscCx {
+                    fn_types: checked.fn_expr_types.get(&f.name),
+                    global_types: &checked.expr_types,
+                };
+                let borrowed = f
+                    .params
+                    .iter()
+                    .map(|p| !local_escapes_block(&cx, &p.name, &f.body))
+                    .collect();
+                self.borrowed_params.insert(f.name.clone(), borrowed);
+            }
+        }
+
         // 0. Collect extern "C" functions
         for item in &program.items {
             if let Item::ExternFn(ef) = item {
@@ -3325,13 +3349,43 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         }
                         _ => {
                             if let Some(&fid) = self.lowerer.fn_ids.get(fn_name) {
-                                let lowered_args: Vec<IrExpr> =
-                                    args.iter().map(|a| self.lower_expr(a, out)).collect();
-                                return IrExpr::Call {
+                                let borrowed = self.lowerer.borrowed_params.get(fn_name).cloned();
+                                let mut temps = Vec::new();
+                                let mut lowered_args = Vec::with_capacity(args.len());
+                                for (i, a) in args.iter().enumerate() {
+                                    let v = self.lower_expr(a, out);
+                                    let owned_tmp = borrowed.as_ref().is_some_and(|b| b.get(i) == Some(&true))
+                                        && self.expr_ty(a) == Ty::Str
+                                        && self.is_fresh_str_init(a);
+                                    if owned_tmp {
+                                        let l = self.alloc_local("__arg_tmp", IrType::I64);
+                                        out.push(IrStmt::SetLocal { local: l, value: v });
+                                        temps.push(l);
+                                        lowered_args.push(IrExpr::LocalGet(l));
+                                    } else {
+                                        lowered_args.push(v);
+                                    }
+                                }
+                                let call = IrExpr::Call {
                                     fn_id: fid,
                                     args: lowered_args,
                                     ret_ty: IrType::from_ty(&ty),
                                 };
+                                if temps.is_empty() {
+                                    return call;
+                                }
+                                let res = if ty == Ty::Unit {
+                                    out.push(IrStmt::Expr(call));
+                                    IrExpr::ConstI64(0)
+                                } else {
+                                    let r = self.alloc_local("__call_res", IrType::slot_type(&ty));
+                                    out.push(IrStmt::SetLocal { local: r, value: call });
+                                    IrExpr::LocalGet(r)
+                                };
+                                for l in temps {
+                                    emit_free(IrExpr::LocalGet(l), out);
+                                }
+                                return res;
                             }
                             return IrExpr::ConstI64(0);
                         }

@@ -2073,3 +2073,34 @@ pub fn main() [io] {
     assert!(out.trap.is_none(), "{out:?}");
     assert_eq!(out.stdout, "0\np2\nq2|k5\n");
 }
+
+#[test]
+fn parity_v4_fresh_string_args_freed_after_borrowing_calls() {
+    let out = eval_parity(
+        r#"
+fn shout(s: str) [io] { println(s + "!") }
+fn size(s: str) -> i64 { s.len() }
+fn id(s: str) -> str { s }
+fn store(xs: List<str>, s: str) { list_push(xs, s) }
+pub fn main() [io] {
+    let base = heap_live_allocs()
+    let mut total = 0
+    for i in 0..10 {
+        shout(f"hi {i}")
+        total = total + size(f"n{i}")
+    }
+    let leaked = heap_live_allocs() - base
+    println(f"{total} leaked={leaked}")
+    let xs: List<str> = []
+    let kept = id(f"kept{1}")
+    store(xs, f"stored{2}")
+    let s0 = list_get(xs, 0).unwrap_or("?")
+    println(f"{kept}|{s0}")
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert!(out.stdout.ends_with("20 leaked=0
+kept1|stored2
+"), "{out:?}");
+}
