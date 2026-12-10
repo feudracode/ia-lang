@@ -2210,3 +2210,56 @@ fn closure_bare_return_with_inferred_value_type_is_rejected() {
     );
     assert_eq!(out.stdout, "30\n");
 }
+
+#[test]
+fn parity_unit_tail_calls_are_executed() {
+    let out = eval_parity(
+        r#"
+struct P { x: i64 }
+fn keep(p: P, xs: List<P>) { xs.push(p) }
+fn pass(p: P, xs: List<P>) { keep(p, xs) }
+fn twice(xs: List<P>) { if xs.len() < 9 { pass(P { x: 1 }, xs) } else { pass(P { x: 2 }, xs) } }
+fn by_match(o: Option<i64>, xs: List<P>) { match o { some(v) => pass(P { x: v }, xs), none => keep(P { x: 0 }, xs) } }
+pub fn main() [io] {
+    let xs: List<P> = []
+    pass(P { x: 5 }, xs)
+    twice(xs)
+    by_match(some(7), xs)
+    by_match(none, xs)
+    let f = |q: P| keep(q, xs)
+    f(P { x: 9 })
+    for i in 0..2 { pass(P { x: i }, xs) }
+    println(xs.len())
+}
+
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert_eq!(out.stdout, "7
+");
+}
+
+#[test]
+fn parity_structs_passed_to_read_only_params_are_freed() {
+    let out = eval_parity(
+        r#"
+struct P { x: i64, y: i64 }
+fn step(p: P, i: i64) -> P [pure] { P { x: p.y + i, y: (p.x * 3 + 1) % 1000003 } }
+fn peek(p: P) -> i64 { p.x }
+fn fwd(p: P) -> i64 { peek(p) }
+pub fn main() [io] {
+    let base = heap_live_allocs()
+    let mut acc = 0
+    for i in 0..200 {
+        let p = P { x: i, y: i * 2 }
+        let q = step(p, i)
+        acc = acc + q.x + fwd(q)
+    }
+    let leaked = heap_live_allocs() - base
+    println(f"{acc} leaked={leaked} ")
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert!(out.stdout.contains(" leaked=0 "), "{out:?}");
+}

@@ -392,7 +392,10 @@ pub fn lower(program: &Program, checked: &CheckedProgram) -> IrModule {
         has_mvu: lowerer.has_mvu,
         opt_stats: opt::OptStats::default(),
     };
-    opt::optimize(&mut module);
+    // `IA_NO_OPT=1` skips the optimizer: bisect miscompiles against the unoptimized IR.
+    if std::env::var_os("IA_NO_OPT").is_none() {
+        opt::optimize(&mut module);
+    }
     module
 }
 
@@ -541,6 +544,8 @@ impl<'a> Lowerer<'a> {
                 segs >= 2 || first_owned
             }
             ExprKind::Binary { op: BinOp::Add, .. } => true,
+            // Callers only ask in a struct-typed context: a literal is a fresh flat block.
+            ExprKind::StructLit { .. } => true,
             ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::Ident(n) => {
                     self.fresh_ret_fns.contains(n)
@@ -558,6 +563,7 @@ impl<'a> Lowerer<'a> {
         let cx = EscCx {
             fn_types: self.checked.fn_expr_types.get(&f.name),
             global_types: &self.checked.expr_types,
+            borrowed: Some(&self.borrowed_params),
         };
         let Some(tail) = f.body.tail_expr.as_deref() else {
             return false;
@@ -575,23 +581,33 @@ impl<'a> Lowerer<'a> {
 
     fn lower_program(&mut self, program: &Program) {
         let checked = self.checked;
-        for item in &program.items {
-            // Async fns keep their params in a heap frame past the call: never borrowed.
-            if let Item::Fn(f) = item
-                && f.type_params.is_empty()
-                && !f.is_async
-            {
-                let cx = EscCx {
-                    fn_types: checked.fn_expr_types.get(&f.name),
-                    global_types: &checked.expr_types,
-                };
-                let borrowed = f
-                    .params
-                    .iter()
-                    .map(|p| !local_escapes_block(&cx, &p.name, &f.body))
-                    .collect();
-                self.borrowed_params.insert(f.name.clone(), borrowed);
+        // Fixpoint: a param passed only to read-only params of other fns is read-only too.
+        // Each round only uses flags proven by the previous one, so recursion stays escaping.
+        loop {
+            let mut next: HashMap<String, Vec<bool>> = HashMap::new();
+            for item in &program.items {
+                // Async fns keep their params in a heap frame past the call: never borrowed.
+                if let Item::Fn(f) = item
+                    && f.type_params.is_empty()
+                    && !f.is_async
+                {
+                    let cx = EscCx {
+                        fn_types: checked.fn_expr_types.get(&f.name),
+                        global_types: &checked.expr_types,
+                        borrowed: Some(&self.borrowed_params),
+                    };
+                    let borrowed = f
+                        .params
+                        .iter()
+                        .map(|p| !local_escapes_block(&cx, &p.name, &f.body))
+                        .collect();
+                    next.insert(f.name.clone(), borrowed);
+                }
             }
+            if next == self.borrowed_params {
+                break;
+            }
+            self.borrowed_params = next;
         }
         // Fixpoint: `fn a() -> str { b() }` is fresh once `b` is.
         let mut changed = true;
@@ -602,7 +618,11 @@ impl<'a> Lowerer<'a> {
                     && f.type_params.is_empty()
                     && !f.is_async
                     && !self.fresh_ret_fns.contains(&f.name)
-                    && checked.functions.get(&f.name).is_some_and(|sig| sig.ret == Ty::Str)
+                    && checked.functions.get(&f.name).is_some_and(|sig| match &sig.ret {
+                        Ty::Str => true,
+                        Ty::Struct(s) => !checked.drop_types.contains(s),
+                        _ => false,
+                    })
                     // shortcut: Debug-text scan for early `return`s (conservative); use an AST visitor if more passes need one.
                     && !format!("{:?}", f.body).contains("Return(")
                     && self.tail_is_fresh(f)
@@ -1520,6 +1540,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         EscCx {
             fn_types: self.lowerer.checked.fn_expr_types.get(&self.fn_name),
             global_types: &self.lowerer.checked.expr_types,
+            borrowed: Some(&self.lowerer.borrowed_params),
         }
     }
 
@@ -1874,8 +1895,12 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         let res = block.tail_expr.as_ref().map(|e| {
             let v = self.lower_expr(e, out);
             let ty = self.expr_ty(e);
-            if ty == Ty::Unit || matches!(v, IrExpr::ConstI64(_) | IrExpr::ConstF64(_) | IrExpr::LocalGet(_)) {
+            if matches!(v, IrExpr::ConstI64(_) | IrExpr::ConstF64(_) | IrExpr::LocalGet(_)) {
                 v
+            } else if ty == Ty::Unit {
+                // Most callers drop a unit tail value: emit it here so `fn f() { g() }` calls `g`.
+                keep_effects(v, out);
+                IrExpr::ConstI64(0)
             } else {
                 let tmp = self.alloc_local("__blk_res", IrType::slot_type(&ty));
                 out.push(IrStmt::SetLocal { local: tmp, value: v });
@@ -1983,7 +2008,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         }
                         Ty::Struct(sname)
                             if !self.lowerer.checked.drop_types.contains(sname)
-                                && matches!(value.kind, ExprKind::StructLit { .. })
+                                && self.is_fresh_str_init(value)
                                 && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
                             Some(DropAction::FreeFlat)
@@ -2658,45 +2683,99 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ExprKind::BoolLit(b) => IrExpr::ConstI64(i64::from(*b)),
             ExprKind::StrLit(s) => IrExpr::StrConst(self.lowerer.intern_str(s)),
             ExprKind::FormatStr(parts) => {
-                // (value, owned): owned pieces are compiler temporaries, freed once copied.
-                let mut acc: Option<(IrExpr, bool)> = None;
+                // Evaluate every segment once, then build the result with ONE allocation
+                // (len prefix + bytes) instead of a chain of pairwise concatenations.
+                // (value local, owned): owned segments are compiler temporaries freed after copying.
+                let mut segs: Vec<(IrExpr, Option<LocalId>)> = Vec::new();
                 for p in parts {
-                    let (seg, seg_owned) = match p {
+                    match p {
                         FormatPart::Literal(s) => {
-                            if s.is_empty() && acc.is_some() {
+                            if s.is_empty() && !segs.is_empty() {
                                 continue;
                             }
-                            (IrExpr::StrConst(self.lowerer.intern_str(s)), false)
+                            segs.push((IrExpr::StrConst(self.lowerer.intern_str(s)), None));
                         }
                         FormatPart::Expr(e) => {
                             let ety = self.expr_ty(e);
                             let v = self.lower_expr(e, out);
                             let sv = self.emit_value_to_str(v, &ety, out);
-                            if matches!(ety, Ty::Str | Ty::Html) {
-                                (sv, false)
-                            } else {
-                                let l = self.alloc_local("__fs_seg", IrType::I64);
-                                out.push(IrStmt::SetLocal { local: l, value: sv });
-                                (IrExpr::LocalGet(l), true)
-                            }
+                            let l = self.alloc_local("__fs_seg", IrType::I64);
+                            out.push(IrStmt::SetLocal { local: l, value: sv });
+                            let owned = !matches!(ety, Ty::Str | Ty::Html);
+                            segs.push((IrExpr::LocalGet(l), owned.then_some(l)));
                         }
-                    };
-                    acc = Some(match acc {
-                        None => (seg, seg_owned),
-                        Some((prev, prev_owned)) => {
-                            let joined = self.emit_str_concat(prev.clone(), seg.clone(), out);
-                            if prev_owned {
-                                emit_free(prev, out);
-                            }
-                            if seg_owned {
-                                emit_free(seg, out);
-                            }
-                            (joined, true)
-                        }
-                    });
+                    }
                 }
-                acc.map(|(v, _)| v)
-                    .unwrap_or_else(|| IrExpr::StrConst(self.lowerer.intern_str("")))
+                match segs.len() {
+                    0 => IrExpr::StrConst(self.lowerer.intern_str("")),
+                    1 => segs.pop().map(|(v, _)| v).unwrap_or(IrExpr::ConstI64(0)),
+                    _ => {
+                        let load_len = |v: &IrExpr| IrExpr::Builtin {
+                            op: BuiltinOp::LoadI64(0),
+                            args: vec![v.clone()],
+                        };
+                        let total = self.alloc_local("__fs_tot", IrType::I64);
+                        let total_expr = segs.iter().skip(1).fold(load_len(&segs[0].0), |acc, (v, _)| {
+                            IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(acc),
+                                rhs: Box::new(load_len(v)),
+                            }
+                        });
+                        out.push(IrStmt::SetLocal { local: total, value: total_expr });
+                        let dst = self.alloc_local("__fs_dst", IrType::I64);
+                        out.push(IrStmt::SetLocal {
+                            local: dst,
+                            value: IrExpr::Builtin {
+                                op: BuiltinOp::Alloc,
+                                args: vec![IrExpr::BinOp {
+                                    op: IrBinOp::I64Add,
+                                    lhs: Box::new(IrExpr::LocalGet(total)),
+                                    rhs: Box::new(IrExpr::ConstI64(8)),
+                                }],
+                            },
+                        });
+                        out.push(IrStmt::StoreI64 {
+                            ptr: IrExpr::LocalGet(dst),
+                            offset: 0,
+                            value: IrExpr::LocalGet(total),
+                        });
+                        let pos = self.alloc_local("__fs_pos", IrType::I64);
+                        out.push(IrStmt::SetLocal {
+                            local: pos,
+                            value: IrExpr::BinOp {
+                                op: IrBinOp::I64Add,
+                                lhs: Box::new(IrExpr::LocalGet(dst)),
+                                rhs: Box::new(IrExpr::ConstI64(8)),
+                            },
+                        });
+                        for (v, owned) in segs {
+                            let seg_len = self.alloc_local("__fs_len", IrType::I64);
+                            out.push(IrStmt::SetLocal { local: seg_len, value: load_len(&v) });
+                            out.push(IrStmt::MemCopy {
+                                dst: IrExpr::LocalGet(pos),
+                                src: IrExpr::BinOp {
+                                    op: IrBinOp::I64Add,
+                                    lhs: Box::new(v),
+                                    rhs: Box::new(IrExpr::ConstI64(8)),
+                                },
+                                len: IrExpr::LocalGet(seg_len),
+                            });
+                            out.push(IrStmt::SetLocal {
+                                local: pos,
+                                value: IrExpr::BinOp {
+                                    op: IrBinOp::I64Add,
+                                    lhs: Box::new(IrExpr::LocalGet(pos)),
+                                    rhs: Box::new(IrExpr::LocalGet(seg_len)),
+                                },
+                            });
+                            if let Some(l) = owned {
+                                emit_free(IrExpr::LocalGet(l), out);
+                            }
+                        }
+                        IrExpr::LocalGet(dst)
+                    }
+                }
             }
             ExprKind::Closure { params, body, .. } => {
                 let captures = self.closure_captures(expr.span);
@@ -2768,6 +2847,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     _ => None,
                 };
                 if *fn_ret_ty == Ty::Unit {
+                    keep_effects(body_val, &mut c_body);
                     c_fb.emit_scope_drops_for_level(0, None, &mut c_body);
                     c_body.push(IrStmt::Return(None));
                 } else {
@@ -3436,7 +3516,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                                 for (i, a) in args.iter().enumerate() {
                                     let v = self.lower_expr(a, out);
                                     let owned_tmp = borrowed.as_ref().is_some_and(|b| b.get(i) == Some(&true))
-                                        && self.expr_ty(a) == Ty::Str
+                                        && match self.expr_ty(a) {
+                                            Ty::Str => true,
+                                            Ty::Struct(s) => !self.lowerer.checked.drop_types.contains(&s),
+                                            _ => false,
+                                        }
                                         && self.is_fresh_str_init(a);
                                     if owned_tmp {
                                         let l = self.alloc_local("__arg_tmp", IrType::I64);
@@ -4192,6 +4276,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         local: rl,
                         value: body_val,
                     });
+                } else {
+                    keep_effects(body_val, &mut bind_stmts);
                 }
                 self.pop_scope();
 
@@ -4221,6 +4307,8 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         local: rl,
                         value: body_val,
                     });
+                } else {
+                    keep_effects(body_val, &mut body_stmts);
                 }
                 self.pop_scope();
 
@@ -10451,6 +10539,8 @@ fn is_owned_task_init(expr: &Expr) -> bool {
 struct EscCx<'a> {
     fn_types: Option<&'a HashMap<(usize, usize), Ty>>,
     global_types: &'a HashMap<(usize, usize), Ty>,
+    /// Per user fn, params proven read-only: passing a value there does not make it escape.
+    borrowed: Option<&'a HashMap<String, Vec<bool>>>,
 }
 
 impl EscCx<'_> {
@@ -10531,6 +10621,13 @@ fn rooted_at(name: &str, e: &Expr) -> bool {
         ExprKind::Ident(n) => n == name,
         ExprKind::Field { target, .. } | ExprKind::TupleIndex { target, .. } => rooted_at(name, target),
         _ => false,
+    }
+}
+
+/// A value nobody reads: keep it only for its side effects (calls, traps).
+fn keep_effects(v: IrExpr, out: &mut Vec<IrStmt>) {
+    if !matches!(v, IrExpr::ConstI64(_) | IrExpr::ConstF64(_) | IrExpr::LocalGet(_) | IrExpr::StrConst(_)) {
+        out.push(IrStmt::Expr(v));
     }
 }
 
@@ -10655,6 +10752,13 @@ fn expr_escapes(cx: &EscCx, name: &str, expr: &Expr) -> bool {
                 && borrows_all_args(fn_name)
             {
                 return args.iter().any(|a| !direct(a) && expr_escapes(cx, name, a));
+            }
+            if let ExprKind::Ident(fn_name) = &callee.kind
+                && let Some(flags) = cx.borrowed.and_then(|b| b.get(fn_name))
+            {
+                return args.iter().enumerate().any(|(i, a)| {
+                    !(direct(a) && flags.get(i) == Some(&true)) && expr_escapes(cx, name, a)
+                });
             }
             if let ExprKind::Field { target, field } = &callee.kind
                 && direct(target)
