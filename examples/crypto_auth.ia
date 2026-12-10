@@ -1,0 +1,43 @@
+pub fn derive_token_digest(salt: str, secret: str) -> str [pure]
+    requires(str_len(salt) >= 4 && str_len(secret) >= 4)
+    ensures(r => str_len(r) == 64)
+{
+    hash_sha256(f"{salt}:{secret}")
+}
+
+pub fn verify_token(salt: str, candidate: str, expected_digest: str) -> bool [pure] {
+    if str_len(salt) < 4 || str_len(candidate) < 4 {
+        return false
+    }
+    let actual = derive_token_digest(salt, candidate)
+    if str_len(actual) != str_len(expected_digest) {
+        return false
+    }
+    let mut diff = 0
+    let mut i = 0
+    while i < str_len(actual) {
+        if str_char_at(actual, i) != str_char_at(expected_digest, i) {
+            diff = diff + 1
+        }
+        i = i + 1
+    }
+    diff == 0
+}
+
+pub fn main() [io] {
+    let empty_hash = hash_sha256("")
+    let abc_hash = hash_sha256("abc")
+    let sig = hash_fnv64("ia-v0.3-auth")
+    println(f"SHA-256(\"\") = {empty_hash}")
+    println(f"SHA-256(\"abc\") = {abc_hash}")
+    println(f"FNV-64 = {sig}")
+}
+
+test "sha256 matches NIST test vectors and token auth verifies safely" {
+    assert hash_sha256("") == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert hash_sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let digest = derive_token_digest("prod_salt", "top_secret_key")
+    assert verify_token("prod_salt", "top_secret_key", digest)
+    assert !verify_token("prod_salt", "wrong_secret", digest)
+    assert hash_fnv64("abc") == hash_fnv64("abc")
+}

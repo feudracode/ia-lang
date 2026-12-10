@@ -157,6 +157,78 @@ export async function instantiateIaWasm(wasmBytes) {
       net_http_get() {
         return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
       },
+      net_http_post() {
+        return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
+      },
+      fs_list_dir() {
+        return writeSandboxErr(instanceRef, "filesystem unavailable in browser sandbox");
+      },
+      http_listen() {
+        return writeSandboxErr(instanceRef, "TCP listeners unavailable in browser sandbox");
+      },
+      http_local_port() {
+        return 0n;
+      },
+      http_accept() {
+        return writeSandboxErr(instanceRef, "TCP listeners unavailable in browser sandbox");
+      },
+      http_req_method() {
+        return writeSandboxStr(instanceRef, "");
+      },
+      http_req_path() {
+        return writeSandboxStr(instanceRef, "");
+      },
+      http_req_body() {
+        return writeSandboxStr(instanceRef, "");
+      },
+      http_respond() {
+        return writeSandboxErr(instanceRef, "TCP listeners unavailable in browser sandbox");
+      },
+      http_close() {
+        return 0n;
+      },
+      storage_set(kPtr, vPtr) {
+        if (!instanceRef) return 0n;
+        const k = readIaStr(instanceRef.exports.memory, kPtr);
+        const v = readIaStr(instanceRef.exports.memory, vPtr);
+        if (typeof globalThis.localStorage !== "undefined") {
+          try {
+            globalThis.localStorage.setItem(`ia_storage:${k}`, v);
+            return 0n;
+          } catch (_) {}
+        }
+        memStorage.set(k, v);
+        return 0n;
+      },
+      storage_get(kPtr) {
+        if (!instanceRef) return 0n;
+        const k = readIaStr(instanceRef.exports.memory, kPtr);
+        let found = null;
+        if (typeof globalThis.localStorage !== "undefined") {
+          try {
+            found = globalThis.localStorage.getItem(`ia_storage:${k}`);
+          } catch (_) {}
+        }
+        if (found === null) {
+          found = memStorage.has(k) ? memStorage.get(k) : null;
+        }
+        if (found === null || found === undefined) {
+          return writeSandboxNone(instanceRef);
+        }
+        const sPtr = writeSandboxStr(instanceRef, String(found));
+        return writeSandboxTagged1(instanceRef, 0n, sPtr);
+      },
+      storage_remove(kPtr) {
+        if (!instanceRef) return 0n;
+        const k = readIaStr(instanceRef.exports.memory, kPtr);
+        if (typeof globalThis.localStorage !== "undefined") {
+          try {
+            globalThis.localStorage.removeItem(`ia_storage:${k}`);
+          } catch (_) {}
+        }
+        memStorage.delete(k);
+        return 0n;
+      },
     },
     c_extern: {
       sqrt(x) { return Math.sqrt(x); },
@@ -192,6 +264,27 @@ export async function instantiateIaWasm(wasmBytes) {
     },
   };
 
+  const memStorage = new Map();
+
+  function writeSandboxStr(inst, msg) {
+    if (!inst || typeof inst.exports.__ia_alloc !== "function") return 0n;
+    const bytes = textEncoder.encode(msg);
+    const sptr = inst.exports.__ia_alloc(BigInt(8 + bytes.length));
+    const view = new DataView(inst.exports.memory.buffer);
+    view.setBigInt64(Number(sptr), BigInt(bytes.length), true);
+    new Uint8Array(inst.exports.memory.buffer).set(bytes, Number(sptr) + 8);
+    return sptr;
+  }
+
+  function writeSandboxTagged1(inst, tag, valPtr) {
+    if (!inst || typeof inst.exports.__ia_alloc !== "function") return 0n;
+    const rptr = inst.exports.__ia_alloc(16n);
+    const view = new DataView(inst.exports.memory.buffer);
+    view.setBigInt64(Number(rptr), tag, true);
+    view.setBigInt64(Number(rptr) + 8, valPtr, true);
+    return rptr;
+  }
+
   function writeSandboxNone(inst) {
     if (!inst || typeof inst.exports.__ia_alloc !== "function") return 0n;
     const ptr = inst.exports.__ia_alloc(8n);
@@ -200,17 +293,8 @@ export async function instantiateIaWasm(wasmBytes) {
   }
 
   function writeSandboxErr(inst, msg) {
-    if (!inst || typeof inst.exports.__ia_alloc !== "function") return 0n;
-    const bytes = textEncoder.encode(msg);
-    const sptr = inst.exports.__ia_alloc(BigInt(8 + bytes.length));
-    const view = new DataView(inst.exports.memory.buffer);
-    view.setBigInt64(Number(sptr), BigInt(bytes.length), true);
-    new Uint8Array(inst.exports.memory.buffer).set(bytes, Number(sptr) + 8);
-    const rptr = inst.exports.__ia_alloc(16n);
-    const view2 = new DataView(inst.exports.memory.buffer);
-    view2.setBigInt64(Number(rptr), 1n, true);
-    view2.setBigInt64(Number(rptr) + 8, sptr, true);
-    return rptr;
+    const sptr = writeSandboxStr(inst, msg);
+    return writeSandboxTagged1(inst, 1n, sptr);
   }
 
   const { instance } = await WebAssembly.instantiate(wasmBytes, imports);
@@ -308,6 +392,13 @@ function readTypedValue(memory, view, slotAddr, ty, meta) {
       items.push(readTypedValue(memory, view, dataPtr + i * 8, ty.list, meta));
     }
     return { kind: "list", items };
+  }
+  if (ty && Array.isArray(ty.tuple)) {
+    const ptr = Number(view.getBigInt64(slotAddr, true));
+    const items = ty.tuple.map((et, idx) =>
+      readTypedValue(memory, view, ptr + idx * 8, et, meta)
+    );
+    return { kind: "tuple", items };
   }
   return null;
 }
@@ -417,6 +508,19 @@ function writeTypedValue(instance, slotAddr, snap, ty, meta, existingSlotValid =
     return true;
   }
 
+  if (ty && Array.isArray(ty.tuple) && snap.kind === "tuple") {
+    const elems = snap.items || [];
+    if (elems.length !== ty.tuple.length) return false;
+    const ptr = Number(alloc(BigInt(Math.max(1, elems.length) * 8)));
+    for (let i = 0; i < elems.length; i++) {
+      if (!writeTypedValue(instance, ptr + i * 8, elems[i], ty.tuple[i], meta, false)) {
+        return false;
+      }
+    }
+    new DataView(instance.exports.memory.buffer).setBigInt64(slotAddr, BigInt(ptr), true);
+    return true;
+  }
+
   if (ty && ty.result && snap.kind === "result") {
     const ptr = Number(alloc(16n));
     new DataView(instance.exports.memory.buffer).setBigInt64(ptr, snap.ok ? 0n : 1n, true);
@@ -508,6 +612,7 @@ function projectVal(v) {
     case "result":
       return v.ok ? { ok: projectVal(v.value) } : { err: projectVal(v.value) };
     case "list":
+    case "tuple":
       return (v.items || []).map(projectVal);
     default:
       return v;
@@ -561,6 +666,34 @@ export class MvuHost {
       if (!target || !this.runtime) return;
       const action = target.getAttribute("data-ia-click");
       if (!action) return;
+      this.dispatch(action);
+    });
+
+    this.mountEl.addEventListener("input", (ev) => {
+      const target = ev.target && ev.target.closest ? ev.target.closest("[data-ia-input]") : null;
+      if (!target || !this.runtime) return;
+      const action = target.getAttribute("data-ia-input");
+      if (!action) return;
+      const val = typeof target.value === "string" ? target.value : "";
+      this.dispatch(`${action}:${val}`);
+    });
+
+    this.mountEl.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter") return;
+      const target = ev.target && ev.target.closest ? ev.target.closest("[data-ia-submit]") : null;
+      if (!target || !this.runtime) return;
+      const action = target.getAttribute("data-ia-submit");
+      if (!action) return;
+      ev.preventDefault();
+      this.dispatch(action);
+    });
+
+    this.mountEl.addEventListener("submit", (ev) => {
+      const target = ev.target && ev.target.closest ? ev.target.closest("[data-ia-submit]") : null;
+      if (!target || !this.runtime) return;
+      const action = target.getAttribute("data-ia-submit");
+      if (!action) return;
+      ev.preventDefault();
       this.dispatch(action);
     });
   }
@@ -686,8 +819,42 @@ export class MvuHost {
       this.onError(`view() trapped: ${trapMsg}`);
       return;
     }
+    let focusInfo = null;
+    if (typeof document !== "undefined") {
+      const active = document.activeElement;
+      if (active && this.mountEl.contains && this.mountEl.contains(active)) {
+        const key = active.getAttribute ? active.getAttribute("data-ia-input") : null;
+        if (key) {
+          focusInfo = {
+            key,
+            start: typeof active.selectionStart === "number" ? active.selectionStart : null,
+            end: typeof active.selectionEnd === "number" ? active.selectionEnd : null,
+          };
+        }
+      }
+    }
+
     const html = readIaStr(inst.exports.memory, htmlPtr);
     this.mountEl.innerHTML = html;
+
+    if (focusInfo && this.mountEl.querySelectorAll) {
+      const candidates = this.mountEl.querySelectorAll("[data-ia-input]");
+      for (const el of candidates) {
+        if (el.getAttribute && el.getAttribute("data-ia-input") === focusInfo.key) {
+          if (typeof el.focus === "function") el.focus();
+          if (
+            focusInfo.start !== null &&
+            focusInfo.end !== null &&
+            typeof el.setSelectionRange === "function"
+          ) {
+            try {
+              el.setSelectionRange(focusInfo.start, focusInfo.end);
+            } catch (_) {}
+          }
+          break;
+        }
+      }
+    }
 
     const snap = snapshotMvuState(inst, this.statePtr, this.meta);
     this.lastSnapshot = snap;

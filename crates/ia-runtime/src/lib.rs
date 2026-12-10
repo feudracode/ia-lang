@@ -4,9 +4,14 @@
 
 pub mod fuzz;
 
-use ia_codegen_cranelift::{format_f64_canonical, http_get_simple, run_jit, run_jit_batch};
+use ia_codegen_cranelift::{
+    format_f64_canonical, fs_list_dir_sorted, http_accept_shared, http_close_shared,
+    http_listen_shared, http_local_port_shared, http_req_field_shared, http_request_simple,
+    http_respond_shared, run_jit, run_jit_batch,
+};
 use ia_codegen_wasm::compile_wasm;
 use ia_ir::IrModule;
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use wasmtime::{Caller, Engine, Linker, Module, Store};
 
@@ -25,6 +30,7 @@ pub struct RunOutcome {
 struct WasmHostState {
     stdout: String,
     trap: Option<String>,
+    storage: HashMap<String, String>,
 }
 
 fn read_wasm_str(caller: &mut Caller<'_, WasmHostState>, ptr: i64) -> String {
@@ -85,6 +91,33 @@ fn write_wasm_none(c: &mut Caller<'_, WasmHostState>) -> i64 {
     let addr = ptr as usize;
     mem.data_mut(c)[addr..addr + 8].copy_from_slice(&1i64.to_le_bytes());
     ptr
+}
+
+fn write_wasm_str_list(c: &mut Caller<'_, WasmHostState>, items: &[String]) -> i64 {
+    let mut ptrs = Vec::with_capacity(items.len());
+    for s in items {
+        ptrs.push(write_wasm_str(c, s));
+    }
+    let cap = items.len().max(4);
+    let Some((mem_data, data_ptr)) = alloc_wasm_bytes(c, (cap * 8) as i64) else {
+        return 0;
+    };
+    {
+        let data = mem_data.data_mut(&mut *c);
+        let daddr = data_ptr as usize;
+        for (i, p) in ptrs.iter().enumerate() {
+            data[daddr + i * 8..daddr + (i + 1) * 8].copy_from_slice(&p.to_le_bytes());
+        }
+    }
+    let Some((mem_hdr, hdr_ptr)) = alloc_wasm_bytes(c, 24) else {
+        return 0;
+    };
+    let data = mem_hdr.data_mut(c);
+    let haddr = hdr_ptr as usize;
+    data[haddr..haddr + 8].copy_from_slice(&(items.len() as i64).to_le_bytes());
+    data[haddr + 8..haddr + 16].copy_from_slice(&(cap as i64).to_le_bytes());
+    data[haddr + 16..haddr + 24].copy_from_slice(&data_ptr.to_le_bytes());
+    hdr_ptr
 }
 
 fn build_wasm_linker(engine: &Engine) -> Result<Linker<WasmHostState>, String> {
@@ -190,7 +223,7 @@ fn build_wasm_linker(engine: &Engine) -> Result<Linker<WasmHostState>, String> {
     linker
         .func_wrap("env", "net_http_get", |mut c: Caller<'_, WasmHostState>, url_ptr: i64| -> i64 {
             let url = read_wasm_str(&mut c, url_ptr);
-            match http_get_simple(&url) {
+            match http_request_simple("GET", &url, None, None) {
                 Ok(body) => {
                     let sptr = write_wasm_str(&mut c, &body);
                     write_wasm_tagged_1(&mut c, 0, sptr)
@@ -200,6 +233,139 @@ fn build_wasm_linker(engine: &Engine) -> Result<Linker<WasmHostState>, String> {
                     write_wasm_tagged_1(&mut c, 1, eptr)
                 }
             }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "net_http_post",
+            |mut c: Caller<'_, WasmHostState>, url_ptr: i64, body_ptr: i64, ct_ptr: i64| -> i64 {
+                let url = read_wasm_str(&mut c, url_ptr);
+                let body = read_wasm_str(&mut c, body_ptr);
+                let ct = read_wasm_str(&mut c, ct_ptr);
+                match http_request_simple("POST", &url, Some(&body), Some(&ct)) {
+                    Ok(resp) => {
+                        let sptr = write_wasm_str(&mut c, &resp);
+                        write_wasm_tagged_1(&mut c, 0, sptr)
+                    }
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "fs_list_dir", |mut c: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let path = read_wasm_str(&mut c, path_ptr);
+            match fs_list_dir_sorted(&path) {
+                Ok(names) => {
+                    let lptr = write_wasm_str_list(&mut c, &names);
+                    write_wasm_tagged_1(&mut c, 0, lptr)
+                }
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_listen", |mut c: Caller<'_, WasmHostState>, addr_ptr: i64| -> i64 {
+            let addr = read_wasm_str(&mut c, addr_ptr);
+            match http_listen_shared(&addr) {
+                Ok(id) => write_wasm_tagged_1(&mut c, 0, id),
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_local_port", |srv: i64| -> i64 {
+            http_local_port_shared(srv)
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_accept", |mut c: Caller<'_, WasmHostState>, srv: i64| -> i64 {
+            match http_accept_shared(srv) {
+                Ok(rid) => write_wasm_tagged_1(&mut c, 0, rid),
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_req_method", |mut c: Caller<'_, WasmHostState>, req: i64| -> i64 {
+            let s = http_req_field_shared(req, 0);
+            write_wasm_str(&mut c, &s)
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_req_path", |mut c: Caller<'_, WasmHostState>, req: i64| -> i64 {
+            let s = http_req_field_shared(req, 1);
+            write_wasm_str(&mut c, &s)
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_req_body", |mut c: Caller<'_, WasmHostState>, req: i64| -> i64 {
+            let s = http_req_field_shared(req, 2);
+            write_wasm_str(&mut c, &s)
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "http_respond",
+            |mut c: Caller<'_, WasmHostState>, req: i64, status: i64, ct_ptr: i64, body_ptr: i64| -> i64 {
+                let ct = read_wasm_str(&mut c, ct_ptr);
+                let body = read_wasm_str(&mut c, body_ptr);
+                match http_respond_shared(req, status, &ct, &body) {
+                    Ok(()) => write_wasm_tagged_1(&mut c, 0, 0),
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_close", |srv: i64| -> i64 {
+            http_close_shared(srv);
+            0
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "storage_set", |mut c: Caller<'_, WasmHostState>, k_ptr: i64, v_ptr: i64| -> i64 {
+            let k = read_wasm_str(&mut c, k_ptr);
+            let v = read_wasm_str(&mut c, v_ptr);
+            c.data_mut().storage.insert(k, v);
+            0
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "storage_get", |mut c: Caller<'_, WasmHostState>, k_ptr: i64| -> i64 {
+            let k = read_wasm_str(&mut c, k_ptr);
+            let found = c.data().storage.get(&k).cloned();
+            match found {
+                Some(v) => {
+                    let sptr = write_wasm_str(&mut c, &v);
+                    write_wasm_tagged_1(&mut c, 0, sptr)
+                }
+                None => write_wasm_none(&mut c),
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "storage_remove", |mut c: Caller<'_, WasmHostState>, k_ptr: i64| -> i64 {
+            let k = read_wasm_str(&mut c, k_ptr);
+            c.data_mut().storage.remove(&k);
+            0
         })
         .map_err(|e| e.to_string())?;
     linker
@@ -335,6 +501,7 @@ pub fn run_wasm_batch(wasm_bytes: &[u8], entries: &[String]) -> Result<Vec<RunOu
             WasmHostState {
                 stdout: String::new(),
                 trap: None,
+                storage: HashMap::new(),
             },
         );
         let instance = linker

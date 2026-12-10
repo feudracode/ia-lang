@@ -1595,3 +1595,396 @@ fn parity_v2_examples_systems_v2_and_multi_file_app() {
     assert!(m_test_outcomes[0].trap.is_none());
 }
 
+#[test]
+fn parity_v3_tuples_if_let_and_closure_inference() {
+    let src = r#"
+pub enum BoxedVal {
+    Num(i64),
+    Pair((i64, str)),
+    Empty,
+}
+
+pub fn swap_pair(p: (i64, str)) -> (str, i64) [pure] {
+    let (n, s) = p
+    (s, n * 2)
+}
+
+pub fn nested_tuple() -> ((i64, i64), str) [pure] {
+    ((10, 32), "ok")
+}
+
+pub fn unwrap_or_zero(opt: Option<i64>) -> i64 [pure] {
+    if let some(v) = opt {
+        return v + 1
+    }
+    0
+}
+
+pub fn tuple_contract(p: (i64, i64)) -> i64 [pure]
+    requires(p.0 >= 0 && p.0 <= 100 && p.1 >= 0 && p.1 <= 100)
+    ensures(r => r == p.0 + p.1)
+{
+    let (a, b) = p
+    a + b
+}
+
+pub fn main() [io] {
+    let (tag, dbl) = swap_pair((21, "ia"))
+    let nt = nested_tuple()
+    let nested_sum = nt.0.0 + nt.0.1
+
+    let xs = [1, 2, 3, 4, 5]
+    let mapped = list_map(xs, |x| x * 10)
+    let found = list_find(mapped, |v| v > 25)
+    let has_big = list_any(mapped, |v| v == 50)
+    let all_pos = list_all(mapped, |v| v > 0)
+
+    let v_str = if let some(x) = found { i64_to_str(x) } else { "none" }
+    let u1 = unwrap_or_zero(some(41))
+    let u2 = unwrap_or_zero(none)
+
+    let box1 = BoxedVal::Pair((7, "seven"))
+    let box_txt = if let BoxedVal::Pair((k, s)) = box1 {
+        f"{k}:{s}"
+    } else {
+        "nope"
+    }
+
+    assert (1, "a") == (1, "a")
+    assert (1, "a") != (2, "a")
+    println(f"{tag}:{dbl}:{nested_sum}:{v_str}:{has_big}:{all_pos}:{u1}:{u2}:{box_txt}")
+}
+"#;
+    let (prog, checked, diags) = check_source(src);
+    assert!(diags.is_empty(), "diags: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+    let out = run_parity(&ir, "main").unwrap();
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "ia:42:42:30:true:true:42:0:7:seven\n");
+
+    let fuzz = ia_runtime::fuzz::fuzz_contracts(
+        &prog,
+        &checked,
+        &ir,
+        &ia_runtime::fuzz::FuzzConfig {
+            cases_per_fn: 32,
+            seed: 99,
+            target: ia_runtime::fuzz::FuzzTarget::Both,
+        },
+    )
+    .unwrap();
+    assert!(fuzz.ok, "tuple contract fuzz failed: {fuzz:#?}");
+    assert_eq!(fuzz.functions_fuzzed, 1);
+}
+
+#[test]
+fn parity_v3_derive_show_json_and_stdlib_crypto() {
+    let src = r#"
+@derive(Show, Json)
+pub struct User {
+    id: i64,
+    name: str,
+    score: f64,
+    active: bool,
+}
+
+pub fn main() [io] {
+    let u = User { id: 7, name: "Ada \"Lovelace\"", score: 98.5, active: true }
+    let shown = u.to_str()
+    let js = u.to_json()
+    let valid = json_is_valid(js)
+    let parsed_name = match json_get_str(js, "name") { ok(s) => s, err(_) => "bad" }
+    let parsed_id = match json_get_i64(js, "id") { ok(n) => n, err(_) => -1 }
+    let parsed_score = match json_get_f64(js, "score") { ok(f) => f, err(_) => 0.0 }
+    let parsed_active = match json_get_bool(js, "active") { ok(b) => b, err(_) => false }
+
+    let round = match User::from_json(js) {
+        ok(u2) => u2.name + ":" + i64_to_str(u2.id),
+        err(e) => "err:" + e,
+    }
+
+    let arr_items = match json_array_items("[10, 20, 30]") { ok(xs) => xs, err(_) => [] }
+    let escaped = json_escape("a\"b\nc")
+
+    let s_empty = hash_sha256("")
+    let s_abc = hash_sha256("abc")
+    let f64_h = hash_fnv64("hello")
+    let r1 = rand_next(12345)
+    let r2 = rand_next(12345)
+    let up = str_to_upper("Abc!")
+    let lo = str_to_lower("AbC!")
+    let rep = str_repeat("ha", 3)
+    let ch = match str_char_at("XYZ", 1) { some(b) => b, none => -1 }
+    let pf = match str_parse_f64("-12.25") { ok(v) => v, err(_) => 0.0 }
+    let fconv = i64_to_f64(7) + 0.5
+    let iconv = f64_to_i64(-3.9)
+
+    assert valid
+    assert parsed_name == "Ada \"Lovelace\""
+    assert parsed_id == 7
+    assert parsed_score == 98.5
+    assert parsed_active == true
+    assert round == "Ada \"Lovelace\":7"
+    assert list_len(arr_items) == 3
+    assert str_contains(escaped, "\\n")
+    assert s_empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    assert s_abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    assert f64_h != 0
+    assert r1 == r2
+    assert str_contains(shown, "User")
+    println(f"{up}|{lo}|{rep}|{ch}|{pf}|{fconv}|{iconv}")
+}
+"#;
+    let (prog, checked, diags) = check_source(src);
+    assert!(diags.is_empty(), "diags: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+    let out = run_parity(&ir, "main").unwrap();
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "ABC!|abc!|hahaha|89|-12.25|7.5|-3\n");
+}
+
+#[test]
+fn parity_v3_concurrency_channels_and_zero_leak() {
+    let src = r#"
+pub fn run_once() -> i64 [pure] {
+    let ch: Channel<i64> = chan_new()
+    let t = spawn(|| {
+        chan_send(ch, 19)
+        chan_send(ch, 23)
+        chan_close(ch)
+        2
+    })
+    let n = join(t)
+    let a = match chan_recv(ch) { some(v) => v, none => 0 }
+    let b = match chan_recv(ch) { some(v) => v, none => 0 }
+    let c = match chan_recv(ch) { some(v) => v, none => -1 }
+    assert n == 2
+    assert chan_is_closed(ch)
+    assert chan_len(ch) == 0
+    assert c == -1
+    a + b
+}
+
+pub fn zero_leak_channel_and_spawn(idx: i64) -> i64 [pure] {
+    let ch: Channel<i64> = chan_new()
+    chan_send(ch, idx)
+    chan_close(ch)
+    let t = spawn(|| idx * 2)
+    let v = join(t)
+    assert task_is_done(t)
+    v
+}
+
+pub fn main() [io] {
+    let mut sum = 0
+    for idx in 0..10 {
+        sum = sum + run_once()
+    }
+    let base = heap_live_allocs()
+    let mut clean_sum = 0
+    for idx in 0..20 {
+        clean_sum = clean_sum + zero_leak_channel_and_spawn(idx)
+    }
+    let leak = heap_live_allocs() - base
+    println(f"sum={sum} clean={clean_sum} leak={leak}")
+}
+"#;
+    let (prog, checked, diags) = check_source(src);
+    assert!(diags.is_empty(), "diags: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+    let out = run_parity(&ir, "main").unwrap();
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "sum=420 clean=380 leak=0\n");
+}
+
+#[test]
+fn parity_v3_storage_fs_list_dir_and_loopback_http_server() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let tmp_dir = std::env::temp_dir().join(format!("ia_v3_fs_dir_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    std::fs::write(tmp_dir.join("beta.txt"), "b").unwrap();
+    std::fs::write(tmp_dir.join("alpha.txt"), "a").unwrap();
+    let escaped_dir = tmp_dir.display().to_string().replace('\\', "\\\\");
+
+    // Host server for testing `net_http_post` across WASM + Cranelift JIT
+    let host_srv = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host_port = host_srv.local_addr().unwrap().port();
+    let host_srv_thread = std::thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut sock, _)) = host_srv.accept() {
+                let mut buf = [0u8; 1024];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
+                let resp_body = format!("posted:{body}");
+                let msg = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(msg.as_bytes());
+            }
+        }
+    });
+
+    // Dedicated ephemeral port for IA's built-in `http_listen` server (tested on both WASM & Cranelift JIT)
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ia_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let client_thread = std::thread::spawn(move || {
+        let mut replies = Vec::new();
+        for run_idx in 0..2 {
+            let mut connected = None;
+            for _ in 0..200 {
+                if let Ok(stream) = TcpStream::connect(("127.0.0.1", ia_port)) {
+                    connected = Some(stream);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let mut sock = connected.expect("IA http_listen did not accept connection in time");
+            let body = format!("req-{run_idx}");
+            let raw_req = format!(
+                "POST /items HTTP/1.1\r\nHost: 127.0.0.1:{ia_port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(raw_req.as_bytes()).unwrap();
+            let mut resp = String::new();
+            sock.read_to_string(&mut resp).unwrap();
+            replies.push(resp);
+        }
+        replies
+    });
+
+    let src = format!(
+        r#"
+pub fn main() [io, fs, net] {{
+    storage_set("theme", "dark")
+    let t1 = match storage_get("theme") {{ some(v) => v, none => "miss" }}
+    storage_remove("theme")
+    let t2 = match storage_get("theme") {{ some(v) => v, none => "miss" }}
+
+    let entries = match fs_list_dir("{escaped_dir}") {{ ok(xs) => xs, err(_) => [] }}
+    let e0 = match list_get(entries, 0) {{ some(v) => v, none => "" }}
+    let e1 = match list_get(entries, 1) {{ some(v) => v, none => "" }}
+
+    let post_resp = match net_http_post("http://127.0.0.1:{host_port}/api", "hello-post", "text/plain") {{
+        ok(s) => s,
+        err(e) => "err:" + e,
+    }}
+
+    let srv = match http_listen("127.0.0.1:{ia_port}") {{ ok(s) => s, err(_) => -1 }}
+    assert srv > 0
+    assert http_local_port(srv) == {ia_port}
+    let req = match http_accept(srv) {{ ok(r) => r, err(_) => -1 }}
+    let m = http_req_method(req)
+    let p = http_req_path(req)
+    let b = http_req_body(req)
+    let _ = http_respond(req, 201, "text/plain", f"{{m}}:{{p}}:{{b}}")
+    http_close(srv)
+
+    println(f"{{t1}}|{{t2}}|{{e0}},{{e1}}|{{post_resp}}|{{m}}:{{p}}")
+}}
+"#
+    );
+
+    let (prog, checked, diags) = check_source(&src);
+    assert!(diags.is_empty(), "diags: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+    let out = run_parity(&ir, "main").unwrap();
+    host_srv_thread.join().unwrap();
+    let replies = client_thread.join().unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+
+    assert!(out.trap.is_none());
+    assert_eq!(out.stdout, "dark|miss|alpha.txt,beta.txt|posted:hello-post|POST:/items\n");
+    assert_eq!(replies.len(), 2);
+    assert!(replies[0].contains("201 Created") && replies[0].ends_with("POST:/items:req-0"));
+    assert!(replies[1].contains("201 Created") && replies[1].ends_with("POST:/items:req-1"));
+}
+
+#[test]
+fn diagnostics_v3_e0401_match_exhaustiveness_patch() {
+    let src = r#"
+pub enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+pub fn label(c: Color) -> str [pure] {
+    match c {
+        Color::Red => "r",
+    }
+}
+"#;
+    let (_, _, diags) = check_source(src);
+    let d = diags
+        .iter()
+        .find(|d| d.code == "E0401")
+        .expect("expected E0401 diagnostic");
+    assert!(
+        !d.suggested_patches.is_empty(),
+        "expected SuggestedPatch on E0401: {d:#?}"
+    );
+    let patch_text = &d.suggested_patches[0].with;
+    assert!(patch_text.contains("Color::Green =>"));
+    assert!(patch_text.contains("Color::Blue =>"));
+}
+
+#[test]
+fn parity_v3_all_eleven_new_examples() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+
+    let contracted = [
+        ("examples/calculator_ui.ia", true),
+        ("examples/todo_ui.ia", true),
+        ("examples/tic_tac_toe_ui.ia", true),
+        ("examples/expense_tracker_ui.ia", false),
+        ("examples/json_api_server.ia", false),
+        ("examples/markdown_to_html.ia", true),
+        ("examples/cli_csv_analyzer.ia", true),
+        ("examples/kv_store.ia", false),
+        ("examples/concurrency_pipeline.ia", true),
+        ("examples/crypto_auth.ia", true),
+        ("examples/game_of_life.ia", true),
+    ];
+
+    for (rel, do_fuzz) in contracted {
+        let path = root.join(rel);
+        let src = std::fs::read_to_string(&path).unwrap();
+        let (prog, checked, diags) = check_source(&src);
+        assert!(diags.is_empty(), "{rel} diagnostics: {diags:#?}");
+        let ir = ia_ir::lower(&prog, &checked);
+
+        let main_out = run_parity(&ir, "main").unwrap_or_else(|e| panic!("{rel} main: {e}"));
+        assert!(main_out.trap.is_none(), "{rel} main trap: {main_out:?}");
+
+        let test_names: Vec<String> = ir.tests.iter().map(|t| t.export_name.clone()).collect();
+        assert!(!test_names.is_empty(), "{rel} should define tests");
+        let outcomes = ia_runtime::run_parity_batch(&ir, &test_names).unwrap();
+        for (tn, o) in test_names.iter().zip(outcomes.iter()) {
+            assert!(o.trap.is_none(), "{rel} test `{tn}` trapped: {o:?}");
+        }
+
+        if do_fuzz {
+            let frep = ia_runtime::fuzz::fuzz_contracts(
+                &prog,
+                &checked,
+                &ir,
+                &ia_runtime::fuzz::FuzzConfig {
+                    cases_per_fn: 32,
+                    seed: 2027,
+                    target: ia_runtime::fuzz::FuzzTarget::Both,
+                },
+            )
+            .unwrap_or_else(|e| panic!("{rel} fuzz err: {e}"));
+            assert!(frep.ok, "{rel} fuzz failed: {frep:#?}");
+        }
+    }
+}
+

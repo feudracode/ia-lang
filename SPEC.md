@@ -1,4 +1,4 @@
-# IA Language Specification (`SPEC.md`) — v0.2
+# IA Language Specification (`SPEC.md`) — v0.3 ("Vibe Coding Edition")
 
 ## 1. Design Goals
 
@@ -22,9 +22,11 @@
 
 ## 2b. Modules, Projects, Generics, Traits, Closures & FFI
 
-- **Projects & Multi-file Modules**: `ia.toml` manifest (`[package] name, version, entry`), `use mod::{sym, ...}` imports, private symbol isolation, and cycle detection (`E0501–E0504`).
+- **Projects, Dependencies & Multi-file Modules**: `ia.toml` manifest (`[package] name, version, entry`, `[dependencies]` with `{ path = "..." }` and `{ git = "...", rev = "..." }`), deterministic `ia.lock`, `ia add`, `ia new --template cli|web|api`, `use mod::{sym, ...}` imports, private symbol isolation, and cycle detection (`E0501–E0504`).
+- **Tuples, Destructuring & `if let`**: first-class tuple types `(T1, T2, ...)`, literals `(a, b)`, chained `.0` indexing, `let [mut] (a, b) = expr`, tuple match patterns, and `if let pat = expr { ... }`.
+- **Derive Macros**: `@derive(Show)` generates `.to_str() -> str [pure]`; `@derive(Json)` generates `.to_json() -> str [pure]` and `StructName::from_json(raw: str) -> Result<StructName, str> [pure]`.
 - **Generics & Traits**: `struct S<T>`, `enum E<T>`, `fn f<T: Trait>(...)`, monomorphization, inherent `impl Type`, `impl Trait for Type` (including default methods and `Drop` deterministic RAII).
-- **First-class Functions & Closures**: `fn(T1, ...) -> R [eff]` types, capturing `|x: T| expr` closures, function values, and `list_map`/`list_filter`/`list_fold`.
+- **First-class Functions & Closures**: `fn(T1, ...) -> R [eff]` types, capturing `|x| expr` closures with partial-substitution type inference, function values, and `list_map`/`list_filter`/`list_fold`/`list_find`/`list_any`/`list_all`.
 - **C FFI**: `extern "C" fn name(args...) -> R [unsafe]` (with optional `@link_name("sym")`), statically required to carry `[unsafe]` (`E0305`).
 
 ## 3. Types
@@ -47,6 +49,9 @@
 | `Rc<T>` | — | Cell `{ count: i64 @ 0, value: slot @ 8 }`, deterministic refcount |
 | `Arena` | — | Header `{ base: i64 @ 0, cap: i64 @ 8, used: i64 @ 16 }`, O(1) bump & reset |
 | `Buffer` | — | Header `{ ptr: i64 @ 0, len: i64 @ 8 }`, bounds-checked in `[pure]`, raw ptr in `[unsafe]` |
+| `(T1, T2, ...)` | — | Heap pointer to `8 * N` bytes; slot `i` at offset `8 * i` |
+| `Channel<T>` | — | FIFO queue header `{ head, tail, len, cap, buf, closed }` |
+| `Task<T>` | — | Spawned unit `{ done: i64 @ 0, result: slot @ 8 }` (`spawn`/`join`/`task_is_done`) |
 
 ## 4. Effect System
 
@@ -76,5 +81,13 @@ Functions may attach zero or more preconditions and postconditions:
 | `E0100–E0199` | Syntax | `E0100` syntax error, `E0101` `function`/`def` → `fn` patch, `E0102` `null`/`nil` → `none` patch |
 | `E0200–E0299` | Types & Names | `E0201` unknown symbol (+ Levenshtein hints), `E0204` type mismatch, `E0205` immutable assign (+ `let mut` patch), `E0206` invalid `?`, `E0210` unsatisfied trait bound, `E0211` missing trait method, `E0212` monomorphization depth exceeded |
 | `E0300–E0399` | Effects | `E0301` unknown effect, `E0302` effect violation (+ signature patch), `E0303` non-pure contract, `E0304` non-pure `@hot_reload` / MVU function, `E0305` `extern` fn without `[unsafe]` |
-| `E0400–E0499` | Safety | `E0401` non-exhaustive `match` (lists exact missing variants), `E0402` non-serializable field inside `@hot_reload struct` |
+| `E0400–E0499` | Safety | `E0401` non-exhaustive `match` (lists exact missing variants + auto-patch), `E0402` non-serializable field inside `@hot_reload struct` |
 | `E0500–E0599` | Modules | `E0501` missing module file, `E0502` module cycle, `E0503` unknown export, `E0504` private symbol import |
+
+## 7. Standard Library & Vibe-Coding Tooling (v0.3)
+
+- **Strings, Parsing & Crypto (`[pure]`)**: `i64_to_f64`, `f64_to_i64`, `str_parse_f64`, `str_to_upper`, `str_to_lower`, `str_repeat`, `str_char_at`, `hash_fnv64`, `hash_sha256` (FIPS 180-4), `rand_next`.
+- **JSON (`[pure]`)**: `json_escape`, `json_get_str`, `json_get_i64`, `json_get_f64`, `json_get_bool`, `json_get_raw`, `json_array_items`, `json_is_valid`.
+- **Web MVU Inputs & Attributes (`[pure]`)**: `btn_attrs`, `input`, `on_input`, `on_submit`, `attrs_join`.
+- **Host I/O, Directory, HTTP Server & Persistent Storage**: `fs_list_dir` (`[fs]`), `net_http_post` / `http_listen` / `http_local_port` / `http_accept` / `http_req_method` / `http_req_path` / `http_req_body` / `http_respond` / `http_close` (`[net]`), `storage_set` / `storage_get` / `storage_remove` (`[io]`).
+- **Auto-Healing & Workflow CLI / MCP**: `ia fix [--dry-run] [--json]`, `ia watch [--once] [--fuzz N]`, `ia add`, `ia new --template cli|web|api`, `ia mcp init`, and MCP tool `ia_fix`.

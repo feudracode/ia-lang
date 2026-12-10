@@ -1,0 +1,97 @@
+pub fn escape_html(raw: str) -> str [pure]
+    ensures(r => !str_contains(r, "<"))
+{
+    let mut s = str_replace(raw, "&", "&amp;")
+    s = str_replace(s, "<", "&lt;")
+    s = str_replace(s, ">", "&gt;")
+    s = str_replace(s, "\"", "&quot;")
+    s
+}
+
+pub fn render_inline_delim(text_in: str, delim: str, open_tag: str, close_tag: str) -> str [pure] {
+    let dlen = str_len(delim)
+    let mut rest = text_in
+    let mut out = ""
+    let mut active = true
+    while active {
+        if let some(start) = str_index_of(rest, delim) {
+            let after_start = str_slice(rest, start + dlen, str_len(rest))
+            if let some(end_rel) = str_index_of(after_start, delim) {
+                let before = str_slice(rest, 0, start)
+                let inner = str_slice(after_start, 0, end_rel)
+                out = out + before + open_tag + inner + close_tag
+                rest = str_slice(after_start, end_rel + dlen, str_len(after_start))
+            } else {
+                out = out + rest
+                active = false
+            }
+        } else {
+            out = out + rest
+            active = false
+        }
+    }
+    out
+}
+
+pub fn render_inline(raw: str) -> str [pure] {
+    let escaped = escape_html(raw)
+    let with_code = render_inline_delim(escaped, "`", "<code>", "</code>")
+    render_inline_delim(with_code, "**", "<strong>", "</strong>")
+}
+
+pub fn compile_markdown(md: str) -> str [pure] {
+    let lines = str_split(md, "\n")
+    let mut out = ""
+    let mut in_list = false
+    for raw_line in lines {
+        let line = str_trim(raw_line)
+        if line == "" {
+            if in_list {
+                out = out + "</ul>\n"
+                in_list = false
+            }
+        } else if str_starts_with(line, "- ") {
+            if !in_list {
+                out = out + "<ul>\n"
+                in_list = true
+            }
+            let body = str_slice(line, 2, str_len(line))
+            out = out + "  <li>" + render_inline(body) + "</li>\n"
+        } else {
+            if in_list {
+                out = out + "</ul>\n"
+                in_list = false
+            }
+            if str_starts_with(line, "### ") {
+                let body = str_slice(line, 4, str_len(line))
+                out = out + "<h3>" + render_inline(body) + "</h3>\n"
+            } else if str_starts_with(line, "## ") {
+                let body = str_slice(line, 3, str_len(line))
+                out = out + "<h2>" + render_inline(body) + "</h2>\n"
+            } else if str_starts_with(line, "# ") {
+                let body = str_slice(line, 2, str_len(line))
+                out = out + "<h1>" + render_inline(body) + "</h1>\n"
+            } else {
+                out = out + "<p>" + render_inline(line) + "</p>\n"
+            }
+        }
+    }
+    if in_list {
+        out = out + "</ul>\n"
+    }
+    out
+}
+
+pub fn main() [io] {
+    let sample = "# Hello IA\n\nCompile **safe** & `fast` code.\n- WebAssembly\n- Cranelift Native"
+    println(compile_markdown(sample))
+}
+
+test "markdown renders headings bold inline code lists and escapes html" {
+    let doc = "# Title\n## Sub\nText with **bold** & `code` <script>\n- Item A\n- Item B"
+    let html = compile_markdown(doc)
+    assert str_contains(html, "<h1>Title</h1>")
+    assert str_contains(html, "<h2>Sub</h2>")
+    assert str_contains(html, "<strong>bold</strong> &amp; <code>code</code> &lt;script&gt;")
+    assert str_contains(html, "<ul>\n  <li>Item A</li>\n  <li>Item B</li>\n</ul>")
+}

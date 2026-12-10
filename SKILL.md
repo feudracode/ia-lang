@@ -219,15 +219,57 @@ test "mvu counter updates and renders html" {
 }
 ```
 
+## v0.3 Vibe Coding Features: Tuples, `if let`, `@derive`, Crypto, Channels & HTTP {#v03}
+
+- **Tuples & Destructuring**: `(A, B)`, `let (x, y) = pair`, `nested.0.1`, tuple patterns & equality.
+- **`if let`**: `if let some(v) = opt { ... } else { ... }`, `if let ok(x) = res { ... }`.
+- **Derives & JSON/Crypto Stdlib (`[pure]`)**: `@derive(Show, Json)` generates `.to_str()`, `.to_json()`, and `S::from_json(raw)`; plus `json_*`, `hash_sha256`, `hash_fnv64`, `rand_next`, `str_parse_f64`, `str_to_upper`/`lower`/`repeat`/`char_at`, `i64_to_f64`, `f64_to_i64`, `list_find`/`any`/`all`.
+- **Concurrency (`[pure]`)**: `Channel<T>` (`chan_new`, `chan_send`, `chan_recv`, `chan_len`, `chan_close`, `chan_is_closed`) and `Task<T>` (`spawn`, `join`, `task_is_done`).
+- **Rich MVU Inputs (`[pure]`)**: `btn_attrs`, `input(attrs, val, action)`, `on_input`, `on_submit`, `attrs_join`.
+- **Host/Server/Storage**: `fs_list_dir` (`[fs]`), `net_http_post` / `http_listen` / `http_local_port` / `http_accept` / `http_req_*` / `http_respond` / `http_close` (`[net]`), `storage_set` / `storage_get` / `storage_remove` (`[io]`).
+
+```rust
+@derive(Json, Show)
+pub struct Metric {
+    name: str,
+    val: i64,
+}
+
+pub fn summarize(m: Metric, extra: Option<i64>) -> (str, i64) [pure] {
+    let bonus = if let some(v) = extra { v } else { 0 }
+    (str_to_upper(m.name), m.val + bonus)
+}
+
+test "v0.3 tuples if let derive json sha256 and channels" {
+    let m = Metric { name: "tps", val: 40 }
+    let (label, score) = summarize(m, some(2))
+    assert label == "TPS"
+    assert score == 42
+    if let ok(parsed) = Metric::from_json(m.to_json()) {
+        assert parsed.val == 40
+    } else {
+        assert false
+    }
+    assert hash_sha256("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    let ch: Channel<i64> = chan_new()
+    let t = spawn(|| { chan_send(ch, 99); 1 })
+    assert join(t) == 1
+    assert chan_recv(ch) == some(99)
+}
+```
+
 ## CLI & AI Agent Tooling
 
-- `ia new <dir>` — scaffold a multi-file project with `ia.toml`, `src/main.ia`, and `src/math.ia`.
+- `ia new <dir> [--template cli|web|api]` — scaffold a CLI, `@hot_reload` Web MVU, or HTTP JSON API project.
+- `ia add <name> [--path <dir> | --git <url> --rev <rev>]` — update `ia.toml` & deterministic `ia.lock`.
 - `ia check --json [path]` — structured diagnostics (`E0001–E0504`) with `expected`, `found`, `in_scope_alternatives`, `suggested_patches`, and `spec_ref`.
+- `ia fix <file.ia> [--dry-run] [--json]` — automatically apply compiler-emitted `suggested_patches` in cascading passes.
+- `ia watch [path] [--fuzz N] [--once]` — continuous check + dual-backend test + fuzzer runner.
 - `ia surface <file.ia>` — compact public API outline (strips function bodies to save 5x–10x context tokens).
 - `ia test --target both --fuzz 64 --json <file.ia>` — runs all tests + property-based contract fuzzing on BOTH WASM and Cranelift Native.
 - `ia fuzz <file.ia> --cases 100 --target both --json` — fuzzes every contracted `[pure]` function and reports reproducible counterexamples.
 - `ia dev <app.ia>` — `<20 ms` Hot Reload WebAssembly dev server preserving `@hot_reload` `State` across code edits.
-- `ia mcp` — built-in Model Context Protocol server over stdio (`ia_check`, `ia_surface`, `ia_test`, `ia_fuzz`, `ia_run`).
+- `ia mcp` / `ia mcp init --client claude|cursor|antigravity` — built-in MCP server (`ia_check`, `ia_surface`, `ia_test`, `ia_fuzz`, `ia_run`, `ia_fix`) and config generator.
 - `ia lsp` — built-in Language Server Protocol server over stdio (diagnostics, quick-fix patches, hover, completion, formatting, symbols, go-to-definition).
 - `ia run --target wasm|native <file.ia>` — compiles and executes `main()`.
 - `ia build --target wasm|native <file.ia>` — emits `.wasm` module or standalone native executable.

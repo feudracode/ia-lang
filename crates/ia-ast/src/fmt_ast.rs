@@ -29,6 +29,10 @@ pub fn format_type_expr(ty: &TypeExpr) -> String {
             let ps: Vec<String> = params.iter().map(format_type_expr).collect();
             format!("fn({}) -> {} {effects}", ps.join(", "), format_type_expr(ret))
         }
+        TypeExprKind::Tuple(elems) => {
+            let es: Vec<String> = elems.iter().map(format_type_expr).collect();
+            format!("({})", es.join(", "))
+        }
         TypeExprKind::Unit => "unit".to_string(),
     }
 }
@@ -328,6 +332,29 @@ fn format_stmt(stmt: &Stmt, indent: usize, out: &mut String) {
             out.push_str(" = ");
             format_expr(value, indent, out);
         }
+        StmtKind::LetTuple {
+            bindings,
+            ty,
+            value,
+        } => {
+            out.push_str("let (");
+            for (i, (is_mut, name)) in bindings.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if *is_mut {
+                    out.push_str("mut ");
+                }
+                out.push_str(name);
+            }
+            out.push(')');
+            if let Some(t) = ty {
+                out.push_str(": ");
+                out.push_str(&format_type_expr(t));
+            }
+            out.push_str(" = ");
+            format_expr(value, indent, out);
+        }
         StmtKind::Assign { target, value } => {
             format_expr(target, indent, out);
             out.push_str(" = ");
@@ -485,6 +512,24 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
             out.push('.');
             out.push_str(field);
         }
+        ExprKind::TupleLit(items) => {
+            out.push('(');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_expr(item, indent, out);
+            }
+            if items.len() == 1 {
+                out.push(',');
+            }
+            out.push(')');
+        }
+        ExprKind::TupleIndex { target, index } => {
+            format_expr(target, indent, out);
+            out.push('.');
+            out.push_str(&index.to_string());
+        }
         ExprKind::Index { target, index } => {
             format_expr(target, indent, out);
             out.push('[');
@@ -562,6 +607,23 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
         } => {
             out.push_str("if ");
             format_expr(cond, indent, out);
+            out.push(' ');
+            format_block(then_branch, indent, out);
+            if let Some(el) = else_branch {
+                out.push_str(" else ");
+                format_expr(el, indent, out);
+            }
+        }
+        ExprKind::IfLet {
+            pattern,
+            value,
+            then_branch,
+            else_branch,
+        } => {
+            out.push_str("if let ");
+            format_pattern(pattern, out);
+            out.push_str(" = ");
+            format_expr(value, indent, out);
             out.push(' ');
             format_block(then_branch, indent, out);
             if let Some(el) = else_branch {
@@ -660,6 +722,16 @@ fn format_pattern(pat: &Pattern, out: &mut String) {
                 format_pattern(fpat, out);
             }
             out.push_str(" }");
+        }
+        PatternKind::Tuple(elems) => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                format_pattern(e, out);
+            }
+            out.push(')');
         }
     }
 }

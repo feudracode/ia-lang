@@ -42,9 +42,10 @@ Modern AI coding agents rarely fail on basic syntax. They fail on **hidden side 
 | **Forgotten edge cases** | Exhaustive `match` enforced statically (`E0401`) + pure `requires`/`ensures` contracts checked on **every** return path and **auto-fuzzed** by `ia fuzz`. |
 | **Painful error-fix loops** | `ia check --json` emits machine-readable diagnostics with Levenshtein `in_scope_alternatives`, exact `suggested_patches`, and `SKILL.md` references. |
 | **Context window bloat** | `ia surface` strips function bodies and outputs only public types, signatures, effects, and contracts (**-73.5%** smaller on `transfer.ia`). |
-| **Token waste vs. readability** | Familiar Rust/TypeScript syntax with `{ ... }` blocks (safe for AI diffs), 1-token BPE keywords, local type inference, and zero mandatory `;`. |
+| **Token waste vs. readability** | Familiar Rust/TypeScript syntax with `{ ... }` blocks (safe for AI diffs), 1-token BPE keywords, tuples + destructuring, `if let`, local type inference, and zero mandatory `;`. |
 | **High-level vs. low-level split** | Safe `List<T>` / `Map<K, V>` / deterministic `Rc<T>` / `Drop` RAII / zero-GC `Arena` / free-list zero-leak `Buffer` — plus raw pointers, `mem_copy`, and `extern "C"` FFI isolated inside `[unsafe]`. |
-| **Expressive abstraction** | Monomorphized generics + trait bounds, `trait` / `impl` blocks & default methods, capturing closures (`list_map`/`filter`/`fold`), `f"..."` strings, match guards & struct patterns, and multi-file `ia.toml` projects (`ia new`). |
+| **Vibe-coding battery** | `@derive(Show, Json)`, built-in JSON/SHA-256/f64 stdlib, `Channel<T>` + `spawn`/`join`, HTTP/1.1 TCP server, host `storage_*`, plus `ia fix`, `ia watch`, `ia add`, `ia new --template`, and `ia mcp init`. |
+| **Expressive abstraction** | Monomorphized generics + trait bounds, `trait` / `impl` blocks & default methods, capturing closures (`list_map`/`filter`/`fold`/`find`/`any`/`all`), `f"..."` strings, match guards & struct/tuple patterns, and multi-file `ia.toml` + `ia.lock` projects. |
 | **Platform lock-in** | Single `TypedIR` compiles to both **WebAssembly** (`wasm-encoder` + `wasmparser` + `wasmtime`) and **native binaries** (`cranelift-jit` / `cranelift-object`). |
 
 ---
@@ -335,6 +336,32 @@ Reproducible suite in [`benchmarks/`](benchmarks/README.md) (`python benchmarks/
 
 ---
 
+## Examples Gallery (17 Ready-to-Run Programs)
+
+Every example below is formatted with `ia fmt` and verified for identical semantics on **WebAssembly** and **Cranelift Native** (`ia test --target both`). Interactive UI examples run live in the [**Browser Playground**](https://feudracode.github.io/ia-lang/) or locally with `<20ms` Hot Reload via `ia dev`.
+
+| Example | Category | Key Features Showcased | Run / Test |
+| :--- | :--- | :--- | :--- |
+| [`calculator_ui.ia`](examples/calculator_ui.ia) | Interactive UI | `@hot_reload` MVU Calculator, `f64`, div-by-zero safety, history, contracts | `ia dev examples/calculator_ui.ia` |
+| [`todo_ui.ia`](examples/todo_ui.ia) | Interactive UI | Live `input(...)`, `on_submit`, `attrs_join`, filters, closures | `ia dev examples/todo_ui.ia` |
+| [`tic_tac_toe_ui.ia`](examples/tic_tac_toe_ui.ia) | Interactive UI | 3x3 board, tuple lines, scoreboard, `@hot_reload` state | `ia dev examples/tic_tac_toe_ui.ia` |
+| [`expense_tracker_ui.ia`](examples/expense_tracker_ui.ia) | Interactive UI | Multi-input budget tracker, tuple summary, `str_parse_f64` | `ia dev examples/expense_tracker_ui.ia` |
+| [`counter_mvu.ia`](examples/counter_mvu.ia) | Interactive UI | Elm/MVU architecture + `@hot_reload` schema evolution | `ia dev examples/counter_mvu.ia` |
+| [`json_api_server.ia`](examples/json_api_server.ia) | Backend / Web | `@derive(Json, Show)`, pure REST router, `http_listen` / `http_respond` | `ia test examples/json_api_server.ia` |
+| [`markdown_to_html.ia`](examples/markdown_to_html.ia) | Compiler / Text | Pure Markdown parser, XSS escaping, `if let`, fuzzed contracts | `ia test --fuzz 64 examples/markdown_to_html.ia` |
+| [`cli_csv_analyzer.ia`](examples/cli_csv_analyzer.ia) | CLI / Data | Tuple returns `(count, sum, min, max)`, `Map`, closures, `[fs]` | `ia test examples/cli_csv_analyzer.ia` |
+| [`kv_store.ia`](examples/kv_store.ia) | Storage / JSON | `@derive(Json, Show)` KV DB snapshots, `Result`/`?`, `[fs]` persist | `ia test examples/kv_store.ia` |
+| [`concurrency_pipeline.ia`](examples/concurrency_pipeline.ia) | Concurrency | Typed `Channel<T>`, `spawn`/`join` 2-stage pipeline, tuples | `ia test examples/concurrency_pipeline.ia` |
+| [`crypto_auth.ia`](examples/crypto_auth.ia) | Security / Crypto | FIPS 180-4 `hash_sha256` (NIST vectors), `hash_fnv64`, token verify | `ia test examples/crypto_auth.ia` |
+| [`game_of_life.ia`](examples/game_of_life.ia) | Systems / Zero-GC | Toroidal grid in linear `Arena` + `Buffer`, `arena_reset` | `ia test examples/game_of_life.ia` |
+| [`transfer.ia`](examples/transfer.ia) | Fintech / Safety | `Result`, `?`, `requires`/`ensures` contracts, fuzzable business logic | `ia test --fuzz 64 examples/transfer.ia` |
+| [`collections_and_memory.ia`](examples/collections_and_memory.ia) | Hybrid Memory | `List`, `Map`, `Rc<T>`, `Arena`, `Buffer`, `[unsafe]` pointers | `ia test --fuzz 64 examples/collections_and_memory.ia` |
+| [`shapes_and_fib.ia`](examples/shapes_and_fib.ia) | Core Language | ADTs/enums with payloads, `f64`, recursion, `for` ranges | `ia test examples/shapes_and_fib.ia` |
+| [`systems_v2.ia`](examples/systems_v2.ia) | Systems / FFI | Generics, `trait`/`impl`, `Drop`, closures, `extern "C"`, zero-leak check | `ia test examples/systems_v2.ia` |
+| [`multi_file_app/`](examples/multi_file_app) | Multi-File Project | `ia.toml` manifest, `use mod::{...}`, private symbol isolation | `ia test examples/multi_file_app` |
+
+---
+
 ## Compiler Architecture
 
 ```mermaid
@@ -360,7 +387,7 @@ flowchart LR
 | [`ia-ast`](crates/ia-ast) | AST nodes, effect-set algebra, and precedence-preserving canonical formatter (`ia fmt`) |
 | [`ia-lexer`](crates/ia-lexer) | Zero-copy newline-aware tokenizer with nested block comments, `f"..."` format strings, and numeric/string literals |
 | [`ia-parser`](crates/ia-parser) | Recursive-descent + Pratt parser with generics, `trait`/`impl`, `extern "C"`, closures, struct patterns, and AI patches |
-| [`ia-project`](crates/ia-project) | `ia.toml` manifest loader, `use` dependency graph, private symbol mangling, and `ia new` project scaffolding |
+| [`ia-project`](crates/ia-project) | `ia.toml` + `ia.lock` loader, `use` dependency graph, `ia add`, templates (`cli`/`web`/`api`), and private symbol mangling |
 | [`ia-typeck`](crates/ia-typeck) | Bidirectional type checker, monomorphization + trait bounds, `Drop`, closures, static effects (`[fs]`/`[net]`/`[io]`/`[unsafe]`), exhaustive `match`, and contracts |
 | [`ia-surface`](crates/ia-surface) | Compact public API & contract outline extractor for LLM context efficiency |
 | [`ia-ir`](crates/ia-ir) | Backend-agnostic Structured `TypedIR` + IR optimization passes (constant folding, algebraic identities, dead-branch & reachable-fn DCE) |
@@ -368,7 +395,7 @@ flowchart LR
 | [`ia-codegen-cranelift`](crates/ia-codegen-cranelift) | Native x86_64/ARM64 codegen via Cranelift (JIT + AOT linker with C shim, `[fs]`/`[net]` HTTP, C FFI) |
 | [`ia-runtime`](crates/ia-runtime) | Unified `wasmtime` + `cranelift-jit` runner, dual-backend parity verifier, and property-based contract fuzzer |
 | [`ia-playground-wasm`](crates/ia-playground-wasm) | Zero-OS-dependency `wasm32-unknown-unknown` compiler bundle for the zero-backend Browser Playground |
-| [`ia-cli`](crates/ia-cli) | `ia` CLI (`new`, `check`, `run`, `build`, `test`, `fuzz`, `dev`, `mcp`, `lsp`, `fmt`, `surface`, `ir`) |
+| [`ia-cli`](crates/ia-cli) | `ia` CLI (`new`, `add`, `fix`, `watch`, `check`, `run`, `build`, `test`, `fuzz`, `dev`, `mcp`, `lsp`, `fmt`, `surface`, `ir`) |
 
 ---
 
@@ -382,8 +409,14 @@ git clone https://github.com/feudracode/ia-lang.git
 cd ia-lang
 cargo test --workspace
 
-# Launch live <20ms WASM Hot Reload dev server on the Elm/MVU Counter example
-cargo run -p ia-cli -- dev examples/counter_mvu.ia
+# Launch live <20ms WASM Hot Reload dev server on the interactive Calculator UI (or Counter MVU)
+cargo run -p ia-cli -- dev examples/calculator_ui.ia
+
+# Scaffold a Web, API, or CLI project, add dependencies with `ia.lock`, and auto-fix diagnostics
+cargo run -p ia-cli -- new my_web_app --template web
+cargo run -p ia-cli -- fix path/to/file.ia
+cargo run -p ia-cli -- watch examples/calculator_ui.ia --fuzz 64
+cargo run -p ia-cli -- mcp init --client claude
 
 # Type, effect, and contract check (human-readable or --json for AI agents)
 cargo run -p ia-cli -- check examples/transfer.ia
@@ -426,6 +459,7 @@ python benchmarks/run_all.py
 - [x] **Milestone 4 — Native AI Ecosystem**: Built-in MCP server (`ia mcp`), LSP 3.17 server (`ia lsp`), and VS Code extension (`editors/vscode/`).
 - [x] **Milestone 5 — Empirical Benchmarks**: Reproducible BPE token efficiency, WASM/Cranelift vs. Rust/Node.js/Python speed benchmarks, and AI self-healing verification suite (`benchmarks/`).
 - [x] **v0.2 — Systems Language Upgrade**: Multi-file `use` + `ia.toml` + `ia new`, generics & trait bounds (monomorphization), `trait`/`impl`/default methods/`Drop` RAII, capturing closures & `list_map`/`filter`/`fold`, match guards & struct patterns, `f"..."` strings + pure string/`[fs]`/`[net]`/`[io]` stdlib, `extern "C"` FFI, free-list zero-leak reclamation (`heap_live_allocs()`), and IR optimization passes (`ia-ir/src/opt.rs`).
+- [x] **v0.3 — Vibe Coding Edition**: First-class tuples & destructuring, `if let`, closure inference + `list_find`/`any`/`all`, `@derive(Show, Json)` + JSON/SHA-256/PRNG/`f64` stdlib, `Channel<T>` + `spawn`/`join`, built-in HTTP/1.1 server (`http_listen`/`accept`/`respond`), `storage_*` & `fs_list_dir`, rich MVU inputs (`input`/`on_submit`/`btn_attrs`), `E0401` auto-patches, `ia fix`/`watch`/`add`/`mcp init` + `ia_fix` MCP tool, upgraded Browser Playground, and **17 verified examples** (including interactive Calculator, Todo, Tic-Tac-Toe & Expense Tracker UIs).
 
 ---
 

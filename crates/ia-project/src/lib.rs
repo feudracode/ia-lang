@@ -60,23 +60,33 @@ pub fn parse_manifest(text: &str, root_dir: &Path) -> Result<IaManifest, String>
                 _ => {}
             },
             "dependencies" => {
-                let dep_path = if val.starts_with('{') && val.ends_with('}') {
+                let resolved_path = if val.starts_with('{') && val.ends_with('}') {
                     let inner = &val[1..val.len() - 1];
-                    let mut found = None;
+                    let mut path_val = None;
+                    let mut git_val = None;
                     for pair in inner.split(',') {
-                        if let Some((dk, dv)) = pair.split_once('=')
-                            && dk.trim() == "path"
-                        {
-                            found = Some(unquote_toml(dv.trim())?);
+                        if let Some((dk, dv)) = pair.split_once('=') {
+                            match dk.trim() {
+                                "path" => path_val = Some(unquote_toml(dv.trim())?),
+                                "git" => git_val = Some(unquote_toml(dv.trim())?),
+                                _ => {}
+                            }
                         }
                     }
-                    found.ok_or_else(|| {
-                        format!("ia.toml:{}: dependency `{key}` missing `path = \"...\"`", idx + 1)
-                    })?
+                    if let Some(p) = path_val {
+                        root_dir.join(p)
+                    } else if git_val.is_some() {
+                        root_dir.join(".ia").join("deps").join(key)
+                    } else {
+                        return Err(format!(
+                            "ia.toml:{}: dependency `{key}` missing `path` or `git`",
+                            idx + 1
+                        ));
+                    }
                 } else {
-                    unquote_toml(val)?
+                    root_dir.join(unquote_toml(val)?)
                 };
-                dependencies.insert(key.to_string(), root_dir.join(dep_path));
+                dependencies.insert(key.to_string(), resolved_path);
             }
             _ => {}
         }
@@ -605,7 +615,9 @@ fn rewrite_module_calls_in_item(item: &mut Item, aliases: &HashMap<String, HashS
 fn rewrite_module_calls_in_block(block: &mut Block, aliases: &HashMap<String, HashSet<String>>) {
     for st in &mut block.stmts {
         match &mut st.kind {
-            StmtKind::Let { value, .. } => rewrite_module_calls_in_expr(value, aliases),
+            StmtKind::Let { value, .. } | StmtKind::LetTuple { value, .. } => {
+                rewrite_module_calls_in_expr(value, aliases)
+            }
             StmtKind::Assign { target, value } => {
                 rewrite_module_calls_in_expr(target, aliases);
                 rewrite_module_calls_in_expr(value, aliases);
@@ -672,7 +684,9 @@ fn rewrite_module_calls_in_expr(expr: &mut Expr, aliases: &HashMap<String, HashS
             }
         }
         ExprKind::Closure { body, .. } => rewrite_module_calls_in_expr(body, aliases),
-        ExprKind::Field { target, .. } => rewrite_module_calls_in_expr(target, aliases),
+        ExprKind::Field { target, .. } | ExprKind::TupleIndex { target, .. } => {
+            rewrite_module_calls_in_expr(target, aliases)
+        }
         ExprKind::Index { target, index } => {
             rewrite_module_calls_in_expr(target, aliases);
             rewrite_module_calls_in_expr(index, aliases);
@@ -693,6 +707,18 @@ fn rewrite_module_calls_in_expr(expr: &mut Expr, aliases: &HashMap<String, HashS
                 rewrite_module_calls_in_expr(el, aliases);
             }
         }
+        ExprKind::IfLet {
+            value,
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            rewrite_module_calls_in_expr(value, aliases);
+            rewrite_module_calls_in_block(then_branch, aliases);
+            if let Some(el) = else_branch {
+                rewrite_module_calls_in_expr(el, aliases);
+            }
+        }
         ExprKind::Match { scrutinee, arms } => {
             rewrite_module_calls_in_expr(scrutinee, aliases);
             for arm in arms {
@@ -707,7 +733,7 @@ fn rewrite_module_calls_in_expr(expr: &mut Expr, aliases: &HashMap<String, HashS
             rewrite_module_calls_in_expr(start, aliases);
             rewrite_module_calls_in_expr(end, aliases);
         }
-        ExprKind::ListLit(items) => {
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
             for it in items {
                 rewrite_module_calls_in_expr(it, aliases);
             }
@@ -841,6 +867,11 @@ fn rename_type_expr(ty: &mut TypeExpr, map: &HashMap<String, String>) {
             }
             rename_type_expr(ret, map);
         }
+        TypeExprKind::Tuple(elems) => {
+            for e in elems {
+                rename_type_expr(e, map);
+            }
+        }
         TypeExprKind::Unit => {}
     }
 }
@@ -857,6 +888,21 @@ fn rename_block(block: &mut Block, map: &HashMap<String, String>, outer_locals: 
                 }
                 rename_expr(value, map, &locals);
                 locals.insert(name.clone());
+            }
+            StmtKind::LetTuple {
+                bindings,
+                ty,
+                value,
+            } => {
+                if let Some(t) = ty {
+                    rename_type_expr(t, map);
+                }
+                rename_expr(value, map, &locals);
+                for (_, name) in bindings {
+                    if name != "_" {
+                        locals.insert(name.clone());
+                    }
+                }
             }
             StmtKind::Assign { target, value } => {
                 rename_expr(target, map, &locals);
@@ -927,7 +973,9 @@ fn rename_expr(expr: &mut Expr, map: &HashMap<String, String>, locals: &HashSet<
             }
             rename_expr(body, map, &clocals);
         }
-        ExprKind::Field { target, .. } => rename_expr(target, map, locals),
+        ExprKind::Field { target, .. } | ExprKind::TupleIndex { target, .. } => {
+            rename_expr(target, map, locals)
+        }
         ExprKind::Index { target, index } => {
             rename_expr(target, map, locals);
             rename_expr(index, map, locals);
@@ -974,6 +1022,20 @@ fn rename_expr(expr: &mut Expr, map: &HashMap<String, String>, locals: &HashSet<
                 rename_expr(el, map, locals);
             }
         }
+        ExprKind::IfLet {
+            pattern,
+            value,
+            then_branch,
+            else_branch,
+        } => {
+            rename_expr(value, map, locals);
+            let mut bl = locals.clone();
+            rename_pattern(pattern, map, &mut bl);
+            rename_block(then_branch, map, &bl);
+            if let Some(el) = else_branch {
+                rename_expr(el, map, locals);
+            }
+        }
         ExprKind::Match { scrutinee, arms } => {
             rename_expr(scrutinee, map, locals);
             for arm in arms {
@@ -990,7 +1052,7 @@ fn rename_expr(expr: &mut Expr, map: &HashMap<String, String>, locals: &HashSet<
             rename_expr(start, map, locals);
             rename_expr(end, map, locals);
         }
-        ExprKind::ListLit(items) => {
+        ExprKind::ListLit(items) | ExprKind::TupleLit(items) => {
             for it in items {
                 rename_expr(it, map, locals);
             }
@@ -1032,12 +1094,27 @@ fn rename_pattern(pat: &mut Pattern, map: &HashMap<String, String>, locals: &mut
                 rename_pattern(fp, map, locals);
             }
         }
+        PatternKind::Tuple(elems) => {
+            for ep in elems {
+                rename_pattern(ep, map, locals);
+            }
+        }
         _ => {}
     }
 }
 
-/// Scaffold a new IA project directory with `ia.toml`, `src/main.ia`, and `src/math.ia`.
-pub fn scaffold_new_project(dir: &Path) -> Result<(), String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProjectTemplate {
+    Cli,
+    Web,
+    Api,
+}
+
+/// Scaffold a new IA project directory with `ia.toml` and starter files for `template`.
+pub fn scaffold_new_project_with_template(
+    dir: &Path,
+    template: ProjectTemplate,
+) -> Result<(), String> {
     let name = dir
         .file_name()
         .and_then(|s| s.to_str())
@@ -1047,7 +1124,11 @@ pub fn scaffold_new_project(dir: &Path) -> Result<(), String> {
     let toml = format!(
         "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nentry = \"src/main.ia\"\n\n[dependencies]\n"
     );
-    let math_ia = r#"pub struct Vec2 {
+    fs::write(dir.join("ia.toml"), toml).map_err(|e| e.to_string())?;
+
+    match template {
+        ProjectTemplate::Cli => {
+            let math_ia = r#"pub struct Vec2 {
     x: i64,
     y: i64,
 }
@@ -1059,8 +1140,8 @@ pub fn clamp_add(a: i64, b: i64, limit: i64) -> i64 [pure]
     min(a + b, limit)
 }
 "#;
-    let main_ia = format!(
-        r#"use math::{{Vec2, clamp_add}}
+            let main_ia = format!(
+                r#"use math::{{Vec2, clamp_add}}
 
 pub fn main() [io] {{
     let p = Vec2 {{ x: 3, y: 4 }}
@@ -1073,11 +1154,287 @@ test "math import works" {{
     assert clamp_add(8, 5, 10) == 10
 }}
 "#
-    );
-    fs::write(dir.join("ia.toml"), toml).map_err(|e| e.to_string())?;
-    fs::write(dir.join("src").join("math.ia"), math_ia).map_err(|e| e.to_string())?;
-    fs::write(dir.join("src").join("main.ia"), main_ia).map_err(|e| e.to_string())?;
+            );
+            fs::write(dir.join("src").join("math.ia"), math_ia).map_err(|e| e.to_string())?;
+            fs::write(dir.join("src").join("main.ia"), main_ia).map_err(|e| e.to_string())?;
+        }
+        ProjectTemplate::Web => {
+            let main_ia = format!(
+                r#"@hot_reload
+pub struct State {{
+    title: str,
+    draft: str,
+    count: i64,
+}}
+
+pub enum Event {{
+    SetDraft(str),
+    SetTitle,
+    Inc,
+    Dec,
+    Reset,
+}}
+
+pub fn init() -> State [pure] {{
+    State {{ title: "{name}", draft: "", count: 0 }}
+}}
+
+pub fn update(state: State, event: Event) -> State [pure] {{
+    match event {{
+        Event::SetDraft(val) => State {{ title: state.title, draft: val, count: state.count }},
+        Event::SetTitle => {{
+            let next_title = if str_len(state.draft) > 0 {{ state.draft }} else {{ state.title }}
+            State {{ title: next_title, draft: "", count: state.count }}
+        }}
+        Event::Inc => State {{ title: state.title, draft: state.draft, count: state.count + 1 }},
+        Event::Dec => State {{ title: state.title, draft: state.draft, count: state.count - 1 }},
+        Event::Reset => State {{ title: state.title, draft: "", count: 0 }},
+    }}
+}}
+
+pub fn view(state: State) -> Html [pure] {{
+    div("ia-card", [
+        el("h2", "", [text(state.title)]),
+        div("ia-count", [text(f"Count: {{state.count}}")]),
+        div("ia-input-row", [
+            input("class=\\"ia-input\\" placeholder=\\"Enter new title...\\"", state.draft, "SetDraft"),
+            btn("Set Title", "SetTitle"),
+        ]),
+        div("ia-actions", [
+            btn("-1", "Dec"),
+            btn("+1", "Inc"),
+            btn("Reset", "Reset"),
+        ]),
+    ])
+}}
+
+test "web mvu counter updates cleanly" {{
+    let mut s = init()
+    s = update(s, Event::Inc)
+    s = update(s, Event::Inc)
+    s = update(s, Event::SetDraft("Live App"))
+    s = update(s, Event::SetTitle)
+    assert s.count == 2
+    assert s.title == "Live App"
+}}
+"#
+            );
+            fs::write(dir.join("src").join("main.ia"), main_ia).map_err(|e| e.to_string())?;
+        }
+        ProjectTemplate::Api => {
+            let main_ia = format!(
+                r#"@derive(Json, Show)
+pub struct HealthResponse {{
+    service: str,
+    status: str,
+    version: i64,
+}}
+
+pub fn route_request(method: str, path: str, _body: str) -> (i64, str) [pure] {{
+    if method == "GET" && path == "/health" {{
+        let payload = HealthResponse {{
+            service: "{name}",
+            status: "ok",
+            version: 1,
+        }}
+        return (200, payload.to_json())
+    }}
+    (404, "{{\"error\":\"not found\"}}")
+}}
+
+pub fn main() [io, net] {{
+    let listener = http_listen("127.0.0.1:0")
+    match listener {{
+        ok(srv) => {{
+            let port = http_local_port(srv)
+            println(f"{name} listening on 127.0.0.1:{{port}}")
+            http_close(srv)
+        }}
+        err(msg) => println(f"listen error: {{msg}}"),
+    }}
+}}
+
+test "api router handles /health and 404" {{
+    let (status, body) = route_request("GET", "/health", "")
+    assert status == 200
+    assert json_is_valid(body)
+    let (miss_status, _) = route_request("GET", "/unknown", "")
+    assert miss_status == 404
+}}
+"#
+            );
+            fs::write(dir.join("src").join("main.ia"), main_ia).map_err(|e| e.to_string())?;
+        }
+    }
     Ok(())
+}
+
+/// Scaffold a new IA project directory using the default CLI multi-file template.
+pub fn scaffold_new_project(dir: &Path) -> Result<(), String> {
+    scaffold_new_project_with_template(dir, ProjectTemplate::Cli)
+}
+
+fn fnv1a_64_hex(bytes: &[u8]) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn compute_dep_checksum(project_root: &Path, dep_key: &str, source_spec: &str, dep_path: Option<&Path>) -> String {
+    let mut material = format!("{dep_key}\n{source_spec}\n").into_bytes();
+    if let Some(p) = dep_path {
+        let abs = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            project_root.join(p)
+        };
+        for rel in ["ia.toml", "src/lib.ia"] {
+            if let Ok(contents) = fs::read(abs.join(rel)) {
+                material.extend_from_slice(rel.as_bytes());
+                material.extend_from_slice(&contents);
+            }
+        }
+    }
+    fnv1a_64_hex(&material)
+}
+
+fn parse_existing_lockfile(lock_text: &str) -> std::collections::BTreeMap<String, (String, String)> {
+    let mut map = std::collections::BTreeMap::new();
+    let mut cur_name: Option<String> = None;
+    let mut cur_source: Option<String> = None;
+    let mut cur_checksum: Option<String> = None;
+
+    let flush = |map: &mut std::collections::BTreeMap<String, (String, String)>,
+                 name: &mut Option<String>,
+                 source: &mut Option<String>,
+                 checksum: &mut Option<String>| {
+        if let (Some(n), Some(s), Some(c)) = (name.take(), source.take(), checksum.take()) {
+            map.insert(n, (s, c));
+        } else {
+            *name = None;
+            *source = None;
+            *checksum = None;
+        }
+    };
+
+    for raw in lock_text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line == "[[package]]" {
+            flush(&mut map, &mut cur_name, &mut cur_source, &mut cur_checksum);
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && let Ok(val) = unquote_toml(v.trim())
+        {
+            match k.trim() {
+                "name" => cur_name = Some(val),
+                "source" => cur_source = Some(val),
+                "checksum" => cur_checksum = Some(val),
+                _ => {}
+            }
+        }
+    }
+    flush(&mut map, &mut cur_name, &mut cur_source, &mut cur_checksum);
+    map
+}
+
+/// Add or update a dependency in `ia.toml` and write/update deterministic `ia.lock`.
+pub fn add_dependency(
+    project_root: &Path,
+    name: &str,
+    dep_path: Option<&Path>,
+    git_url: Option<&str>,
+    rev: Option<&str>,
+) -> Result<PathBuf, String> {
+    let manifest_path = project_root.join("ia.toml");
+    let manifest_src = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("failed to read `{}`: {e}", manifest_path.display()))?;
+
+    if dep_path.is_none() && git_url.is_none() {
+        return Err("expected either `--path <dir>` or `--git <url>`".to_string());
+    }
+
+    let (toml_rhs, lock_source) = if let Some(p) = dep_path {
+        let p_norm = p.to_string_lossy().replace('\\', "/");
+        (
+            format!("{{ path = \"{p_norm}\" }}"),
+            format!("path:{p_norm}"),
+        )
+    } else {
+        let g = git_url.unwrap();
+        let r = rev.unwrap_or("main");
+        (
+            format!("{{ git = \"{g}\", rev = \"{r}\" }}"),
+            format!("git:{g}#{r}"),
+        )
+    };
+    let entry_line = format!("{name} = {toml_rhs}");
+
+    let mut lines: Vec<String> = manifest_src.lines().map(ToString::to_string).collect();
+    let mut deps_idx = None;
+    let mut next_sec_idx = lines.len();
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = strip_toml_comment(line).trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if trimmed == "[dependencies]" {
+                deps_idx = Some(i);
+            } else if deps_idx.is_some() {
+                next_sec_idx = i;
+                break;
+            }
+        }
+    }
+
+    if let Some(start) = deps_idx {
+        let mut replaced = false;
+        for line in &mut lines[start + 1..next_sec_idx] {
+            let trimmed = strip_toml_comment(line).trim();
+            if let Some((k, _)) = trimmed.split_once('=')
+                && k.trim() == name
+            {
+                *line = entry_line.clone();
+                replaced = true;
+                break;
+            }
+        }
+        if !replaced {
+            lines.insert(next_sec_idx, entry_line);
+        }
+    } else {
+        if !lines.is_empty() && !lines.last().unwrap().trim().is_empty() {
+            lines.push(String::new());
+        }
+        lines.push("[dependencies]".to_string());
+        lines.push(entry_line);
+    }
+
+    let mut new_manifest = lines.join("\n");
+    new_manifest.push('\n');
+    fs::write(&manifest_path, new_manifest).map_err(|e| e.to_string())?;
+
+    let lock_path = project_root.join("ia.lock");
+    let mut packages = if let Ok(existing) = fs::read_to_string(&lock_path) {
+        parse_existing_lockfile(&existing)
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    let checksum = compute_dep_checksum(project_root, name, &lock_source, dep_path);
+    packages.insert(name.to_string(), (lock_source, checksum));
+
+    let mut lock_out = String::from("# Auto-generated by `ia add` — do not edit manually\n");
+    for (pkg_name, (src, sum)) in packages {
+        lock_out.push_str(&format!(
+            "\n[[package]]\nname = \"{pkg_name}\"\nsource = \"{src}\"\nchecksum = \"{sum}\"\n"
+        ));
+    }
+    fs::write(&lock_path, lock_out).map_err(|e| e.to_string())?;
+    Ok(lock_path)
 }
 
 #[cfg(test)]
@@ -1159,5 +1516,63 @@ utils = { path = "../utils" }
         assert_eq!(m.version, "0.2.0");
         assert_eq!(m.entry, PathBuf::from("src/app.ia"));
         assert_eq!(m.dependencies.get("utils").unwrap(), Path::new("/proj/../utils"));
+
+        let git_toml = r#"
+[package]
+name = "git_demo"
+
+[dependencies]
+json_kit = { git = "https://example.com/json_kit.git", rev = "v0.3.0" }
+"#;
+        let gm = parse_manifest(git_toml, Path::new("/proj")).expect("git manifest");
+        assert_eq!(
+            gm.dependencies.get("json_kit").unwrap(),
+            Path::new("/proj/.ia/deps/json_kit")
+        );
+    }
+
+    #[test]
+    fn scaffolds_all_templates_and_adds_dependency_with_lockfile() {
+        let base = std::env::temp_dir().join(format!("ia_proj_tpl_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let cli_dir = base.join("cli_app");
+        let web_dir = base.join("web_app");
+        let api_dir = base.join("api_app");
+        let dep_dir = base.join("my_dep");
+
+        scaffold_new_project_with_template(&cli_dir, ProjectTemplate::Cli).unwrap();
+        scaffold_new_project_with_template(&web_dir, ProjectTemplate::Web).unwrap();
+        scaffold_new_project_with_template(&api_dir, ProjectTemplate::Api).unwrap();
+
+        assert!(cli_dir.join("src/math.ia").is_file());
+        assert!(web_dir.join("src/main.ia").is_file());
+        assert!(api_dir.join("src/main.ia").is_file());
+
+        // Create a local dependency crate and add it via `add_dependency`
+        fs::create_dir_all(dep_dir.join("src")).unwrap();
+        fs::write(dep_dir.join("ia.toml"), "[package]\nname = \"my_dep\"\nversion = \"0.1.0\"\n").unwrap();
+        fs::write(
+            dep_dir.join("src/lib.ia"),
+            "pub fn triple(x: i64) -> i64 [pure] { x * 3 }\n",
+        )
+        .unwrap();
+
+        let lock_path = add_dependency(&cli_dir, "my_dep", Some(Path::new("../my_dep")), None, None).unwrap();
+        assert!(lock_path.is_file());
+        let lock_src = fs::read_to_string(&lock_path).unwrap();
+        assert!(lock_src.contains("name = \"my_dep\""));
+        assert!(lock_src.contains("source = \"path:../my_dep\""));
+        assert!(lock_src.contains("checksum = \""));
+
+        // Verify the added dependency resolves in `load_from_path`
+        fs::write(
+            cli_dir.join("src/main.ia"),
+            "use my_dep::triple\npub fn main() [io] { println(triple(7)) }\n",
+        )
+        .unwrap();
+        let loaded = load_from_path(&cli_dir).unwrap();
+        assert!(loaded.diagnostics.is_empty(), "diags: {:?}", loaded.diagnostics);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

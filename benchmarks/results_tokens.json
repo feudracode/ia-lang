@@ -100,6 +100,24 @@
   },
   "surface_compression": [
     {
+      "file": "examples/calculator_ui.ia",
+      "full_tokens": 2434,
+      "surface_tokens": 211,
+      "token_reduction_pct": 91.3,
+      "full_chars": 9152,
+      "surface_chars": 715,
+      "char_reduction_pct": 92.2
+    },
+    {
+      "file": "examples/cli_csv_analyzer.ia",
+      "full_tokens": 944,
+      "surface_tokens": 152,
+      "token_reduction_pct": 83.9,
+      "full_chars": 3377,
+      "surface_chars": 491,
+      "char_reduction_pct": 85.5
+    },
+    {
       "file": "examples/collections_and_memory.ia",
       "full_tokens": 1056,
       "surface_tokens": 116,
@@ -109,6 +127,15 @@
       "char_reduction_pct": 89.1
     },
     {
+      "file": "examples/concurrency_pipeline.ia",
+      "full_tokens": 361,
+      "surface_tokens": 52,
+      "token_reduction_pct": 85.6,
+      "full_chars": 1516,
+      "surface_chars": 174,
+      "char_reduction_pct": 88.5
+    },
+    {
       "file": "examples/counter_mvu.ia",
       "full_tokens": 818,
       "surface_tokens": 122,
@@ -116,6 +143,60 @@
       "full_chars": 3004,
       "surface_chars": 413,
       "char_reduction_pct": 86.3
+    },
+    {
+      "file": "examples/crypto_auth.ia",
+      "full_tokens": 352,
+      "surface_tokens": 81,
+      "token_reduction_pct": 77.0,
+      "full_chars": 1496,
+      "surface_chars": 283,
+      "char_reduction_pct": 81.1
+    },
+    {
+      "file": "examples/expense_tracker_ui.ia",
+      "full_tokens": 1546,
+      "surface_tokens": 154,
+      "token_reduction_pct": 90.0,
+      "full_chars": 6025,
+      "surface_chars": 559,
+      "char_reduction_pct": 90.7
+    },
+    {
+      "file": "examples/game_of_life.ia",
+      "full_tokens": 1035,
+      "surface_tokens": 236,
+      "token_reduction_pct": 77.2,
+      "full_chars": 3030,
+      "surface_chars": 637,
+      "char_reduction_pct": 79.0
+    },
+    {
+      "file": "examples/json_api_server.ia",
+      "full_tokens": 579,
+      "surface_tokens": 108,
+      "token_reduction_pct": 81.3,
+      "full_chars": 2244,
+      "surface_chars": 371,
+      "char_reduction_pct": 83.5
+    },
+    {
+      "file": "examples/kv_store.ia",
+      "full_tokens": 662,
+      "surface_tokens": 217,
+      "token_reduction_pct": 67.2,
+      "full_chars": 2159,
+      "surface_chars": 705,
+      "char_reduction_pct": 67.3
+    },
+    {
+      "file": "examples/markdown_to_html.ia",
+      "full_tokens": 868,
+      "surface_tokens": 91,
+      "token_reduction_pct": 89.5,
+      "full_chars": 3470,
+      "surface_chars": 324,
+      "char_reduction_pct": 90.7
     },
     {
       "file": "examples/shapes_and_fib.ia",
@@ -134,6 +215,24 @@
       "full_chars": 3803,
       "surface_chars": 692,
       "char_reduction_pct": 81.8
+    },
+    {
+      "file": "examples/tic_tac_toe_ui.ia",
+      "full_tokens": 1425,
+      "surface_tokens": 152,
+      "token_reduction_pct": 89.3,
+      "full_chars": 4920,
+      "surface_chars": 503,
+      "char_reduction_pct": 89.8
+    },
+    {
+      "file": "examples/todo_ui.ia",
+      "full_tokens": 1358,
+      "surface_tokens": 159,
+      "token_reduction_pct": 88.3,
+      "full_chars": 5049,
+      "surface_chars": 538,
+      "char_reduction_pct": 89.3
     },
     {
       "file": "examples/transfer.ia",

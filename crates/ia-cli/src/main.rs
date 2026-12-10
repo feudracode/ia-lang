@@ -39,6 +39,24 @@ enum TestTargetArg {
     Both,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum TemplateArg {
+    Cli,
+    Web,
+    Api,
+}
+
+#[derive(Subcommand)]
+enum McpSubCmd {
+    /// Generate ready-to-paste MCP client configuration JSON (`claude`, `cursor`, `antigravity`, `generic`)
+    Init {
+        #[arg(long, default_value = "generic")]
+        client: String,
+        #[arg(long)]
+        write: Option<PathBuf>,
+    },
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Check, type-check, effect-check, and validate contracts in a `.ia` file or `ia.toml` project
@@ -91,9 +109,45 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Scaffold a new multi-file IA project (`ia.toml` + `src/main.ia` + `src/math.ia`)
+    /// Automatically apply compiler-emitted `suggested_patches` to repair `.ia` source code
+    Fix {
+        file: PathBuf,
+        /// Compute fixes without writing changes to disk
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit structured JSON summary
+        #[arg(long)]
+        json: bool,
+    },
+    /// Continuously check, test, and fuzz `.ia` files on every save
+    Watch {
+        file: Option<PathBuf>,
+        #[arg(long, value_enum, default_value = "both")]
+        target: TestTargetArg,
+        #[arg(long, num_args = 0..=1, default_missing_value = "64")]
+        fuzz: Option<usize>,
+        /// Run one check+test pass and exit immediately
+        #[arg(long)]
+        once: bool,
+    },
+    /// Scaffold a new IA project (`cli`, `web`, or `api` template)
     New {
         name: PathBuf,
+        #[arg(long, value_enum, default_value = "cli")]
+        template: TemplateArg,
+    },
+    /// Add a local path or git dependency to `ia.toml` and update `ia.lock`
+    Add {
+        name: String,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        git: Option<String>,
+        #[arg(long)]
+        rev: Option<String>,
+        /// Project directory containing `ia.toml` (defaults to `.`)
+        #[arg(long)]
+        manifest: Option<PathBuf>,
     },
     /// Format a `.ia` file to canonical style
     Fmt {
@@ -121,8 +175,11 @@ enum Cmd {
         #[arg(short, long, default_value_t = 3000)]
         port: u16,
     },
-    /// Run the built-in Model Context Protocol (MCP) server over stdio for AI agents
-    Mcp,
+    /// Run the built-in Model Context Protocol (MCP) server over stdio, or generate config via `ia mcp init`
+    Mcp {
+        #[command(subcommand)]
+        cmd: Option<McpSubCmd>,
+    },
     /// Run the built-in Language Server Protocol (LSP) server over stdio for editors/IDEs
     Lsp,
 }
@@ -223,6 +280,256 @@ fn to_fuzz_target(t: TestTargetArg) -> FuzzTarget {
         TestTargetArg::Native => FuzzTarget::Native,
         TestTargetArg::Both => FuzzTarget::Both,
     }
+}
+
+#[derive(Serialize)]
+pub(crate) struct AutoFixResult {
+    pub ok: bool,
+    pub passes: usize,
+    pub patches_applied: usize,
+    pub remaining_errors: usize,
+    pub diagnostics: Vec<Diagnostic>,
+    pub fixed_source: String,
+}
+
+pub(crate) fn auto_fix_source(file_name: &str, source: &str) -> AutoFixResult {
+    let mut current = source.to_string();
+    let mut passes = 0usize;
+    let mut patches_applied = 0usize;
+    let ends_with_nl = source.ends_with('\n');
+
+    let mut latest_diags = Vec::new();
+    for pass in 1..=8 {
+        passes = pass;
+        let parsed = ia_parser::parse(&current, file_name);
+        let mut diags = parsed.diagnostics;
+        let checked = ia_typeck::check(&parsed.program, &current, file_name);
+        diags.extend(checked.diagnostics);
+
+        let err_count = diags
+            .iter()
+            .filter(|d| d.severity == Severity::Error)
+            .count();
+        latest_diags = diags.clone();
+        if err_count == 0 {
+            break;
+        }
+
+        let mut lines: Vec<String> = current
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l).to_string())
+            .collect();
+        if ends_with_nl && lines.last().is_some_and(String::is_empty) {
+            lines.pop();
+        }
+
+        let mut used_lines = std::collections::HashSet::new();
+        let mut applied_here = 0usize;
+        for d in &diags {
+            if d.severity != Severity::Error {
+                continue;
+            }
+            for patch in &d.suggested_patches {
+                if patch.line == 0 {
+                    continue;
+                }
+                let idx = patch.line - 1;
+                if idx >= lines.len() || used_lines.contains(&idx) {
+                    continue;
+                }
+                if lines[idx] == patch.replace {
+                    lines[idx] = patch.with.clone();
+                    used_lines.insert(idx);
+                    applied_here += 1;
+                    break;
+                } else if !patch.replace.is_empty() && lines[idx].contains(&patch.replace) {
+                    lines[idx] = lines[idx].replacen(&patch.replace, &patch.with, 1);
+                    used_lines.insert(idx);
+                    applied_here += 1;
+                    break;
+                }
+            }
+        }
+
+        if applied_here == 0 {
+            break;
+        }
+        patches_applied += applied_here;
+        current = lines.join("\n");
+        if ends_with_nl || !current.is_empty() {
+            current.push('\n');
+        }
+        if pass == 8 {
+            let p2 = ia_parser::parse(&current, file_name);
+            let mut d2 = p2.diagnostics;
+            d2.extend(ia_typeck::check(&p2.program, &current, file_name).diagnostics);
+            latest_diags = d2;
+        }
+    }
+
+    let remaining_errors = latest_diags
+        .iter()
+        .filter(|d| d.severity == Severity::Error)
+        .count();
+    AutoFixResult {
+        ok: remaining_errors == 0,
+        passes,
+        patches_applied,
+        remaining_errors,
+        diagnostics: latest_diags,
+        fixed_source: current,
+    }
+}
+
+fn collect_watch_files(target: &Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    let mut stack = vec![target.to_path_buf()];
+    while let Some(p) = stack.pop() {
+        if p.is_file() {
+            let keep = p.extension().is_some_and(|e| e == "ia")
+                || p.file_name().is_some_and(|n| n == "ia.toml");
+            if keep {
+                files.push(p);
+            }
+        } else if p.is_dir()
+            && let Ok(entries) = fs::read_dir(&p)
+        {
+            for entry in entries.flatten() {
+                let child = entry.path();
+                let name = child.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if name == "target" || name == ".git" {
+                    continue;
+                }
+                stack.push(child);
+            }
+        }
+    }
+    files.sort();
+    files
+}
+
+fn run_test_and_fuzz(
+    target_path: &Path,
+    target: TestTargetArg,
+    fuzz: Option<usize>,
+    seed: u64,
+    json: bool,
+) -> ExitCode {
+    let include_local = target_path.is_dir()
+        || target_path.file_name().and_then(|s| s.to_str()) == Some("ia.toml");
+    let bundle = match compile_frontend(target_path, include_local) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    if has_errors(&bundle.diags) {
+        print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, json);
+        return ExitCode::FAILURE;
+    }
+    let ir = ia_ir::lower(&bundle.program, &bundle.checked);
+    let mut cases = Vec::new();
+    let mut passed = 0usize;
+    let mut failed = 0usize;
+
+    for t in &ir.tests {
+        let res = match target {
+            TestTargetArg::Wasm => run_module(&ir, &t.export_name, Target::Wasm),
+            TestTargetArg::Native => run_module(&ir, &t.export_name, Target::Native),
+            TestTargetArg::Both => run_parity(&ir, &t.export_name),
+        };
+        match res {
+            Ok(out) if out.trap.is_none() => {
+                passed += 1;
+                cases.push(TestCaseReport {
+                    name: t.display_name.clone(),
+                    ok: true,
+                    error: None,
+                });
+            }
+            Ok(out) => {
+                failed += 1;
+                cases.push(TestCaseReport {
+                    name: t.display_name.clone(),
+                    ok: false,
+                    error: out.trap,
+                });
+            }
+            Err(e) => {
+                failed += 1;
+                cases.push(TestCaseReport {
+                    name: t.display_name.clone(),
+                    ok: false,
+                    error: Some(e),
+                });
+            }
+        }
+    }
+
+    let fuzz_report = if let Some(n) = fuzz.filter(|&n| n > 0) {
+        let cfg = FuzzConfig {
+            cases_per_fn: n,
+            seed,
+            target: to_fuzz_target(target),
+        };
+        match fuzz_contracts(&bundle.program, &bundle.checked, &ir, &cfg) {
+            Ok(rep) => Some(rep),
+            Err(e) => {
+                eprintln!("fuzz error: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let fuzz_ok = fuzz_report.as_ref().is_none_or(|r| r.ok);
+    let all_ok = failed == 0 && fuzz_ok;
+
+    if json {
+        let report = TestSuiteReport {
+            ok: all_ok,
+            passed,
+            failed,
+            cases,
+            fuzz: fuzz_report,
+        };
+        println!("{}", serde_json::to_string_pretty(&report).unwrap());
+    } else {
+        for c in &cases {
+            if c.ok {
+                println!("  PASS  {}", c.name);
+            } else {
+                println!(
+                    "  FAIL  {}: {}",
+                    c.name,
+                    c.error.as_deref().unwrap_or("unknown failure")
+                );
+            }
+        }
+        if let Some(ref fr) = fuzz_report {
+            println!();
+            print_fuzz_human(fr);
+        }
+        println!("\n{passed} passed, {failed} failed");
+    }
+    if all_ok {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
+pub(crate) fn mcp_init_json(_client: &str) -> serde_json::Value {
+    serde_json::json!({
+        "mcpServers": {
+            "ia": {
+                "command": "ia",
+                "args": ["mcp"]
+            }
+        }
+    })
 }
 
 fn main() -> ExitCode {
@@ -368,110 +675,7 @@ fn main() -> ExitCode {
             json,
         } => {
             let path = resolve_target_path(file);
-            let include_local = path.is_dir()
-                || path.file_name().and_then(|s| s.to_str()) == Some("ia.toml");
-            let bundle = match compile_frontend(&path, include_local) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return ExitCode::FAILURE;
-                }
-            };
-            if has_errors(&bundle.diags) {
-                print_diagnostics(&bundle.diags, &bundle.sources, &bundle.entry_source, json);
-                return ExitCode::FAILURE;
-            }
-            let ir = ia_ir::lower(&bundle.program, &bundle.checked);
-            let mut cases = Vec::new();
-            let mut passed = 0usize;
-            let mut failed = 0usize;
-
-            for t in &ir.tests {
-                let res = match target {
-                    TestTargetArg::Wasm => run_module(&ir, &t.export_name, Target::Wasm),
-                    TestTargetArg::Native => run_module(&ir, &t.export_name, Target::Native),
-                    TestTargetArg::Both => run_parity(&ir, &t.export_name),
-                };
-                match res {
-                    Ok(out) if out.trap.is_none() => {
-                        passed += 1;
-                        cases.push(TestCaseReport {
-                            name: t.display_name.clone(),
-                            ok: true,
-                            error: None,
-                        });
-                    }
-                    Ok(out) => {
-                        failed += 1;
-                        cases.push(TestCaseReport {
-                            name: t.display_name.clone(),
-                            ok: false,
-                            error: out.trap,
-                        });
-                    }
-                    Err(e) => {
-                        failed += 1;
-                        cases.push(TestCaseReport {
-                            name: t.display_name.clone(),
-                            ok: false,
-                            error: Some(e),
-                        });
-                    }
-                }
-            }
-
-            let fuzz_report = if let Some(n) = fuzz.filter(|&n| n > 0) {
-                let cfg = FuzzConfig {
-                    cases_per_fn: n,
-                    seed,
-                    target: to_fuzz_target(target),
-                };
-                match fuzz_contracts(&bundle.program, &bundle.checked, &ir, &cfg) {
-                    Ok(rep) => Some(rep),
-                    Err(e) => {
-                        eprintln!("fuzz error: {e}");
-                        return ExitCode::FAILURE;
-                    }
-                }
-            } else {
-                None
-            };
-
-            let fuzz_ok = fuzz_report.as_ref().is_none_or(|r| r.ok);
-            let all_ok = failed == 0 && fuzz_ok;
-
-            if json {
-                let report = TestSuiteReport {
-                    ok: all_ok,
-                    passed,
-                    failed,
-                    cases,
-                    fuzz: fuzz_report,
-                };
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
-            } else {
-                for c in &cases {
-                    if c.ok {
-                        println!("  PASS  {}", c.name);
-                    } else {
-                        println!(
-                            "  FAIL  {}: {}",
-                            c.name,
-                            c.error.as_deref().unwrap_or("unknown failure")
-                        );
-                    }
-                }
-                if let Some(ref fr) = fuzz_report {
-                    println!();
-                    print_fuzz_human(fr);
-                }
-                println!("\n{passed} passed, {failed} failed");
-            }
-            if all_ok {
-                ExitCode::SUCCESS
-            } else {
-                ExitCode::FAILURE
-            }
+            run_test_and_fuzz(&path, target, fuzz, seed, json)
         }
         Cmd::Fuzz {
             file,
@@ -523,21 +727,135 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         }
-        Cmd::New { name } => match ia_project::scaffold_new_project(&name) {
-            Ok(()) => {
-                println!(
-                    "created IA project at `{}` (run `ia test {}` or `ia run {}`)",
-                    name.display(),
-                    name.display(),
-                    name.display()
-                );
-                ExitCode::SUCCESS
+        Cmd::Fix {
+            file,
+            dry_run,
+            json,
+        } => {
+            let src = match fs::read_to_string(&file) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("error: failed to read `{}`: {e}", file.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let res = auto_fix_source(&file.display().to_string(), &src);
+            if !dry_run
+                && res.fixed_source != src
+                && let Err(e) = fs::write(&file, &res.fixed_source)
+            {
+                eprintln!("error: failed to write `{}`: {e}", file.display());
+                return ExitCode::FAILURE;
             }
-            Err(e) => {
-                eprintln!("error: {e}");
+            if json {
+                println!("{}", serde_json::to_string_pretty(&res).unwrap());
+            } else {
+                let verb = if dry_run { "would apply" } else { "applied" };
+                println!(
+                    "{}: {verb} {} patch(es) in {} pass(es); {} remaining error(s)",
+                    file.display(),
+                    res.patches_applied,
+                    res.passes,
+                    res.remaining_errors
+                );
+                if res.remaining_errors > 0 {
+                    let mut map = std::collections::HashMap::new();
+                    map.insert(file.display().to_string(), res.fixed_source.clone());
+                    print_diagnostics(&res.diagnostics, &map, &res.fixed_source, false);
+                }
+            }
+            if res.ok {
+                ExitCode::SUCCESS
+            } else {
                 ExitCode::FAILURE
             }
-        },
+        }
+        Cmd::Watch {
+            file,
+            target,
+            fuzz,
+            once,
+        } => {
+            let watch_target = resolve_target_path(file);
+            let mut run_num = 1usize;
+            println!("watching `{}`...", watch_target.display());
+            let first_code =
+                run_test_and_fuzz(&watch_target, target, fuzz, 0x1A00_C0DE_CAFE_0001, false);
+            if once {
+                return first_code;
+            }
+            let snapshot_mtimes = |root: &Path| -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
+                collect_watch_files(root)
+                    .into_iter()
+                    .map(|p| {
+                        let mt = fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+                        (p, mt)
+                    })
+                    .collect()
+            };
+            let mut prev = snapshot_mtimes(&watch_target);
+            loop {
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                let cur = snapshot_mtimes(&watch_target);
+                if cur != prev {
+                    prev = cur;
+                    run_num += 1;
+                    println!("\n--- change detected (run #{run_num}) ---");
+                    let _ =
+                        run_test_and_fuzz(&watch_target, target, fuzz, 0x1A00_C0DE_CAFE_0001, false);
+                }
+            }
+        }
+        Cmd::New { name, template } => {
+            let tpl = match template {
+                TemplateArg::Cli => ia_project::ProjectTemplate::Cli,
+                TemplateArg::Web => ia_project::ProjectTemplate::Web,
+                TemplateArg::Api => ia_project::ProjectTemplate::Api,
+            };
+            match ia_project::scaffold_new_project_with_template(&name, tpl) {
+                Ok(()) => {
+                    println!(
+                        "created IA project at `{}` (run `ia test {}` or `ia run {}`)",
+                        name.display(),
+                        name.display(),
+                        name.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Cmd::Add {
+            name,
+            path,
+            git,
+            rev,
+            manifest,
+        } => {
+            let root = manifest.unwrap_or_else(|| PathBuf::from("."));
+            match ia_project::add_dependency(
+                &root,
+                &name,
+                path.as_deref(),
+                git.as_deref(),
+                rev.as_deref(),
+            ) {
+                Ok(lock_path) => {
+                    println!(
+                        "added dependency `{name}` to `ia.toml` and updated `{}`",
+                        lock_path.display()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Cmd::Fmt { file, check } => {
             let source = match fs::read_to_string(&file) {
                 Ok(s) => s,
@@ -642,11 +960,34 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
-        Cmd::Mcp => match mcp::run_mcp_stdio() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                eprintln!("mcp server error: {e}");
-                ExitCode::FAILURE
+        Cmd::Mcp { cmd } => match cmd {
+            None => match mcp::run_mcp_stdio() {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("mcp server error: {e}");
+                    ExitCode::FAILURE
+                }
+            },
+            Some(McpSubCmd::Init { client, write }) => {
+                let cfg = mcp_init_json(&client);
+                let text = format!("{}\n", serde_json::to_string_pretty(&cfg).unwrap());
+                if let Some(dest) = write {
+                    if let Some(parent) = dest.parent()
+                        && !parent.as_os_str().is_empty()
+                        && let Err(e) = fs::create_dir_all(parent)
+                    {
+                        eprintln!("error: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    if let Err(e) = fs::write(&dest, &text) {
+                        eprintln!("error: failed to write `{}`: {e}", dest.display());
+                        return ExitCode::FAILURE;
+                    }
+                    println!("wrote {client} MCP config to `{}`", dest.display());
+                } else {
+                    print!("{text}");
+                }
+                ExitCode::SUCCESS
             }
         },
         Cmd::Lsp => match lsp::run_lsp_stdio() {
@@ -656,5 +997,28 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_fix_source_cascades_syntax_effect_and_exhaustive_match() {
+        let broken = r#"function log_plus(x: i64) -> i64 [pure] {
+    println(x)
+    x + 1
+}
+"#;
+        let fixed = auto_fix_source("broken.ia", broken);
+        assert!(fixed.ok, "remaining errors: {:?}", fixed.diagnostics);
+        assert!(fixed.patches_applied >= 2);
+        assert!(fixed.fixed_source.contains("fn log_plus("));
+        assert!(fixed.fixed_source.contains("[io]"));
+
+        let cfg = mcp_init_json("claude");
+        assert_eq!(cfg["mcpServers"]["ia"]["command"], "ia");
+        assert_eq!(cfg["mcpServers"]["ia"]["args"][0], "mcp");
     }
 }

@@ -125,6 +125,7 @@ enum GenVal {
     ResultOk(Ty, Box<GenVal>),
     ResultErr(Ty, Box<GenVal>),
     List(Ty, Vec<GenVal>),
+    Tuple(Vec<(Ty, GenVal)>),
 }
 
 impl GenVal {
@@ -169,6 +170,10 @@ impl GenVal {
                 let ps: Vec<String> = items.iter().map(GenVal::pretty).collect();
                 format!("[{}]", ps.join(", "))
             }
+            GenVal::Tuple(items) => {
+                let ps: Vec<String> = items.iter().map(|(_, v)| v.pretty()).collect();
+                format!("({})", ps.join(", "))
+            }
         }
     }
 }
@@ -190,6 +195,7 @@ fn is_fuzzable(ty: &Ty, checked: &CheckedProgram, depth: usize) -> bool {
                     .all(|(_, fts)| fts.iter().all(|ft| is_fuzzable(ft, checked, depth + 1)))
         }),
         Ty::Option(t) | Ty::List(t) => is_fuzzable(t, checked, depth + 1),
+        Ty::Tuple(ts) => ts.iter().all(|t| is_fuzzable(t, checked, depth + 1)),
         Ty::Result(ok, err) => {
             is_fuzzable(ok, checked, depth + 1) && is_fuzzable(err, checked, depth + 1)
         }
@@ -308,6 +314,13 @@ fn gen_value(ty: &Ty, checked: &CheckedProgram, rng: &mut Rng, case_idx: usize, 
                 .map(|_| gen_value(elem, checked, rng, case_idx, depth + 1))
                 .collect();
             GenVal::List(elem.as_ref().clone(), items)
+        }
+        Ty::Tuple(ts) => {
+            let elems = ts
+                .iter()
+                .map(|t| (t.clone(), gen_value(t, checked, rng, case_idx, depth + 1)))
+                .collect();
+            GenVal::Tuple(elems)
         }
         _ => GenVal::I64(0),
     }
@@ -488,6 +501,35 @@ impl<'a> WrapperBuilder<'a> {
                     }
                 }
                 IrExpr::LocalGet(hdr)
+            }
+            GenVal::Tuple(elems) => {
+                let ptr = self.alloc_local(IrType::I64);
+                let sz = (elems.len().max(1) * 8) as i64;
+                self.body.push(IrStmt::SetLocal {
+                    local: ptr,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::Alloc,
+                        args: vec![IrExpr::ConstI64(sz)],
+                    },
+                });
+                for (i, (fty, fv)) in elems.iter().enumerate() {
+                    let v = self.emit_val(fv);
+                    let off = (i * 8) as i32;
+                    if IrType::slot_type(fty) == IrType::F64 {
+                        self.body.push(IrStmt::StoreF64 {
+                            ptr: IrExpr::LocalGet(ptr),
+                            offset: off,
+                            value: v,
+                        });
+                    } else {
+                        self.body.push(IrStmt::StoreI64 {
+                            ptr: IrExpr::LocalGet(ptr),
+                            offset: off,
+                            value: v,
+                        });
+                    }
+                }
+                IrExpr::LocalGet(ptr)
             }
         }
     }

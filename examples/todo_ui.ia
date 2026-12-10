@@ -1,0 +1,138 @@
+@hot_reload
+pub struct TodoItem {
+    id: i64,
+    text: str,
+    done: bool,
+}
+
+@hot_reload
+pub struct State {
+    draft: str,
+    next_id: i64,
+    filter: str,
+    items: List<TodoItem>,
+}
+
+pub enum Event {
+    SetDraft(str),
+    Add,
+    Toggle(i64),
+    Remove(i64),
+    SetFilter(str),
+    ClearDone,
+}
+
+pub fn init() -> State [pure] {
+    State { draft: "", next_id: 3, filter: "all", items: [TodoItem { id: 1, text: "Ship IA v0.3 Vibe Coding Edition", done: true }, TodoItem { id: 2, text: "Build WebAssembly Calculator UI", done: false }] }
+}
+
+pub fn count_open(items: List<TodoItem>) -> i64 [pure]
+    ensures(r => r >= 0 && r <= list_len(items))
+{
+    let mut open = 0
+    for it in items {
+        if !it.done {
+            open = open + 1
+        }
+    }
+    open
+}
+
+pub fn update(state: State, event: Event) -> State [pure] {
+    match event {
+        Event::SetDraft(v) => State { draft: v, next_id: state.next_id, filter: state.filter, items: state.items },
+        Event::Add => {
+            let trimmed = str_trim(state.draft)
+            if str_len(trimmed) == 0 {
+                return state
+            }
+            let mut next_items: List<TodoItem> = []
+            for it in state.items {
+                list_push(next_items, it)
+            }
+            list_push(next_items, TodoItem { id: state.next_id, text: trimmed, done: false })
+            State { draft: "", next_id: state.next_id + 1, filter: state.filter, items: next_items }
+        },
+        Event::Toggle(target_id) => {
+            let mut next_items: List<TodoItem> = []
+            for it in state.items {
+                if it.id == target_id {
+                    list_push(next_items, TodoItem { id: it.id, text: it.text, done: !it.done })
+                } else {
+                    list_push(next_items, it)
+                }
+            }
+            State { draft: state.draft, next_id: state.next_id, filter: state.filter, items: next_items }
+        },
+        Event::Remove(target_id) => {
+            let next_items = list_filter(state.items, |it: TodoItem| it.id != target_id)
+            State { draft: state.draft, next_id: state.next_id, filter: state.filter, items: next_items }
+        },
+        Event::SetFilter(f) => State { draft: state.draft, next_id: state.next_id, filter: f, items: state.items },
+        Event::ClearDone => {
+            let next_items = list_filter(state.items, |it: TodoItem| !it.done)
+            State { draft: state.draft, next_id: state.next_id, filter: state.filter, items: next_items }
+        },
+    }
+}
+
+pub fn view(state: State) -> Html [pure] {
+    let open = count_open(state.items)
+    let mut rows: List<Html> = []
+    for it in state.items {
+        let show = state.filter == "all"
+        || state.filter == "active" && !it.done
+        || state.filter == "done" && it.done
+        if show {
+            let cls = if it.done {
+                "ia-todo-item ia-todo-done"
+            } else {
+                "ia-todo-item"
+            }
+            let toggle_label = if it.done {
+                "Done"
+            } else {
+                "Open"
+            }
+            let sid = i64_to_str(it.id)
+            list_push(rows, div(cls, [el("span", "", [text(it.text)]), div("ia-actions", [btn_attrs("class=\"ia-pill\"", toggle_label, f"Toggle:{sid}"), btn_attrs("class=\"ia-pill\"", "Delete", f"Remove:{sid}")])]))
+        }
+    }
+    let c_all = if state.filter == "all" {
+        "class=\"ia-pill ia-pill-active\""
+    } else {
+        "class=\"ia-pill\""
+    }
+    let c_act = if state.filter == "active" {
+        "class=\"ia-pill ia-pill-active\""
+    } else {
+        "class=\"ia-pill\""
+    }
+    let c_done = if state.filter == "done" {
+        "class=\"ia-pill ia-pill-active\""
+    } else {
+        "class=\"ia-pill\""
+    }
+    let input_attrs = attrs_join(["class=\"ia-input\"", "placeholder=\"New task (press Enter or Add)...\"", on_submit("Add")])
+    div("ia-todo ia-card", [el("h1", "", [text("IA Todo List")]), div("ia-input-row", [input(input_attrs, state.draft, "SetDraft"), btn("Add", "Add")]), div("ia-filters", [btn_attrs(c_all, "All", "SetFilter:all"), btn_attrs(c_act, "Active", "SetFilter:active"), btn_attrs(c_done, "Done", "SetFilter:done"), btn_attrs("class=\"ia-pill\"", "Clear Done", "ClearDone"), el("span", "style=\"color:var(--muted);font-size:12px;margin-left:auto;\"", [text(f"{open} remaining")])]), div("ia-todo-list", rows)])
+}
+
+pub fn main() [io] {
+    let mut s = init()
+    s = update(s, Event::SetDraft("Deploy Playground"))
+    s = update(s, Event::Add)
+    println(f"Todo items: {list_len(s.items)}, open: {count_open(s.items)}")
+}
+
+test "todo adds toggles filters and removes items" {
+    let mut s = init()
+    assert count_open(s.items) == 1
+    s = update(s, Event::SetDraft("  Write docs  "))
+    s = update(s, Event::Add)
+    assert list_len(s.items) == 3
+    assert count_open(s.items) == 2
+    s = update(s, Event::Toggle(3))
+    assert count_open(s.items) == 1
+    s = update(s, Event::ClearDone)
+    assert list_len(s.items) == 1
+}

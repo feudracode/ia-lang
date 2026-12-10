@@ -1,0 +1,84 @@
+@derive(Json, Show)
+pub struct KvRecord {
+    key: str,
+    val: str,
+}
+
+pub struct KvStore {
+    data: Map<str, str>,
+}
+
+pub fn kv_new() -> KvStore [pure] {
+    KvStore { data: map_new() }
+}
+
+pub fn kv_set(store: KvStore, key: str, val: str) -> KvStore [pure]
+    requires(str_len(key) > 0)
+{
+    map_set(store.data, key, val)
+    store
+}
+
+pub fn kv_get(store: KvStore, key: str) -> Option<str> [pure] {
+    map_get(store.data, key)
+}
+
+pub fn kv_delete(store: KvStore, key: str) -> Option<str> [pure] {
+    map_remove(store.data, key)
+}
+
+pub fn kv_export_lines(store: KvStore, keys: List<str>) -> str [pure] {
+    let mut out = ""
+    for k in keys {
+        if let some(v) = map_get(store.data, k) {
+            let rec = KvRecord { key: k, val: v }
+            out = out + rec.to_json() + "\n"
+        }
+    }
+    out
+}
+
+pub fn kv_import_lines(raw: str) -> Result<KvStore, str> [pure] {
+    let mut store = kv_new()
+    for line in str_split(raw, "\n") {
+        let trimmed = str_trim(line)
+        if trimmed != "" {
+            let rec = KvRecord::from_json(trimmed)?
+            store = kv_set(store, rec.key, rec.val)
+        }
+    }
+    ok(store)
+}
+
+pub fn kv_save_file(path: str, store: KvStore, keys: List<str>) -> Result<unit, str> [fs] {
+    let payload = kv_export_lines(store, keys)
+    fs_write(path, payload)
+}
+
+pub fn kv_load_file(path: str) -> Result<KvStore, str> [fs] {
+    let raw = fs_read(path)?
+    kv_import_lines(raw)
+}
+
+pub fn main() [io] {
+    let mut s = kv_new()
+    s = kv_set(s, "user:1", "Ada")
+    s = kv_set(s, "user:2", "Linus")
+    let snap = kv_export_lines(s, ["user:1", "user:2"])
+    println(snap)
+}
+
+test "kv store roundtrips derived json records" {
+    let mut s = kv_new()
+    s = kv_set(s, "lang", "IA")
+    s = kv_set(s, "target", "WASM+Native")
+    assert kv_get(s, "lang") == some("IA")
+    let dumped = kv_export_lines(s, ["lang", "target"])
+    let restored = match kv_import_lines(dumped) {
+        ok(st) => st,
+        err(_) => kv_new(),
+    }
+    assert kv_get(restored, "target") == some("WASM+Native")
+    assert kv_delete(restored, "lang") == some("IA")
+    assert kv_get(restored, "lang") == none
+}

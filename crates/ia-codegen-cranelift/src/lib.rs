@@ -17,8 +17,9 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use ia_ir::*;
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Result of running a function via native Cranelift JIT.
@@ -33,6 +34,7 @@ struct JitCtx {
     stdout: String,
     trap: Option<String>,
     allocations: HashMap<i64, Box<[u8]>>,
+    storage: HashMap<String, String>,
     live_allocs: i64,
     live_bytes: i64,
 }
@@ -43,6 +45,7 @@ impl JitCtx {
             stdout: String::new(),
             trap: None,
             allocations: HashMap::new(),
+            storage: HashMap::new(),
             live_allocs: 0,
             live_bytes: 0,
         }
@@ -164,11 +167,34 @@ fn alloc_ia_none() -> i64 {
     ptr
 }
 
-/// Minimal dependency-free HTTP/1.1 GET client shared by Cranelift JIT and Wasmtime runtime.
-pub fn http_get_simple(url: &str) -> Result<String, String> {
+fn alloc_ia_str_list(items: &[String]) -> i64 {
+    let cap = items.len().max(4);
+    let hdr = rt_alloc(24);
+    let data = rt_alloc((cap * 8) as i64);
+    unsafe {
+        let h = hdr as *mut u8;
+        std::ptr::copy_nonoverlapping(&(items.len() as i64).to_le_bytes()[0], h, 8);
+        std::ptr::copy_nonoverlapping(&(cap as i64).to_le_bytes()[0], h.add(8), 8);
+        std::ptr::copy_nonoverlapping(&data.to_le_bytes()[0], h.add(16), 8);
+        let d = data as *mut u8;
+        for (i, s) in items.iter().enumerate() {
+            let sp = alloc_ia_str(s);
+            std::ptr::copy_nonoverlapping(&sp.to_le_bytes()[0], d.add(i * 8), 8);
+        }
+    }
+    hdr
+}
+
+/// Minimal dependency-free HTTP/1.1 client shared by Cranelift JIT and Wasmtime runtime.
+pub fn http_request_simple(
+    method: &str,
+    url: &str,
+    body: Option<&str>,
+    content_type: Option<&str>,
+) -> Result<String, String> {
     let rest = url
         .strip_prefix("http://")
-        .ok_or_else(|| "net_http_get supports `http://` URLs only".to_string())?;
+        .ok_or_else(|| "net_http supports `http://` URLs only".to_string())?;
     let (host_port, path) = match rest.find('/') {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
@@ -188,7 +214,13 @@ pub fn http_get_simple(url: &str) -> Result<String, String> {
         .map_err(|e| format!("HTTP connect failed: {e}"))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
-    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n");
+    if let Some(b) = body {
+        let ct = content_type.unwrap_or("text/plain");
+        req.push_str(&format!("Content-Type: {ct}\r\nContent-Length: {}\r\n\r\n{b}", b.len()));
+    } else {
+        req.push_str("\r\n");
+    }
     stream
         .write_all(req.as_bytes())
         .map_err(|e| format!("HTTP write failed: {e}"))?;
@@ -204,6 +236,174 @@ pub fn http_get_simple(url: &str) -> Result<String, String> {
     } else {
         Ok(raw.into_owned())
     }
+}
+
+pub fn http_get_simple(url: &str) -> Result<String, String> {
+    http_request_simple("GET", url, None, None)
+}
+
+pub fn fs_list_dir_sorted(path: &str) -> Result<Vec<String>, String> {
+    let entries = std::fs::read_dir(path).map_err(|e| e.to_string())?;
+    let mut names = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        names.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    names.sort();
+    Ok(names)
+}
+
+struct PendingHttpReq {
+    stream: TcpStream,
+    method: String,
+    path: String,
+    body: String,
+}
+
+struct HttpRegistry {
+    listeners: HashMap<i64, TcpListener>,
+    requests: HashMap<i64, PendingHttpReq>,
+    next_id: i64,
+}
+
+static HTTP_REGISTRY: LazyLock<Mutex<HttpRegistry>> = LazyLock::new(|| {
+    Mutex::new(HttpRegistry {
+        listeners: HashMap::new(),
+        requests: HashMap::new(),
+        next_id: 1,
+    })
+});
+
+pub fn http_listen_shared(addr: &str) -> Result<i64, String> {
+    let listener = TcpListener::bind(addr).map_err(|e| format!("http_listen failed: {e}"))?;
+    let mut reg = HTTP_REGISTRY.lock().unwrap();
+    let id = reg.next_id;
+    reg.next_id += 1;
+    reg.listeners.insert(id, listener);
+    Ok(id)
+}
+
+pub fn http_local_port_shared(srv: i64) -> i64 {
+    let reg = HTTP_REGISTRY.lock().unwrap();
+    reg.listeners
+        .get(&srv)
+        .and_then(|l| l.local_addr().ok())
+        .map(|a| i64::from(a.port()))
+        .unwrap_or(0)
+}
+
+pub fn http_accept_shared(srv: i64) -> Result<i64, String> {
+    let listener = {
+        let reg = HTTP_REGISTRY.lock().unwrap();
+        let l = reg
+            .listeners
+            .get(&srv)
+            .ok_or_else(|| "invalid http server handle".to_string())?;
+        l.try_clone().map_err(|e| e.to_string())?
+    };
+    let (stream, _) = listener.accept().map_err(|e| format!("http_accept failed: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut req_line = String::new();
+    let _ = reader.read_line(&mut req_line);
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("GET").to_string();
+    let raw_target = parts.next().unwrap_or("/");
+    let path = raw_target.split('?').next().unwrap_or("/").to_string();
+
+    let mut content_length: usize = 0;
+    loop {
+        let mut hline = String::new();
+        match reader.read_line(&mut hline) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {
+                if hline == "\r\n" || hline == "\n" {
+                    break;
+                }
+                if let Some((k, v)) = hline.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_length = v.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+        }
+    }
+    let body = if content_length > 0 && content_length <= 8 * 1024 * 1024 {
+        let mut buf = vec![0u8; content_length];
+        let _ = reader.read_exact(&mut buf);
+        String::from_utf8_lossy(&buf).into_owned()
+    } else {
+        String::new()
+    };
+
+    let mut reg = HTTP_REGISTRY.lock().unwrap();
+    let rid = reg.next_id;
+    reg.next_id += 1;
+    reg.requests.insert(
+        rid,
+        PendingHttpReq {
+            stream,
+            method,
+            path,
+            body,
+        },
+    );
+    Ok(rid)
+}
+
+pub fn http_req_field_shared(req: i64, which: u8) -> String {
+    let reg = HTTP_REGISTRY.lock().unwrap();
+    match reg.requests.get(&req) {
+        Some(r) => match which {
+            0 => r.method.clone(),
+            1 => r.path.clone(),
+            _ => r.body.clone(),
+        },
+        None => String::new(),
+    }
+}
+
+pub fn http_respond_shared(
+    req: i64,
+    status: i64,
+    content_type: &str,
+    body: &str,
+) -> Result<(), String> {
+    let mut pending = {
+        let mut reg = HTTP_REGISTRY.lock().unwrap();
+        reg.requests
+            .remove(&req)
+            .ok_or_else(|| "invalid http request handle".to_string())?
+    };
+    let reason = match status {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "OK",
+    };
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    pending
+        .stream
+        .write_all(head.as_bytes())
+        .map_err(|e| e.to_string())?;
+    pending
+        .stream
+        .write_all(body.as_bytes())
+        .map_err(|e| e.to_string())?;
+    pending.stream.flush().map_err(|e| e.to_string())
+}
+
+pub fn http_close_shared(srv: i64) {
+    let mut reg = HTTP_REGISTRY.lock().unwrap();
+    reg.listeners.remove(&srv);
 }
 
 extern "C" fn rt_f64_to_str(v: f64) -> i64 {
@@ -240,12 +440,101 @@ extern "C" fn rt_fs_remove(path_ptr: i64) -> i64 {
     }
 }
 
+extern "C" fn rt_fs_list_dir(path_ptr: i64) -> i64 {
+    let path = unsafe { read_ia_str(path_ptr) };
+    match fs_list_dir_sorted(&path) {
+        Ok(names) => alloc_ia_tagged_1(0, alloc_ia_str_list(&names)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
 extern "C" fn rt_net_http_get(url_ptr: i64) -> i64 {
     let url = unsafe { read_ia_str(url_ptr) };
     match http_get_simple(&url) {
         Ok(body) => alloc_ia_tagged_1(0, alloc_ia_str(&body)),
         Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
     }
+}
+
+extern "C" fn rt_net_http_post(url_ptr: i64, body_ptr: i64, ct_ptr: i64) -> i64 {
+    let url = unsafe { read_ia_str(url_ptr) };
+    let body = unsafe { read_ia_str(body_ptr) };
+    let ct = unsafe { read_ia_str(ct_ptr) };
+    match http_request_simple("POST", &url, Some(&body), Some(&ct)) {
+        Ok(resp) => alloc_ia_tagged_1(0, alloc_ia_str(&resp)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_http_listen(addr_ptr: i64) -> i64 {
+    let addr = unsafe { read_ia_str(addr_ptr) };
+    match http_listen_shared(&addr) {
+        Ok(id) => alloc_ia_tagged_1(0, id),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_http_local_port(srv: i64) -> i64 {
+    http_local_port_shared(srv)
+}
+
+extern "C" fn rt_http_accept(srv: i64) -> i64 {
+    match http_accept_shared(srv) {
+        Ok(rid) => alloc_ia_tagged_1(0, rid),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_http_req_method(req: i64) -> i64 {
+    alloc_ia_str(&http_req_field_shared(req, 0))
+}
+
+extern "C" fn rt_http_req_path(req: i64) -> i64 {
+    alloc_ia_str(&http_req_field_shared(req, 1))
+}
+
+extern "C" fn rt_http_req_body(req: i64) -> i64 {
+    alloc_ia_str(&http_req_field_shared(req, 2))
+}
+
+extern "C" fn rt_http_respond(req: i64, status: i64, ct_ptr: i64, body_ptr: i64) -> i64 {
+    let ct = unsafe { read_ia_str(ct_ptr) };
+    let body = unsafe { read_ia_str(body_ptr) };
+    match http_respond_shared(req, status, &ct, &body) {
+        Ok(()) => alloc_ia_tagged_1(0, 0),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_http_close(srv: i64) -> i64 {
+    http_close_shared(srv);
+    0
+}
+
+extern "C" fn rt_storage_set(k_ptr: i64, v_ptr: i64) -> i64 {
+    let k = unsafe { read_ia_str(k_ptr) };
+    let v = unsafe { read_ia_str(v_ptr) };
+    JIT_CTX.with(|c| {
+        c.borrow_mut().storage.insert(k, v);
+    });
+    0
+}
+
+extern "C" fn rt_storage_get(k_ptr: i64) -> i64 {
+    let k = unsafe { read_ia_str(k_ptr) };
+    let found = JIT_CTX.with(|c| c.borrow().storage.get(&k).cloned());
+    match found {
+        Some(v) => alloc_ia_tagged_1(0, alloc_ia_str(&v)),
+        None => alloc_ia_none(),
+    }
+}
+
+extern "C" fn rt_storage_remove(k_ptr: i64) -> i64 {
+    let k = unsafe { read_ia_str(k_ptr) };
+    JIT_CTX.with(|c| {
+        c.borrow_mut().storage.remove(&k);
+    });
+    0
 }
 
 extern "C" fn rt_env_get(name_ptr: i64) -> i64 {
@@ -346,7 +635,20 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("ia_rt_fs_write", rt_fs_write as *const u8);
     jit_builder.symbol("ia_rt_fs_exists", rt_fs_exists as *const u8);
     jit_builder.symbol("ia_rt_fs_remove", rt_fs_remove as *const u8);
+    jit_builder.symbol("ia_rt_fs_list_dir", rt_fs_list_dir as *const u8);
     jit_builder.symbol("ia_rt_net_http_get", rt_net_http_get as *const u8);
+    jit_builder.symbol("ia_rt_net_http_post", rt_net_http_post as *const u8);
+    jit_builder.symbol("ia_rt_http_listen", rt_http_listen as *const u8);
+    jit_builder.symbol("ia_rt_http_local_port", rt_http_local_port as *const u8);
+    jit_builder.symbol("ia_rt_http_accept", rt_http_accept as *const u8);
+    jit_builder.symbol("ia_rt_http_req_method", rt_http_req_method as *const u8);
+    jit_builder.symbol("ia_rt_http_req_path", rt_http_req_path as *const u8);
+    jit_builder.symbol("ia_rt_http_req_body", rt_http_req_body as *const u8);
+    jit_builder.symbol("ia_rt_http_respond", rt_http_respond as *const u8);
+    jit_builder.symbol("ia_rt_http_close", rt_http_close as *const u8);
+    jit_builder.symbol("ia_rt_storage_set", rt_storage_set as *const u8);
+    jit_builder.symbol("ia_rt_storage_get", rt_storage_get as *const u8);
+    jit_builder.symbol("ia_rt_storage_remove", rt_storage_remove as *const u8);
     jit_builder.symbol("ia_rt_env_get", rt_env_get as *const u8);
     jit_builder.symbol("ia_rt_args_len", rt_args_len as *const u8);
     jit_builder.symbol("ia_rt_args_get", rt_args_get as *const u8);
@@ -415,15 +717,18 @@ pub fn format_f64_canonical(v: f64) -> String {
     }
 }
 
-/// Compile `ir_module` to native machine code in memory via Cranelift JIT
-/// and execute the exported zero-argument function `entry_name`.
-pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult, String> {
+fn create_jit_builder() -> Result<JITBuilder, String> {
     let mut flag_builder = settings::builder();
     flag_builder
         .set("use_colocated_libcalls", "false")
         .map_err(|e| e.to_string())?;
+    let is_pic = if cfg!(target_arch = "x86_64") {
+        "true"
+    } else {
+        "false"
+    };
     flag_builder
-        .set("is_pic", "false")
+        .set("is_pic", is_pic)
         .map_err(|e| e.to_string())?;
     flag_builder
         .set("opt_level", "speed")
@@ -436,6 +741,13 @@ pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult
 
     let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
     register_jit_symbols(&mut jit_builder);
+    Ok(jit_builder)
+}
+
+/// Compile `ir_module` to native machine code in memory via Cranelift JIT
+/// and execute the exported zero-argument function `entry_name`.
+pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult, String> {
+    let jit_builder = create_jit_builder()?;
 
     let mut module = JITModule::new(jit_builder);
     let fn_ids = compile_into_module(&mut module, ir_module, true)?;
@@ -487,24 +799,7 @@ pub fn run_jit_batch(
     ir_module: &IrModule,
     entries: &[String],
 ) -> Result<Vec<NativeRunResult>, String> {
-    let mut flag_builder = settings::builder();
-    flag_builder
-        .set("use_colocated_libcalls", "false")
-        .map_err(|e| e.to_string())?;
-    flag_builder
-        .set("is_pic", "false")
-        .map_err(|e| e.to_string())?;
-    flag_builder
-        .set("opt_level", "speed")
-        .map_err(|e| e.to_string())?;
-
-    let isa_builder = cranelift_native::builder().map_err(|e| e.to_string())?;
-    let isa = isa_builder
-        .finish(settings::Flags::new(flag_builder))
-        .map_err(|e| e.to_string())?;
-
-    let mut jit_builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
-    register_jit_symbols(&mut jit_builder);
+    let jit_builder = create_jit_builder()?;
 
     let mut module = JITModule::new(jit_builder);
     let fn_ids = compile_into_module(&mut module, ir_module, true)?;
@@ -595,7 +890,9 @@ pub const NATIVE_RUNTIME_SHIM_C: &str = r#"
 #else
 #include <sys/time.h>
 #include <sys/socket.h>
+#include <netinet/in.h>
 #include <netdb.h>
+#include <dirent.h>
 #include <unistd.h>
 #endif
 #include <stdint.h>
@@ -796,7 +1093,62 @@ int64_t ia_rt_fs_remove(int64_t path_ptr) {
     return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to remove file"));
 }
 
-int64_t ia_rt_net_http_get(int64_t url_ptr) {
+static int ia_cmp_cstr(const void* a, const void* b) {
+    return strcmp(*(const char* const*)a, *(const char* const*)b);
+}
+
+int64_t ia_rt_fs_list_dir(int64_t path_ptr) {
+    char* path = ia_str_to_cstr(path_ptr);
+    size_t cap = 16, len = 0;
+    char** names = (char**)malloc(cap * sizeof(char*));
+#ifdef _WIN32
+    size_t plen = strlen(path);
+    char* pattern = (char*)malloc(plen + 4);
+    snprintf(pattern, plen + 4, "%s/*", path);
+    WIN32_FIND_DATAA fd;
+    HANDLE h = FindFirstFileA(pattern, &fd);
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) {
+        free(names); free(path);
+        return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to list directory"));
+    }
+    do {
+        if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
+        if (len == cap) { cap *= 2; names = (char**)realloc(names, cap * sizeof(char*)); }
+        names[len++] = _strdup(fd.cFileName);
+    } while (FindNextFileA(h, &fd));
+    FindClose(h);
+#else
+    DIR* d = opendir(path);
+    if (!d) {
+        free(names); free(path);
+        return ia_alloc_tagged_1(1, ia_alloc_cstr("failed to list directory"));
+    }
+    struct dirent* ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (len == cap) { cap *= 2; names = (char**)realloc(names, cap * sizeof(char*)); }
+        names[len++] = strdup(ent->d_name);
+    }
+    closedir(d);
+#endif
+    free(path);
+    if (len > 1) qsort(names, len, sizeof(char*), ia_cmp_cstr);
+    size_t lcap = len < 4 ? 4 : len;
+    int64_t hdr = ia_rt_alloc(24);
+    int64_t data = ia_rt_alloc((int64_t)(lcap * 8));
+    int64_t* hp = (int64_t*)(uintptr_t)hdr;
+    int64_t* dp = (int64_t*)(uintptr_t)data;
+    hp[0] = (int64_t)len; hp[1] = (int64_t)lcap; hp[2] = data;
+    for (size_t i = 0; i < len; i++) {
+        dp[i] = ia_alloc_cstr(names[i]);
+        free(names[i]);
+    }
+    free(names);
+    return ia_alloc_tagged_1(0, hdr);
+}
+
+static int64_t ia_http_request_impl(const char* method, int64_t url_ptr, const char* body, size_t body_len, const char* ct) {
     char* url = ia_str_to_cstr(url_ptr);
     if (strncmp(url, "http://", 7) != 0) {
         free(url);
@@ -843,10 +1195,13 @@ int64_t ia_rt_net_http_get(int64_t url_ptr) {
     }
 #endif
     freeaddrinfo(res);
-    char req[1024];
-    int req_len = snprintf(req, sizeof(req), "GET %s HTTP/1.1\r\nHost: %.*s\r\nConnection: close\r\n\r\n", path, (int)hp_len, rest);
+    char hdr[1536];
+    int hdr_len = body
+        ? snprintf(hdr, sizeof(hdr), "%s %s HTTP/1.1\r\nHost: %.*s\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", method, path, (int)hp_len, rest, ct ? ct : "text/plain", body_len)
+        : snprintf(hdr, sizeof(hdr), "%s %s HTTP/1.1\r\nHost: %.*s\r\nConnection: close\r\n\r\n", method, path, (int)hp_len, rest);
     free(url);
-    send(sock, req, req_len, 0);
+    send(sock, hdr, hdr_len, 0);
+    if (body && body_len > 0) send(sock, body, (int)body_len, 0);
     size_t cap = 4096, len = 0;
     char* buf = (char*)malloc(cap);
     for (;;) {
@@ -862,10 +1217,198 @@ int64_t ia_rt_net_http_get(int64_t url_ptr) {
 #endif
     buf[len] = '\0';
     const char* sep = strstr(buf, "\r\n\r\n");
-    const char* body = sep ? sep + 4 : ((sep = strstr(buf, "\n\n")) ? sep + 2 : buf);
-    int64_t out = ia_alloc_str_bytes(body, len - (size_t)(body - buf));
+    const char* resp_body = sep ? sep + 4 : ((sep = strstr(buf, "\n\n")) ? sep + 2 : buf);
+    int64_t out = ia_alloc_str_bytes(resp_body, len - (size_t)(resp_body - buf));
     free(buf);
     return ia_alloc_tagged_1(0, out);
+}
+
+int64_t ia_rt_net_http_get(int64_t url_ptr) {
+    return ia_http_request_impl("GET", url_ptr, NULL, 0, NULL);
+}
+
+int64_t ia_rt_net_http_post(int64_t url_ptr, int64_t body_ptr, int64_t ct_ptr) {
+    char* body = ia_str_to_cstr(body_ptr);
+    char* ct = ia_str_to_cstr(ct_ptr);
+    int64_t res = ia_http_request_impl("POST", url_ptr, body, strlen(body), ct);
+    free(body); free(ct);
+    return res;
+}
+
+typedef struct { int active; int64_t sock; uint16_t port; } IaHttpSrv;
+typedef struct { int active; int64_t sock; char* method; char* path; char* body; } IaHttpReq;
+static IaHttpSrv g_http_srvs[32];
+static IaHttpReq g_http_reqs[64];
+
+int64_t ia_rt_http_listen(int64_t addr_ptr) {
+    char* addr_s = ia_str_to_cstr(addr_ptr);
+    const char* colon = strrchr(addr_s, ':');
+    int port = colon ? atoi(colon + 1) : 8080;
+    free(addr_s);
+#ifdef _WIN32
+    WSADATA wsa; WSAStartup(MAKEWORD(2, 2), &wsa);
+    SOCKET s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s == INVALID_SOCKET) return ia_alloc_tagged_1(1, ia_alloc_cstr("socket failed"));
+#else
+    int s = socket(AF_INET, SOCK_STREAM, 0);
+    if (s < 0) return ia_alloc_tagged_1(1, ia_alloc_cstr("socket failed"));
+#endif
+    int yes = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&yes, sizeof(yes));
+    struct sockaddr_in sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sin_family = AF_INET;
+    sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    sa.sin_port = htons((uint16_t)port);
+    if (bind(s, (struct sockaddr*)&sa, sizeof(sa)) != 0 || listen(s, 16) != 0) {
+#ifdef _WIN32
+        closesocket(s);
+#else
+        close(s);
+#endif
+        return ia_alloc_tagged_1(1, ia_alloc_cstr("bind/listen failed"));
+    }
+    struct sockaddr_in bound;
+#ifdef _WIN32
+    int blen = sizeof(bound);
+#else
+    socklen_t blen = sizeof(bound);
+#endif
+    uint16_t bport = (uint16_t)port;
+    if (getsockname(s, (struct sockaddr*)&bound, &blen) == 0) bport = ntohs(bound.sin_port);
+    for (int i = 0; i < 32; i++) {
+        if (!g_http_srvs[i].active) {
+            g_http_srvs[i].active = 1;
+            g_http_srvs[i].sock = (int64_t)s;
+            g_http_srvs[i].port = bport;
+            return ia_alloc_tagged_1(0, (int64_t)(i + 1));
+        }
+    }
+    return ia_alloc_tagged_1(1, ia_alloc_cstr("too many http servers"));
+}
+
+int64_t ia_rt_http_local_port(int64_t srv) {
+    if (srv < 1 || srv > 32 || !g_http_srvs[srv - 1].active) return 0;
+    return (int64_t)g_http_srvs[srv - 1].port;
+}
+
+int64_t ia_rt_http_accept(int64_t srv) {
+    if (srv < 1 || srv > 32 || !g_http_srvs[srv - 1].active) return ia_alloc_tagged_1(1, ia_alloc_cstr("invalid server"));
+#ifdef _WIN32
+    SOCKET cs = accept((SOCKET)g_http_srvs[srv - 1].sock, NULL, NULL);
+    if (cs == INVALID_SOCKET) return ia_alloc_tagged_1(1, ia_alloc_cstr("accept failed"));
+#else
+    int cs = accept((int)g_http_srvs[srv - 1].sock, NULL, NULL);
+    if (cs < 0) return ia_alloc_tagged_1(1, ia_alloc_cstr("accept failed"));
+#endif
+    char buf[8192];
+    int n = (int)recv(cs, buf, sizeof(buf) - 1, 0);
+    if (n < 0) n = 0;
+    buf[n] = '\0';
+    char method[32] = "GET";
+    char path[1024] = "/";
+    sscanf(buf, "%31s %1023s", method, path);
+    char* qm = strchr(path, '?');
+    if (qm) *qm = '\0';
+    const char* sep = strstr(buf, "\r\n\r\n");
+    const char* bstart = sep ? sep + 4 : "";
+    for (int i = 0; i < 64; i++) {
+        if (!g_http_reqs[i].active) {
+            g_http_reqs[i].active = 1;
+            g_http_reqs[i].sock = (int64_t)cs;
+#ifdef _WIN32
+            g_http_reqs[i].method = _strdup(method);
+            g_http_reqs[i].path = _strdup(path);
+            g_http_reqs[i].body = _strdup(bstart);
+#else
+            g_http_reqs[i].method = strdup(method);
+            g_http_reqs[i].path = strdup(path);
+            g_http_reqs[i].body = strdup(bstart);
+#endif
+            return ia_alloc_tagged_1(0, (int64_t)(i + 1));
+        }
+    }
+    return ia_alloc_tagged_1(1, ia_alloc_cstr("too many active requests"));
+}
+
+int64_t ia_rt_http_req_method(int64_t req) {
+    if (req < 1 || req > 64 || !g_http_reqs[req - 1].active) return ia_alloc_cstr("");
+    return ia_alloc_cstr(g_http_reqs[req - 1].method);
+}
+int64_t ia_rt_http_req_path(int64_t req) {
+    if (req < 1 || req > 64 || !g_http_reqs[req - 1].active) return ia_alloc_cstr("");
+    return ia_alloc_cstr(g_http_reqs[req - 1].path);
+}
+int64_t ia_rt_http_req_body(int64_t req) {
+    if (req < 1 || req > 64 || !g_http_reqs[req - 1].active) return ia_alloc_cstr("");
+    return ia_alloc_cstr(g_http_reqs[req - 1].body);
+}
+int64_t ia_rt_http_respond(int64_t req, int64_t status, int64_t ct_ptr, int64_t body_ptr) {
+    if (req < 1 || req > 64 || !g_http_reqs[req - 1].active) return ia_alloc_tagged_1(1, ia_alloc_cstr("invalid request"));
+    char* ct = ia_str_to_cstr(ct_ptr);
+    char* body = ia_str_to_cstr(body_ptr);
+    size_t blen = strlen(body);
+    char hdr[512];
+    int hl = snprintf(hdr, sizeof(hdr), "HTTP/1.1 %lld OK\r\nContent-Type: %s\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n", (long long)status, ct, blen);
+#ifdef _WIN32
+    SOCKET cs = (SOCKET)g_http_reqs[req - 1].sock;
+    send(cs, hdr, hl, 0);
+    if (blen > 0) send(cs, body, (int)blen, 0);
+    closesocket(cs);
+#else
+    int cs = (int)g_http_reqs[req - 1].sock;
+    send(cs, hdr, hl, 0);
+    if (blen > 0) send(cs, body, blen, 0);
+    close(cs);
+#endif
+    free(ct); free(body);
+    free(g_http_reqs[req - 1].method);
+    free(g_http_reqs[req - 1].path);
+    free(g_http_reqs[req - 1].body);
+    g_http_reqs[req - 1].active = 0;
+    return ia_alloc_tagged_1(0, 0);
+}
+int64_t ia_rt_http_close(int64_t srv) {
+    if (srv >= 1 && srv <= 32 && g_http_srvs[srv - 1].active) {
+#ifdef _WIN32
+        closesocket((SOCKET)g_http_srvs[srv - 1].sock);
+#else
+        close((int)g_http_srvs[srv - 1].sock);
+#endif
+        g_http_srvs[srv - 1].active = 0;
+    }
+    return 0;
+}
+
+typedef struct { int used; char* k; char* v; } IaKV;
+static IaKV g_kv[256];
+
+int64_t ia_rt_storage_set(int64_t k_ptr, int64_t v_ptr) {
+    char* k = ia_str_to_cstr(k_ptr);
+    char* v = ia_str_to_cstr(v_ptr);
+    for (int i = 0; i < 256; i++) {
+        if (g_kv[i].used && strcmp(g_kv[i].k, k) == 0) { free(g_kv[i].v); free(k); g_kv[i].v = v; return 0; }
+    }
+    for (int i = 0; i < 256; i++) {
+        if (!g_kv[i].used) { g_kv[i].used = 1; g_kv[i].k = k; g_kv[i].v = v; return 0; }
+    }
+    free(k); free(v); return 0;
+}
+int64_t ia_rt_storage_get(int64_t k_ptr) {
+    char* k = ia_str_to_cstr(k_ptr);
+    for (int i = 0; i < 256; i++) {
+        if (g_kv[i].used && strcmp(g_kv[i].k, k) == 0) { free(k); return ia_alloc_tagged_1(0, ia_alloc_cstr(g_kv[i].v)); }
+    }
+    free(k);
+    return ia_alloc_none();
+}
+int64_t ia_rt_storage_remove(int64_t k_ptr) {
+    char* k = ia_str_to_cstr(k_ptr);
+    for (int i = 0; i < 256; i++) {
+        if (g_kv[i].used && strcmp(g_kv[i].k, k) == 0) { free(g_kv[i].k); free(g_kv[i].v); g_kv[i].used = 0; break; }
+    }
+    free(k);
+    return 0;
 }
 
 int64_t ia_rt_env_get(int64_t name_ptr) {
@@ -1123,7 +1666,20 @@ struct RtFuncs {
     fs_write: FuncId,
     fs_exists: FuncId,
     fs_remove: FuncId,
+    fs_list_dir: FuncId,
     net_http_get: FuncId,
+    net_http_post: FuncId,
+    http_listen: FuncId,
+    http_local_port: FuncId,
+    http_accept: FuncId,
+    http_req_method: FuncId,
+    http_req_path: FuncId,
+    http_req_body: FuncId,
+    http_respond: FuncId,
+    http_close: FuncId,
+    storage_set: FuncId,
+    storage_get: FuncId,
+    storage_remove: FuncId,
     env_get: FuncId,
     args_len: FuncId,
     args_get: FuncId,
@@ -1170,7 +1726,35 @@ fn compile_into_module<M: Module>(
         )?,
         fs_exists: declare_rt(module, "ia_rt_fs_exists", &[types::I64], &[types::I64])?,
         fs_remove: declare_rt(module, "ia_rt_fs_remove", &[types::I64], &[types::I64])?,
+        fs_list_dir: declare_rt(module, "ia_rt_fs_list_dir", &[types::I64], &[types::I64])?,
         net_http_get: declare_rt(module, "ia_rt_net_http_get", &[types::I64], &[types::I64])?,
+        net_http_post: declare_rt(
+            module,
+            "ia_rt_net_http_post",
+            &[types::I64, types::I64, types::I64],
+            &[types::I64],
+        )?,
+        http_listen: declare_rt(module, "ia_rt_http_listen", &[types::I64], &[types::I64])?,
+        http_local_port: declare_rt(module, "ia_rt_http_local_port", &[types::I64], &[types::I64])?,
+        http_accept: declare_rt(module, "ia_rt_http_accept", &[types::I64], &[types::I64])?,
+        http_req_method: declare_rt(module, "ia_rt_http_req_method", &[types::I64], &[types::I64])?,
+        http_req_path: declare_rt(module, "ia_rt_http_req_path", &[types::I64], &[types::I64])?,
+        http_req_body: declare_rt(module, "ia_rt_http_req_body", &[types::I64], &[types::I64])?,
+        http_respond: declare_rt(
+            module,
+            "ia_rt_http_respond",
+            &[types::I64, types::I64, types::I64, types::I64],
+            &[types::I64],
+        )?,
+        http_close: declare_rt(module, "ia_rt_http_close", &[types::I64], &[types::I64])?,
+        storage_set: declare_rt(
+            module,
+            "ia_rt_storage_set",
+            &[types::I64, types::I64],
+            &[types::I64],
+        )?,
+        storage_get: declare_rt(module, "ia_rt_storage_get", &[types::I64], &[types::I64])?,
+        storage_remove: declare_rt(module, "ia_rt_storage_remove", &[types::I64], &[types::I64])?,
         env_get: declare_rt(module, "ia_rt_env_get", &[types::I64], &[types::I64])?,
         args_len: declare_rt(module, "ia_rt_args_len", &[], &[types::I64])?,
         args_get: declare_rt(module, "ia_rt_args_get", &[types::I64], &[types::I64])?,
@@ -1880,6 +2464,14 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     let v = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.f64_to_str, &[v])[0]
                 }
+                BuiltinOp::I64ToF64 => {
+                    let v = self.compile_expr(&args[0]);
+                    self.builder.ins().fcvt_from_sint(types::F64, v)
+                }
+                BuiltinOp::F64ToI64 => {
+                    let v = self.compile_expr(&args[0]);
+                    self.builder.ins().fcvt_to_sint_sat(types::I64, v)
+                }
                 BuiltinOp::FsRead => {
                     let p = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.fs_read, &[p])[0]
@@ -1897,9 +2489,67 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                     let p = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.fs_remove, &[p])[0]
                 }
+                BuiltinOp::FsListDir => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.fs_list_dir, &[p])[0]
+                }
                 BuiltinOp::NetHttpGet => {
                     let u = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.net_http_get, &[u])[0]
+                }
+                BuiltinOp::NetHttpPost => {
+                    let u = self.compile_expr(&args[0]);
+                    let b = self.compile_expr(&args[1]);
+                    let c = self.compile_expr(&args[2]);
+                    self.call_rt(self.rt.net_http_post, &[u, b, c])[0]
+                }
+                BuiltinOp::HttpListen => {
+                    let a = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_listen, &[a])[0]
+                }
+                BuiltinOp::HttpLocalPort => {
+                    let s = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_local_port, &[s])[0]
+                }
+                BuiltinOp::HttpAccept => {
+                    let s = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_accept, &[s])[0]
+                }
+                BuiltinOp::HttpReqMethod => {
+                    let r = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_req_method, &[r])[0]
+                }
+                BuiltinOp::HttpReqPath => {
+                    let r = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_req_path, &[r])[0]
+                }
+                BuiltinOp::HttpReqBody => {
+                    let r = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_req_body, &[r])[0]
+                }
+                BuiltinOp::HttpRespond => {
+                    let r = self.compile_expr(&args[0]);
+                    let st = self.compile_expr(&args[1]);
+                    let ct = self.compile_expr(&args[2]);
+                    let b = self.compile_expr(&args[3]);
+                    self.call_rt(self.rt.http_respond, &[r, st, ct, b])[0]
+                }
+                BuiltinOp::HttpClose => {
+                    let s = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_close, &[s])[0]
+                }
+                BuiltinOp::StorageSet => {
+                    let k = self.compile_expr(&args[0]);
+                    let v = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.storage_set, &[k, v])[0]
+                }
+                BuiltinOp::StorageGet => {
+                    let k = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.storage_get, &[k])[0]
+                }
+                BuiltinOp::StorageRemove => {
+                    let k = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.storage_remove, &[k])[0]
                 }
                 BuiltinOp::EnvGet => {
                     let n = self.compile_expr(&args[0]);

@@ -279,6 +279,109 @@ const v2Out = v2Rt.callEntry("main");
 assert.equal(v2Out.trap, null);
 assert.equal(v2Out.stdout, "box:3 sqrt=4.0 leak=0\n");
 
+// 9. v0.3 Real Interactive MVU Examples & Host Storage inside Browser Playground WASM
+const calcSrc = fs.readFileSync(path.join(rootDir, "examples/calculator_ui.ia"), "utf8");
+const calcCompiled = callCompiler("ia_compile_wasm", calcSrc);
+assert.equal(calcCompiled.ok, true, "calculator_ui.ia should compile inside browser WASM");
+let calcHtml = "";
+let calcSnap = null;
+const calcHost = new MvuHost(
+  { addEventListener() {}, set innerHTML(v) { calcHtml = v; } },
+  (snap) => { calcSnap = snap; },
+  (e) => { throw new Error(`unexpected calculator error: ${e}`); }
+);
+await calcHost.load(calcCompiled.bytes, false);
+for (const ev of ["Digit:1", "Digit:2", "Op:+", "Digit:3", "Digit:0", "Equals"]) {
+  calcHost.dispatch(ev);
+}
+assert.ok(calcHtml.includes(">42<"), `expected display 42 in HTML: ${calcHtml}`);
+assert.equal(calcSnap.display, "42");
+assert.deepEqual(calcSnap.history, ["12 + 30 = 42"]);
+// Hot-reload calculator while preserving 42 + history!
+await calcHost.load(calcCompiled.bytes, true);
+assert.equal(calcSnap.display, "42");
+assert.deepEqual(calcSnap.history, ["12 + 30 = 42"]);
+// Division by zero handled gracefully without trapping
+for (const ev of ["Op:/", "Digit:0", "Equals"]) {
+  calcHost.dispatch(ev);
+}
+assert.equal(calcSnap.display, "Error");
+
+const todoSrc = fs.readFileSync(path.join(rootDir, "examples/todo_ui.ia"), "utf8");
+const todoCompiled = callCompiler("ia_compile_wasm", todoSrc);
+assert.equal(todoCompiled.ok, true, "todo_ui.ia should compile inside browser WASM");
+let todoHtml = "";
+let todoSnap = null;
+const todoHost = new MvuHost(
+  { addEventListener() {}, set innerHTML(v) { todoHtml = v; } },
+  (snap) => { todoSnap = snap; },
+  (e) => { throw new Error(`unexpected todo error: ${e}`); }
+);
+await todoHost.load(todoCompiled.bytes, false);
+todoHost.dispatch("SetDraft:Ship Calculator");
+todoHost.dispatch("Add");
+assert.equal(todoSnap.items.length, 3);
+assert.ok(todoHtml.includes("Ship Calculator"));
+todoHost.dispatch("Toggle:3");
+assert.equal(todoSnap.items[2].done, true);
+
+const tttSrc = fs.readFileSync(path.join(rootDir, "examples/tic_tac_toe_ui.ia"), "utf8");
+const tttCompiled = callCompiler("ia_compile_wasm", tttSrc);
+assert.equal(tttCompiled.ok, true, "tic_tac_toe_ui.ia should compile inside browser WASM");
+let tttSnap = null;
+const tttHost = new MvuHost(
+  { addEventListener() {}, set innerHTML(_v) {} },
+  (snap) => { tttSnap = snap; },
+  (e) => { throw new Error(`unexpected ttt error: ${e}`); }
+);
+await tttHost.load(tttCompiled.bytes, false);
+for (const mv of ["Play:0", "Play:3", "Play:1", "Play:4", "Play:2"]) {
+  tttHost.dispatch(mv);
+}
+assert.equal(tttSnap.winner, "X");
+assert.equal(tttSnap.x_wins, 1);
+
+const expSrc = fs.readFileSync(path.join(rootDir, "examples/expense_tracker_ui.ia"), "utf8");
+const expCompiled = callCompiler("ia_compile_wasm", expSrc);
+assert.equal(expCompiled.ok, true, "expense_tracker_ui.ia should compile inside browser WASM");
+let expHtml = "";
+let expSnap = null;
+const expHost = new MvuHost(
+  { addEventListener() {}, set innerHTML(v) { expHtml = v; } },
+  (snap) => { expSnap = snap; },
+  (e) => { throw new Error(`unexpected expense error: ${e}`); }
+);
+await expHost.load(expCompiled.bytes, false);
+expHost.dispatch("SetLabel:Bonus");
+expHost.dispatch("SetAmount:150.5");
+expHost.dispatch("AddTransaction");
+assert.equal(expSnap.items.length, 3);
+assert.ok(expHtml.includes("Bonus"));
+
+// Storage + @derive(Json, Show) + hash_sha256 inside browser WASM
+const storageJsonSrc = `
+@derive(Json, Show)
+pub struct Prefs { theme: str, zoom: i64 }
+pub fn main() [io] {
+    let p = Prefs { theme: "midnight", zoom: 110 }
+    storage_set("prefs", p.to_json())
+    let raw = match storage_get("prefs") { some(s) => s, none => "{}" }
+    let ok_theme = match Prefs::from_json(raw) { ok(v) => v.theme, err(_) => "err" }
+    storage_remove("prefs")
+    let after = match storage_get("prefs") { some(_) => "kept", none => "gone" }
+    println(f"{ok_theme}:{after}:{hash_sha256(\"abc\")}")
+}
+`;
+const sjCompiled = callCompiler("ia_compile_wasm", storageJsonSrc);
+assert.equal(sjCompiled.ok, true, "storage+json+sha256 snippet should compile");
+const sjRt = await instantiateIaWasm(sjCompiled.bytes);
+const sjOut = sjRt.callEntry("main");
+assert.equal(sjOut.trap, null);
+assert.equal(
+  sjOut.stdout,
+  "midnight:gone:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\n"
+);
+
 console.log(
   `PASS: Browser Playground WASM (${(compilerBytes.length / 1024).toFixed(1)} KiB) verified end-to-end! ` +
   `transfer compile=${compileMs.toFixed(2)}ms, MVU hot-reload+schema-hydration=${reloadMs.toFixed(2)}ms`

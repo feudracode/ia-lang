@@ -56,7 +56,7 @@
       "category": "exhaustiveness",
       "expected_signal": "E0401",
       "observed_signal": "E0401",
-      "patches_applied": 0,
+      "patches_applied": 1,
       "initial_ok": false,
       "repaired_ok": true
     },

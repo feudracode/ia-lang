@@ -1,0 +1,59 @@
+pub fn run_pipeline(count: i64) -> (i64, i64) [pure]
+    requires(count >= 0 && count <= 500)
+    ensures(r => r.0 == count)
+{
+    let raw_ch: Channel<i64> = chan_new()
+    let sq_ch: Channel<i64> = chan_new()
+    let producer = spawn(|| {
+        let mut i = 1
+        while i <= count {
+            chan_send(raw_ch, i)
+            i = i + 1
+        }
+        chan_close(raw_ch)
+        count
+    })
+    let worker = spawn(|| {
+        let mut processed = 0
+        let mut active = true
+        while active {
+            match chan_recv(raw_ch) {
+                some(v) => {
+                    chan_send(sq_ch, v * v)
+                    processed = processed + 1
+                },
+                none => {
+                    active = false
+                },
+            }
+        }
+        chan_close(sq_ch)
+        processed
+    })
+    let _p = join(producer)
+    let handled = join(worker)
+    let mut total = 0
+    let mut active = true
+    while active {
+        if let some(val) = chan_recv(sq_ch) {
+            total = total + val
+        } else {
+            active = false
+        }
+    }
+    (handled, total)
+}
+
+pub fn main() [io] {
+    let (handled, sum_sq) = run_pipeline(10)
+    println(f"Processed {handled} items across 2 channels -> sum of squares = {sum_sq}")
+}
+
+test "pipeline computes exact sum of squares across concurrent stages" {
+    let (n1, s1) = run_pipeline(5)
+    assert n1 == 5
+    assert s1 == 55
+    let (n2, s2) = run_pipeline(10)
+    assert n2 == 10
+    assert s2 == 385
+}

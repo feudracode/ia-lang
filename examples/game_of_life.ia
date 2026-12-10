@@ -1,0 +1,105 @@
+pub fn cell_idx(w: i64, h: i64, x: i64, y: i64) -> i64 [pure]
+    requires(w > 0 && h > 0)
+    ensures(r => r >= 0 && r < w * h)
+{
+    let wx = (x % w + w) % w
+    let wy = (y % h + h) % h
+    wy * w + wx
+}
+
+pub fn get_cell(buf: Buffer, w: i64, h: i64, x: i64, y: i64) -> i64 [pure]
+    requires(w > 0 && h > 0 && buf_len(buf) >= w * h)
+{
+    let idx = cell_idx(w, h, x, y)
+    let one: u64 = 1
+    if buf_get_u8(buf, idx) == one {
+        1
+    } else {
+        0
+    }
+}
+
+pub fn set_cell(buf: Buffer, w: i64, h: i64, x: i64, y: i64, alive: bool) [pure]
+    requires(w > 0 && h > 0 && buf_len(buf) >= w * h)
+{
+    let idx = cell_idx(w, h, x, y)
+    let v: u64 = if alive {
+        1
+    } else {
+        0
+    }
+    buf_set_u8(buf, idx, v)
+}
+
+pub fn step_generation(src: Buffer, dst: Buffer, w: i64, h: i64) -> i64 [pure]
+    requires(w > 0 && h > 0 && buf_len(src) >= w * h && buf_len(dst) >= w * h)
+    ensures(r => r >= 0 && r <= w * h)
+{
+    let mut alive_count = 0
+    let mut y = 0
+    while y < h {
+        let mut x = 0
+        while x < w {
+            let mut n = get_cell(src, w, h, x - 1, y - 1) + get_cell(src, w, h, x, y - 1)
+            n = n + get_cell(src, w, h, x + 1, y - 1) + get_cell(src, w, h, x - 1, y)
+            n = n + get_cell(src, w, h, x + 1, y) + get_cell(src, w, h, x - 1, y + 1)
+            n = n + get_cell(src, w, h, x, y + 1) + get_cell(src, w, h, x + 1, y + 1)
+            let cur = get_cell(src, w, h, x, y)
+            let next_alive = if cur == 1 {
+                n == 2 || n == 3
+            } else {
+                n == 3
+            }
+            set_cell(dst, w, h, x, y, next_alive)
+            if next_alive {
+                alive_count = alive_count + 1
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    alive_count
+}
+
+pub fn main() [io] {
+    let w = 8
+    let h = 8
+    let arena = arena_new(4096)
+    let mut cur = arena_alloc(arena, w * h)
+    let mut nxt = arena_alloc(arena, w * h)
+    set_cell(cur, w, h, 3, 4, true)
+    set_cell(cur, w, h, 4, 4, true)
+    set_cell(cur, w, h, 5, 4, true)
+    let mut gen = 0
+    while gen < 4 {
+        let live = step_generation(cur, nxt, w, h)
+        println(f"gen {gen + 1}: live={live}")
+        let tmp = cur
+        cur = nxt
+        nxt = tmp
+        gen = gen + 1
+    }
+    arena_reset(arena)
+}
+
+test "blinker oscillates with period 2 in zero-gc arena" {
+    let w = 6
+    let h = 6
+    let arena = arena_new(2048)
+    let b0 = arena_alloc(arena, w * h)
+    let b1 = arena_alloc(arena, w * h)
+    set_cell(b0, w, h, 1, 2, true)
+    set_cell(b0, w, h, 2, 2, true)
+    set_cell(b0, w, h, 3, 2, true)
+    let live1 = step_generation(b0, b1, w, h)
+    assert live1 == 3
+    assert get_cell(b1, w, h, 2, 1) == 1
+    assert get_cell(b1, w, h, 2, 2) == 1
+    assert get_cell(b1, w, h, 2, 3) == 1
+    let live2 = step_generation(b1, b0, w, h)
+    assert live2 == 3
+    assert get_cell(b0, w, h, 1, 2) == 1
+    assert get_cell(b0, w, h, 2, 2) == 1
+    assert get_cell(b0, w, h, 3, 2) == 1
+    arena_reset(arena)
+}

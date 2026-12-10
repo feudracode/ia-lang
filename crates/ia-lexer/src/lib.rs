@@ -596,11 +596,16 @@ impl<'a> Lexer<'a> {
             };
         }
 
+        let after_dot = self
+            .tokens
+            .last()
+            .is_some_and(|t| matches!(t.kind, TokenKind::Dot));
         let mut is_float = false;
         while let Some(b) = self.peek() {
             if b.is_ascii_digit() || b == b'_' {
                 self.advance_char();
             } else if b == b'.'
+                && !after_dot
                 && !is_float
                 && self.peek_next().is_some_and(|n| n.is_ascii_digit())
             {

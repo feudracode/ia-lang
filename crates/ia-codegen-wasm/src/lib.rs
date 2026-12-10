@@ -53,6 +53,8 @@ fn intern_type(
     idx
 }
 
+const NUM_OPT_BUILTINS: usize = 23;
+
 fn optional_builtin_slot(op: BuiltinOp) -> Option<usize> {
     match op {
         BuiltinOp::F64ToStr => Some(0),
@@ -65,13 +67,26 @@ fn optional_builtin_slot(op: BuiltinOp) -> Option<usize> {
         BuiltinOp::ArgsLen => Some(7),
         BuiltinOp::ArgsGet => Some(8),
         BuiltinOp::ClockMs => Some(9),
+        BuiltinOp::FsListDir => Some(10),
+        BuiltinOp::NetHttpPost => Some(11),
+        BuiltinOp::HttpListen => Some(12),
+        BuiltinOp::HttpLocalPort => Some(13),
+        BuiltinOp::HttpAccept => Some(14),
+        BuiltinOp::HttpReqMethod => Some(15),
+        BuiltinOp::HttpReqPath => Some(16),
+        BuiltinOp::HttpReqBody => Some(17),
+        BuiltinOp::HttpRespond => Some(18),
+        BuiltinOp::HttpClose => Some(19),
+        BuiltinOp::StorageSet => Some(20),
+        BuiltinOp::StorageGet => Some(21),
+        BuiltinOp::StorageRemove => Some(22),
         _ => None,
     }
 }
 
 fn scan_stmts_for_wasm_needs(
     stmts: &[IrStmt],
-    used_opt: &mut [bool; 10],
+    used_opt: &mut [bool; NUM_OPT_BUILTINS],
     indirect_sigs: &mut Vec<(Vec<IrType>, IrType)>,
 ) {
     for s in stmts {
@@ -110,7 +125,7 @@ fn scan_stmts_for_wasm_needs(
 
 fn scan_expr_for_wasm_needs(
     expr: &IrExpr,
-    used_opt: &mut [bool; 10],
+    used_opt: &mut [bool; NUM_OPT_BUILTINS],
     indirect_sigs: &mut Vec<(Vec<IrType>, IrType)>,
 ) {
     match expr {
@@ -171,7 +186,7 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
     let heap_start: i32 = align_up_8((base_offset as usize + data_bytes.len()).max(64)) as i32;
 
     // Scan IR for optional host imports and CallIndirect signatures
-    let mut used_opt = [false; 10];
+    let mut used_opt = [false; NUM_OPT_BUILTINS];
     let mut indirect_sigs = Vec::new();
     for func in &module.functions {
         scan_stmts_for_wasm_needs(&func.body, &mut used_opt, &mut indirect_sigs);
@@ -225,7 +240,7 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
     let mut next_import_idx: u32 = 7;
 
     // Optional host imports
-    let opt_defs: [(&str, Vec<ValType>, Vec<ValType>); 10] = [
+    let opt_defs: [(&str, Vec<ValType>, Vec<ValType>); NUM_OPT_BUILTINS] = [
         ("f64_to_str", vec![ValType::F64], vec![ValType::I64]),
         ("fs_read", vec![ValType::I64], vec![ValType::I64]),
         ("fs_write", vec![ValType::I64, ValType::I64], vec![ValType::I64]),
@@ -236,8 +251,29 @@ pub fn compile_wasm(module: &IrModule) -> Result<Vec<u8>, String> {
         ("args_len", vec![], vec![ValType::I64]),
         ("args_get", vec![ValType::I64], vec![ValType::I64]),
         ("clock_ms", vec![], vec![ValType::I64]),
+        ("fs_list_dir", vec![ValType::I64], vec![ValType::I64]),
+        (
+            "net_http_post",
+            vec![ValType::I64, ValType::I64, ValType::I64],
+            vec![ValType::I64],
+        ),
+        ("http_listen", vec![ValType::I64], vec![ValType::I64]),
+        ("http_local_port", vec![ValType::I64], vec![ValType::I64]),
+        ("http_accept", vec![ValType::I64], vec![ValType::I64]),
+        ("http_req_method", vec![ValType::I64], vec![ValType::I64]),
+        ("http_req_path", vec![ValType::I64], vec![ValType::I64]),
+        ("http_req_body", vec![ValType::I64], vec![ValType::I64]),
+        (
+            "http_respond",
+            vec![ValType::I64, ValType::I64, ValType::I64, ValType::I64],
+            vec![ValType::I64],
+        ),
+        ("http_close", vec![ValType::I64], vec![ValType::I64]),
+        ("storage_set", vec![ValType::I64, ValType::I64], vec![ValType::I64]),
+        ("storage_get", vec![ValType::I64], vec![ValType::I64]),
+        ("storage_remove", vec![ValType::I64], vec![ValType::I64]),
     ];
-    let mut opt_imports: [Option<u32>; 10] = [None; 10];
+    let mut opt_imports: [Option<u32>; NUM_OPT_BUILTINS] = [None; NUM_OPT_BUILTINS];
     for (slot, ((name, params, results), used)) in opt_defs.into_iter().zip(used_opt).enumerate() {
         if used {
             let tidx = intern_type(&mut types, &mut type_map, &mut next_type_idx, params, results);
@@ -984,7 +1020,7 @@ struct FnEmitter<'a> {
     /// Stack of `(continue_depth, break_depth)` recorded at entry to each `Loop`.
     loop_depths: Vec<(u32, u32)>,
     type_map: &'a HashMap<SigKey, u32>,
-    opt_imports: &'a [Option<u32>; 10],
+    opt_imports: &'a [Option<u32>; NUM_OPT_BUILTINS],
     extern_fn_indices: &'a [u32],
     helper_alloc: u32,
     helper_free: u32,
@@ -1372,12 +1408,33 @@ impl<'a> FnEmitter<'a> {
                     self.emit_expr(&args[1]);
                     self.wasm_fn.instruction(&W::Call(self.helper_max_i64));
                 }
+                BuiltinOp::I64ToF64 => {
+                    self.emit_expr(&args[0]);
+                    self.wasm_fn.instruction(&W::F64ConvertI64S);
+                }
+                BuiltinOp::F64ToI64 => {
+                    self.emit_expr(&args[0]);
+                    self.wasm_fn.instruction(&W::I64TruncSatF64S);
+                }
                 BuiltinOp::F64ToStr
                 | BuiltinOp::FsRead
                 | BuiltinOp::FsWrite
                 | BuiltinOp::FsExists
                 | BuiltinOp::FsRemove
+                | BuiltinOp::FsListDir
                 | BuiltinOp::NetHttpGet
+                | BuiltinOp::NetHttpPost
+                | BuiltinOp::HttpListen
+                | BuiltinOp::HttpLocalPort
+                | BuiltinOp::HttpAccept
+                | BuiltinOp::HttpReqMethod
+                | BuiltinOp::HttpReqPath
+                | BuiltinOp::HttpReqBody
+                | BuiltinOp::HttpRespond
+                | BuiltinOp::HttpClose
+                | BuiltinOp::StorageSet
+                | BuiltinOp::StorageGet
+                | BuiltinOp::StorageRemove
                 | BuiltinOp::EnvGet
                 | BuiltinOp::ArgsLen
                 | BuiltinOp::ArgsGet

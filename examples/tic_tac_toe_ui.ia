@@ -1,0 +1,178 @@
+@hot_reload
+pub struct State {
+    board: List<str>,
+    turn: str,
+    winner: str,
+    x_wins: i64,
+    o_wins: i64,
+    draws: i64,
+}
+
+pub enum Event {
+    Play(i64),
+    NewRound,
+    ResetAll,
+}
+
+pub fn empty_board() -> List<str> [pure]
+    ensures(r => list_len(r) == 9)
+{
+    ["", "", "", "", "", "", "", "", ""]
+}
+
+pub fn init() -> State [pure] {
+    State { board: empty_board(), turn: "X", winner: "", x_wins: 0, o_wins: 0, draws: 0 }
+}
+
+fn check_line(b: List<str>, a: i64, k: i64, c: i64) -> str [pure] {
+    let va = match list_get(b, a) {
+        some(v) => v,
+        none => "",
+    }
+    let vk = match list_get(b, k) {
+        some(v) => v,
+        none => "",
+    }
+    let vc = match list_get(b, c) {
+        some(v) => v,
+        none => "",
+    }
+    if va != "" && va == vk && vk == vc {
+        va
+    } else {
+        ""
+    }
+}
+
+pub fn detect_winner(b: List<str>) -> str [pure]
+    requires(list_len(b) == 9)
+{
+    let lines = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6)]
+    for line in lines {
+        let (a, k, c) = line
+        let w = check_line(b, a, k, c)
+        if w != "" {
+            return w
+        }
+    }
+    let mut full = true
+    for cell in b {
+        if cell == "" {
+            full = false
+        }
+    }
+    if full {
+        "Draw"
+    } else {
+        ""
+    }
+}
+
+pub fn update(state: State, event: Event) -> State [pure] {
+    match event {
+        Event::NewRound => State { board: empty_board(), turn: "X", winner: "", x_wins: state.x_wins, o_wins: state.o_wins, draws: state.draws },
+        Event::ResetAll => init(),
+        Event::Play(idx) => {
+            if state.winner != "" || idx < 0 || idx >= 9 {
+                return state
+            }
+            let cur = match list_get(state.board, idx) {
+                some(v) => v,
+                none => "?",
+            }
+            if cur != "" {
+                return state
+            }
+            let mut next_board: List<str> = []
+            let mut i = 0
+            while i < 9 {
+                if i == idx {
+                    list_push(next_board, state.turn)
+                } else if let some(v) = list_get(state.board, i) {
+                    list_push(next_board, v)
+                }
+                i = i + 1
+            }
+            let w = detect_winner(next_board)
+            let x_w = if w == "X" {
+                state.x_wins + 1
+            } else {
+                state.x_wins
+            }
+            let o_w = if w == "O" {
+                state.o_wins + 1
+            } else {
+                state.o_wins
+            }
+            let dr = if w == "Draw" {
+                state.draws + 1
+            } else {
+                state.draws
+            }
+            let next_turn = if state.turn == "X" {
+                "O"
+            } else {
+                "X"
+            }
+            State { board: next_board, turn: next_turn, winner: w, x_wins: x_w, o_wins: o_w, draws: dr }
+        },
+    }
+}
+
+pub fn view(state: State) -> Html [pure] {
+    let status = if state.winner == "Draw" {
+        "Round ended in a Draw!"
+    } else if state.winner != "" {
+        f"Player {state.winner} wins!"
+    } else {
+        f"Next Turn: {state.turn}"
+    }
+    let mut cells: List<Html> = []
+    let mut i = 0
+    while i < 9 {
+        let mark = match list_get(state.board, i) {
+            some(v) => v,
+            none => "",
+        }
+        let label = if mark == "" {
+            " "
+        } else {
+            mark
+        }
+        let extra = if mark == "X" {
+            " ia-ttt-x"
+        } else if mark == "O" {
+            " ia-ttt-o"
+        } else {
+            ""
+        }
+        let cls = f"class=\"ia-ttt-cell{extra}\""
+        let sid = i64_to_str(i)
+        list_push(cells, btn_attrs(cls, label, f"Play:{sid}"))
+        i = i + 1
+    }
+    div("ia-card", [el("h1", "", [text("Tic-Tac-Toe")]), div("ia-ttt-scores", [el("span", "class=\"ia-pill\"", [text(f"X Wins: {state.x_wins}")]), el("span", "class=\"ia-pill\"", [text(f"O Wins: {state.o_wins}")]), el("span", "class=\"ia-pill\"", [text(f"Draws: {state.draws}")])]), div("ia-ttt-status", [text(status)]), div("ia-ttt-board", cells), div("ia-actions", [btn("New Round", "NewRound"), btn("Reset Scoreboard", "ResetAll")])])
+}
+
+pub fn main() [io] {
+    let mut s = init()
+    s = update(s, Event::Play(0))
+    s = update(s, Event::Play(3))
+    s = update(s, Event::Play(1))
+    s = update(s, Event::Play(4))
+    s = update(s, Event::Play(2))
+    println(f"Winner: {s.winner}")
+}
+
+test "tic tac toe detects wins and ignores occupied squares" {
+    let mut s = init()
+    s = update(s, Event::Play(0))
+    s = update(s, Event::Play(0))
+    assert s.turn == "O"
+    s = update(s, Event::Play(3))
+    s = update(s, Event::Play(1))
+    s = update(s, Event::Play(4))
+    s = update(s, Event::Play(2))
+    assert s.winner == "X"
+    assert s.x_wins == 1
+}

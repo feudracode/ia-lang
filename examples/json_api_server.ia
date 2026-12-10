@@ -1,0 +1,71 @@
+@derive(Json, Show)
+pub struct TaskPayload {
+    id: i64,
+    title: str,
+    done: bool,
+}
+
+@derive(Json, Show)
+pub struct ApiError {
+    error: str,
+}
+
+pub fn route_request(method: str, path: str, body: str) -> (i64, str) [pure] {
+    if method == "GET" && path == "/health" {
+        return (200, "{\"status\":\"ok\",\"engine\":\"ia-http\"}")
+    }
+    if method == "POST" && path == "/tasks" {
+        match TaskPayload::from_json(body) {
+            ok(task) => {
+                let normalized = TaskPayload { id: task.id, title: str_trim(task.title), done: task.done }
+                return (201, normalized.to_json())
+            },
+            err(msg) => {
+                let e = ApiError { error: msg }
+                return (400, e.to_json())
+            },
+        }
+    }
+    let nf = ApiError { error: f"route not found: {method} {path}" }
+    (404, nf.to_json())
+}
+
+pub fn serve_requests(addr: str, max_requests: i64) -> Result<i64, str> [net]
+    requires(max_requests >= 0)
+{
+    let srv = http_listen(addr)?
+    let mut served = 0
+    while served < max_requests {
+        let req = http_accept(srv)?
+        let method = http_req_method(req)
+        let path = http_req_path(req)
+        let body = http_req_body(req)
+        let (status, resp_json) = route_request(method, path, body)
+        http_respond(req, status, "application/json", resp_json)?
+        served = served + 1
+    }
+    http_close(srv)
+    ok(served)
+}
+
+pub fn main() [io] {
+    let (status, json) = route_request("POST", "/tasks", "{\"id\":7,\"title\":\" Ship API \",\"done\":false}")
+    println(f"HTTP {status}: {json}")
+}
+
+test "router serializes and deserializes derived json" {
+    let (s_health, b_health) = route_request("GET", "/health", "")
+    assert s_health == 200
+    assert json_is_valid(b_health)
+    let (s_post, b_post) = route_request("POST", "/tasks", "{\"id\":42,\"title\":\"  Learn IA  \",\"done\":true}")
+    assert s_post == 201
+    if let ok(parsed) = TaskPayload::from_json(b_post) {
+        assert parsed.id == 42
+        assert parsed.title == "Learn IA"
+        assert parsed.done == true
+    } else {
+        assert false
+    }
+    let (s_bad, _) = route_request("POST", "/tasks", "{\"id\":1}")
+    assert s_bad == 400
+}

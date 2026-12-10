@@ -1,0 +1,138 @@
+@hot_reload
+pub struct Transaction {
+    id: i64,
+    label: str,
+    amount: f64,
+}
+
+@hot_reload
+pub struct State {
+    label_draft: str,
+    amount_draft: str,
+    next_id: i64,
+    error_msg: str,
+    items: List<Transaction>,
+}
+
+pub enum Event {
+    SetLabel(str),
+    SetAmount(str),
+    AddTransaction,
+    QuickAdd(str),
+    Remove(i64),
+    Reset,
+}
+
+pub fn init() -> State [pure] {
+    State { label_draft: "", amount_draft: "", next_id: 3, error_msg: "", items: [Transaction { id: 1, label: "Salary Deposit", amount: 2400.0 }, Transaction { id: 2, label: "Cloud Server", amount: -48.5 }] }
+}
+
+pub fn summarize(items: List<Transaction>) -> (f64, f64, f64) [pure] {
+    let mut income = 0.0
+    let mut expense = 0.0
+    for tx in items {
+        if tx.amount >= 0.0 {
+            income = income + tx.amount
+        } else {
+            expense = expense + 0.0 - tx.amount
+        }
+    }
+    (income - expense, income, expense)
+}
+
+pub fn update(state: State, event: Event) -> State [pure] {
+    match event {
+        Event::Reset => State { label_draft: "", amount_draft: "", next_id: 1, error_msg: "", items: [] },
+        Event::SetLabel(v) => State { label_draft: v, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "", items: state.items },
+        Event::SetAmount(v) => State { label_draft: state.label_draft, amount_draft: v, next_id: state.next_id, error_msg: "", items: state.items },
+        Event::AddTransaction => {
+            let lbl = str_trim(state.label_draft)
+            if str_len(lbl) == 0 {
+                return State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "Enter a label", items: state.items }
+            }
+            match str_parse_f64(str_trim(state.amount_draft)) {
+                err(msg) => State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: f"Invalid amount: {msg}", items: state.items },
+                ok(val) => {
+                    let mut next_items: List<Transaction> = []
+                    for tx in state.items {
+                        list_push(next_items, tx)
+                    }
+                    list_push(next_items, Transaction { id: state.next_id, label: lbl, amount: val })
+                    State { label_draft: "", amount_draft: "", next_id: state.next_id + 1, error_msg: "", items: next_items }
+                },
+            }
+        },
+        Event::QuickAdd(spec) => {
+            let parts = str_split(spec, "|")
+            if list_len(parts) != 2 {
+                return state
+            }
+            let lbl = match list_get(parts, 0) {
+                some(v) => v,
+                none => "Item",
+            }
+            let amt_s = match list_get(parts, 1) {
+                some(v) => v,
+                none => "0",
+            }
+            let amt = match str_parse_f64(amt_s) {
+                ok(v) => v,
+                err(_) => 0.0,
+            }
+            let mut next_items: List<Transaction> = []
+            for tx in state.items {
+                list_push(next_items, tx)
+            }
+            list_push(next_items, Transaction { id: state.next_id, label: lbl, amount: amt })
+            State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id + 1, error_msg: "", items: next_items }
+        },
+        Event::Remove(id) => State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "", items: list_filter(state.items, |tx: Transaction| tx.id != id) },
+    }
+}
+
+pub fn view(state: State) -> Html [pure] {
+    let (balance, income, expense) = summarize(state.items)
+    let mut rows: List<Html> = []
+    for tx in state.items {
+        let sid = i64_to_str(tx.id)
+        let amt_cls = if tx.amount >= 0.0 {
+            "ia-pos"
+        } else {
+            "ia-neg"
+        }
+        let sign = if tx.amount >= 0.0 {
+            "+"
+        } else {
+            ""
+        }
+        let amt_str = f"{sign}{f64_to_str(tx.amount)}"
+        list_push(rows, div("ia-tx-row", [el("span", "", [text(tx.label)]), div("ia-actions", [el("strong", f"class=\"{amt_cls}\"", [text(amt_str)]), btn_attrs("class=\"ia-pill\"", "X", f"Remove:{sid}")])]))
+    }
+    let lbl_attrs = attrs_join(["class=\"ia-input\"", "placeholder=\"Label (e.g. Coffee)\"", on_submit("AddTransaction")])
+    let amt_attrs = attrs_join(["class=\"ia-input\"", "placeholder=\"Amount (+100 or -12.5)\"", on_submit("AddTransaction")])
+    let err_banner = if str_len(state.error_msg) > 0 {
+        div("ia-neg", [text(state.error_msg)])
+    } else {
+        div("", [])
+    }
+    div("ia-expense ia-card", [el("h1", "", [text("Expense Tracker")]), div("ia-expense-summary", [div("ia-stat-card", [div("ia-stat-label", [text("Balance")]), div("ia-stat-val", [text(f64_to_str(balance))])]), div("ia-stat-card", [div("ia-stat-label", [text("Income")]), div("ia-stat-val ia-pos", [text(f"+{f64_to_str(income)}")])]), div("ia-stat-card", [div("ia-stat-label", [text("Expenses")]), div("ia-stat-val ia-neg", [text(f"-{f64_to_str(expense)}")])])]), div("ia-input-row", [input(lbl_attrs, state.label_draft, "SetLabel"), input(amt_attrs, state.amount_draft, "SetAmount"), btn("Add", "AddTransaction")]), err_banner, div("ia-actions", [btn("+ Coffee (-4.5)", "QuickAdd:Coffee|-4.5"), btn("+ Freelance (+350)", "QuickAdd:Freelance|350"), btn("Clear All", "Reset")]), div("ia-tx-list", rows)])
+}
+
+pub fn main() [io] {
+    let mut s = init()
+    s = update(s, Event::QuickAdd("Dinner|-31.5"))
+    let (bal, _, _) = summarize(s.items)
+    println(f"Net balance: {bal}")
+}
+
+test "expense tracker computes balance and parses inputs" {
+    let mut s = init()
+    s = update(s, Event::SetLabel("Bonus"))
+    s = update(s, Event::SetAmount("150.5"))
+    s = update(s, Event::AddTransaction)
+    assert s.error_msg == ""
+    let (bal, inc, exp) = summarize(s.items)
+    assert inc == 2550.5
+    assert exp == 48.5
+    assert bal == 2502.0
+}

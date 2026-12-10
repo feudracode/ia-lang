@@ -251,6 +251,18 @@ fn tool_definitions() -> Value {
                     "target": { "type": "string", "enum": ["wasm", "native", "both"], "default": "wasm" }
                 }
             }
+        },
+        {
+            "name": "ia_fix",
+            "description": "Automatically apply compiler-emitted `suggested_patches` in up to 8 iterative passes to repair IA (.ia) code.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "file": { "type": "string", "description": "Path to a .ia source file" },
+                    "source": { "type": "string", "description": "Inline IA source code (alternative to file)" },
+                    "write": { "type": "boolean", "description": "When true and `file` is given, write the fixed source back to disk", "default": false }
+                }
+            }
         }
     ])
 }
@@ -300,6 +312,45 @@ fn parse_fuzz_target(s: &str) -> FuzzTarget {
 }
 
 fn dispatch_tool(name: &str, args: &Value) -> (bool, Value) {
+    if name == "ia_fix" {
+        let (file_label, source_text, file_path) =
+            if let Some(src) = args.get("source").and_then(Value::as_str) {
+                let lbl = args
+                    .get("file")
+                    .and_then(Value::as_str)
+                    .unwrap_or("inline.ia")
+                    .to_string();
+                (lbl, src.to_string(), None)
+            } else if let Some(file) = args.get("file").and_then(Value::as_str) {
+                match std::fs::read_to_string(file) {
+                    Ok(s) => (file.to_string(), s, Some(file.to_string())),
+                    Err(e) => {
+                        return (
+                            true,
+                            json!({ "ok": false, "error": format!("failed to read `{file}`: {e}") }),
+                        );
+                    }
+                }
+            } else {
+                return (
+                    true,
+                    json!({ "ok": false, "error": "expected either `file` or `source` argument" }),
+                );
+            };
+        let res = crate::auto_fix_source(&file_label, &source_text);
+        if args.get("write").and_then(Value::as_bool).unwrap_or(false)
+            && let Some(fp) = file_path
+            && res.fixed_source != source_text
+            && let Err(e) = std::fs::write(&fp, &res.fixed_source)
+        {
+            return (
+                true,
+                json!({ "ok": false, "error": format!("failed to write `{fp}`: {e}") }),
+            );
+        }
+        return (!res.ok, serde_json::to_value(res).unwrap());
+    }
+
     if !matches!(
         name,
         "ia_check" | "ia_surface" | "ia_test" | "ia_fuzz" | "ia_run"
@@ -585,7 +636,14 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["ia_check", "ia_surface", "ia_test", "ia_fuzz", "ia_run"]
+            vec![
+                "ia_check",
+                "ia_surface",
+                "ia_test",
+                "ia_fuzz",
+                "ia_run",
+                "ia_fix"
+            ]
         );
     }
 
@@ -691,5 +749,24 @@ pub fn bad_abs(x: i64) -> i64 [pure]
             .as_str()
             .unwrap()
             .contains("invalid target"));
+
+        // 6. ia_fix repairs syntax + missing effect automatically
+        let fix = handle_jsonrpc_request(&json!({
+            "jsonrpc": "2.0", "id": 8, "method": "tools/call",
+            "params": {
+                "name": "ia_fix",
+                "arguments": {
+                    "source": "function demo() -> i64 [pure] {\n    println(42)\n    42\n}\n"
+                }
+            }
+        }))
+        .unwrap();
+        assert_eq!(fix["result"]["isError"], false);
+        let fix_payload: Value =
+            serde_json::from_str(fix["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(fix_payload["ok"], true);
+        assert!(fix_payload["patches_applied"].as_u64().unwrap() >= 2);
+        assert!(fix_payload["fixed_source"].as_str().unwrap().contains("fn demo("));
+        assert!(fix_payload["fixed_source"].as_str().unwrap().contains("[io]"));
     }
 }

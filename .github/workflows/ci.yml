@@ -36,6 +36,10 @@ jobs:
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/counter_mvu.ia
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/systems_v2.ia
           cargo run -p ia-cli -- test --target both examples/multi_file_app
+          for f in examples/calculator_ui.ia examples/todo_ui.ia examples/tic_tac_toe_ui.ia examples/expense_tracker_ui.ia examples/json_api_server.ia examples/markdown_to_html.ia examples/cli_csv_analyzer.ia examples/kv_store.ia examples/concurrency_pipeline.ia examples/crypto_auth.ia examples/game_of_life.ia; do
+            cargo run -p ia-cli -- fmt --check "$f"
+            cargo run -p ia-cli -- test --target both --fuzz 64 "$f"
+          done
           cargo run -p ia-cli -- build --target wasm examples/transfer.ia -o /tmp/transfer.wasm
           cargo run -p ia-cli -- build --target native examples/collections_and_memory.ia -o /tmp/collections_native
           /tmp/collections_native

@@ -289,6 +289,7 @@ pub enum TypeExprKind {
         ret: Box<TypeExpr>,
         effects: EffectSet,
     },
+    Tuple(Vec<TypeExpr>),
     Unit,
 }
 
@@ -310,6 +311,11 @@ pub enum StmtKind {
     Let {
         is_mut: bool,
         name: String,
+        ty: Option<TypeExpr>,
+        value: Expr,
+    },
+    LetTuple {
+        bindings: Vec<(bool, String)>,
         ty: Option<TypeExpr>,
         value: Expr,
     },
@@ -433,8 +439,10 @@ pub enum PatternKind {
         name: String,
         fields: Vec<(String, Pattern)>,
     },
+    Tuple(Vec<Pattern>),
 }
 
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FormatPart {
     Literal(String),
@@ -479,6 +487,11 @@ pub enum ExprKind {
         target: Box<Expr>,
         field: String,
     },
+    TupleLit(Vec<Expr>),
+    TupleIndex {
+        target: Box<Expr>,
+        index: usize,
+    },
     Index {
         target: Box<Expr>,
         index: Box<Expr>,
@@ -501,6 +514,12 @@ pub enum ExprKind {
     Try(Box<Expr>),
     If {
         cond: Box<Expr>,
+        then_branch: Block,
+        else_branch: Option<Box<Expr>>,
+    },
+    IfLet {
+        pattern: Pattern,
+        value: Box<Expr>,
         then_branch: Block,
         else_branch: Option<Box<Expr>>,
     },

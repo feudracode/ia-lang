@@ -1,0 +1,213 @@
+@hot_reload
+pub struct State {
+    display: str,
+    expr_label: str,
+    acc: f64,
+    pending_op: str,
+    fresh_entry: bool,
+    error_msg: str,
+    history: List<str>,
+}
+
+pub enum Event {
+    Digit(str),
+    Dot,
+    Op(str),
+    Equals,
+    Clear,
+    ClearEntry,
+    ToggleSign,
+    Percent,
+    ClearHistory,
+}
+
+pub fn init() -> State [pure] {
+    State { display: "0", expr_label: "", acc: 0.0, pending_op: "", fresh_entry: true, error_msg: "", history: [] }
+}
+
+pub fn apply_binary_op(lhs: f64, op: str, rhs: f64) -> Result<f64, str> [pure] {
+    if op == "+" {
+        return ok(lhs + rhs)
+    }
+    if op == "-" {
+        return ok(lhs - rhs)
+    }
+    if op == "*" {
+        return ok(lhs * rhs)
+    }
+    if op == "/" {
+        if rhs == 0.0 {
+            return err("Cannot divide by zero")
+        }
+        return ok(lhs / rhs)
+    }
+    ok(rhs)
+}
+
+pub fn parse_display(s: str) -> f64 [pure] {
+    match str_parse_f64(s) {
+        ok(v) => v,
+        err(_) => 0.0,
+    }
+}
+
+pub fn fmt_calc_num(v: f64) -> str [pure] {
+    let rounded = f64_to_i64(v)
+    if i64_to_f64(rounded) == v {
+        i64_to_str(rounded)
+    } else {
+        f64_to_str(v)
+    }
+}
+
+pub fn append_history(hist: List<str>, item: str) -> List<str> [pure]
+    ensures(r => list_len(r) >= 1)
+{
+    let mut out: List<str> = []
+    let n = list_len(hist)
+    let start = if n >= 4 {
+        n - 3
+    } else {
+        0
+    }
+    let mut i = start
+    while i < n {
+        if let some(v) = list_get(hist, i) {
+            list_push(out, v)
+        }
+        i = i + 1
+    }
+    list_push(out, item)
+    out
+}
+
+pub fn update(state: State, event: Event) -> State [pure] {
+    match event {
+        Event::Clear => init(),
+        Event::ClearEntry => State { display: "0", expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: true, error_msg: "", history: state.history },
+        Event::ClearHistory => State { display: state.display, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: state.fresh_entry, error_msg: state.error_msg, history: [] },
+        Event::Digit(d) => {
+            if state.fresh_entry || state.display == "0" || str_len(state.error_msg) > 0 {
+                return State { display: d, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
+            }
+            if str_len(state.display) >= 16 {
+                return state
+            }
+            State { display: state.display + d, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
+        },
+        Event::Dot => {
+            if state.fresh_entry || str_len(state.error_msg) > 0 {
+                return State { display: "0.", expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
+            }
+            if str_contains(state.display, ".") {
+                return state
+            }
+            State { display: state.display + ".", expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
+        },
+        Event::ToggleSign => {
+            if state.display == "0" || str_len(state.error_msg) > 0 {
+                return state
+            }
+            let next_disp = if str_starts_with(state.display, "-") {
+                str_slice(state.display, 1, str_len(state.display))
+            } else {
+                "-" + state.display
+            }
+            State { display: next_disp, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: state.fresh_entry, error_msg: "", history: state.history }
+        },
+        Event::Percent => {
+            let cur = parse_display(state.display) / 100.0
+            State { display: fmt_calc_num(cur), expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: true, error_msg: "", history: state.history }
+        },
+        Event::Op(next_op) => {
+            let rhs = parse_display(state.display)
+            if state.pending_op != "" && !state.fresh_entry {
+                match apply_binary_op(state.acc, state.pending_op, rhs) {
+                    ok(val) => {
+                        let vs = fmt_calc_num(val)
+                        State { display: vs, expr_label: f"{vs} {next_op}", acc: val, pending_op: next_op, fresh_entry: true, error_msg: "", history: state.history }
+                    },
+                    err(msg) => State { display: "Error", expr_label: msg, acc: 0.0, pending_op: "", fresh_entry: true, error_msg: msg, history: state.history },
+                }
+            } else {
+                let lhs_s = fmt_calc_num(rhs)
+                State { display: lhs_s, expr_label: f"{lhs_s} {next_op}", acc: rhs, pending_op: next_op, fresh_entry: true, error_msg: "", history: state.history }
+            }
+        },
+        Event::Equals => {
+            if state.pending_op == "" {
+                return state
+            }
+            let rhs = parse_display(state.display)
+            let lhs_s = fmt_calc_num(state.acc)
+            let rhs_s = fmt_calc_num(rhs)
+            match apply_binary_op(state.acc, state.pending_op, rhs) {
+                ok(val) => {
+                    let res_s = fmt_calc_num(val)
+                    let expr = f"{lhs_s} {state.pending_op} {rhs_s}"
+                    let entry = f"{expr} = {res_s}"
+                    State { display: res_s, expr_label: f"{expr} =", acc: val, pending_op: "", fresh_entry: true, error_msg: "", history: append_history(state.history, entry) }
+                },
+                err(msg) => State { display: "Error", expr_label: msg, acc: 0.0, pending_op: "", fresh_entry: true, error_msg: msg, history: state.history },
+            }
+        },
+    }
+}
+
+pub fn view(state: State) -> Html [pure] {
+    let mut hist_items: List<Html> = []
+    for item in state.history {
+        list_push(hist_items, div("", [text(item)]))
+    }
+    let hist_block = if list_len(state.history) > 0 {
+        div("ia-calc-hist", [el("div", "style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;\"", [text("History"), btn_attrs("class=\"ia-pill\"", "Clear", "ClearHistory")]), div("", hist_items)])
+    } else {
+        div("ia-calc-hist", [text("Tap numbers and operators (+ - * / =)")])
+    }
+    div("ia-calc", [div("ia-calc-screen", [div("ia-calc-expr", [text(state.expr_label)]), div("ia-calc-display", [text(state.display)])]), div("ia-calc-grid", [btn_attrs("class=\"ia-calc-btn ia-calc-util\"", "C", "Clear"), btn_attrs("class=\"ia-calc-btn ia-calc-util\"", "CE", "ClearEntry"), btn_attrs("class=\"ia-calc-btn ia-calc-util\"", "+/-", "ToggleSign"), btn_attrs("class=\"ia-calc-btn ia-calc-op\"", "/", "Op:/"), btn_attrs("class=\"ia-calc-btn\"", "7", "Digit:7"), btn_attrs("class=\"ia-calc-btn\"", "8", "Digit:8"), btn_attrs("class=\"ia-calc-btn\"", "9", "Digit:9"), btn_attrs("class=\"ia-calc-btn ia-calc-op\"", "*", "Op:*"), btn_attrs("class=\"ia-calc-btn\"", "4", "Digit:4"), btn_attrs("class=\"ia-calc-btn\"", "5", "Digit:5"), btn_attrs("class=\"ia-calc-btn\"", "6", "Digit:6"), btn_attrs("class=\"ia-calc-btn ia-calc-op\"", "-", "Op:-"), btn_attrs("class=\"ia-calc-btn\"", "1", "Digit:1"), btn_attrs("class=\"ia-calc-btn\"", "2", "Digit:2"), btn_attrs("class=\"ia-calc-btn\"", "3", "Digit:3"), btn_attrs("class=\"ia-calc-btn ia-calc-op\"", "+", "Op:+"), btn_attrs("class=\"ia-calc-btn ia-calc-zero\"", "0", "Digit:0"), btn_attrs("class=\"ia-calc-btn\"", ".", "Dot"), btn_attrs("class=\"ia-calc-btn ia-calc-eq\"", "=", "Equals")]), hist_block])
+}
+
+pub fn main() [io] {
+    let mut s = init()
+    s = update(s, Event::Digit("1"))
+    s = update(s, Event::Digit("2"))
+    s = update(s, Event::Op("+"))
+    s = update(s, Event::Digit("3"))
+    s = update(s, Event::Digit("0"))
+    s = update(s, Event::Equals)
+    println(f"Calculator result: {s.display}")
+}
+
+test "calculator performs chained operations safely" {
+    let mut s = init()
+    s = update(s, Event::Digit("1"))
+    s = update(s, Event::Digit("2"))
+    s = update(s, Event::Op("+"))
+    s = update(s, Event::Digit("3"))
+    s = update(s, Event::Digit("0"))
+    s = update(s, Event::Equals)
+    assert s.display == "42"
+    assert list_len(s.history) == 1
+    s = update(s, Event::Op("*"))
+    s = update(s, Event::Digit("2"))
+    s = update(s, Event::Equals)
+    assert s.display == "84"
+}
+
+test "calculator handles decimals, sign toggle, and div by zero" {
+    let mut s = init()
+    s = update(s, Event::Digit("2"))
+    s = update(s, Event::Dot)
+    s = update(s, Event::Digit("5"))
+    s = update(s, Event::Op("*"))
+    s = update(s, Event::Digit("4"))
+    s = update(s, Event::Equals)
+    assert s.display == "10"
+    s = update(s, Event::ToggleSign)
+    assert s.display == "-10"
+    s = update(s, Event::Op("/"))
+    s = update(s, Event::Digit("0"))
+    s = update(s, Event::Equals)
+    assert s.display == "Error"
+    assert s.error_msg == "Cannot divide by zero"
+}
