@@ -61,10 +61,10 @@ pub fn fmt_calc_num(v: f64) -> str [pure] {
 }
 
 pub fn append_history(hist: List<str>, item: str) -> List<str> [pure]
-    ensures(r => list_len(r) >= 1)
+    ensures(r => r.len() >= 1)
 {
     let mut out: List<str> = []
-    let n = list_len(hist)
+    let n = hist.len()
     let start = if n >= 4 {
         n - 3
     } else {
@@ -72,12 +72,12 @@ pub fn append_history(hist: List<str>, item: str) -> List<str> [pure]
     }
     let mut i = start
     while i < n {
-        if let some(v) = list_get(hist, i) {
-            list_push(out, v)
+        if let some(v) = hist.get(i) {
+            out.push(v)
         }
         i = i + 1
     }
-    list_push(out, item)
+    out.push(item)
     out
 }
 
@@ -87,29 +87,29 @@ pub fn update(state: State, event: Event) -> State [pure] {
         Event::ClearEntry => State { display: "0", expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: true, error_msg: "", history: state.history },
         Event::ClearHistory => State { display: state.display, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: state.fresh_entry, error_msg: state.error_msg, history: [] },
         Event::Digit(d) => {
-            if state.fresh_entry || state.display == "0" || str_len(state.error_msg) > 0 {
+            if state.fresh_entry || state.display == "0" || state.error_msg.len() > 0 {
                 return State { display: d, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
             }
-            if str_len(state.display) >= 16 {
+            if state.display.len() >= 16 {
                 return state
             }
             State { display: state.display + d, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
         },
         Event::Dot => {
-            if state.fresh_entry || str_len(state.error_msg) > 0 {
+            if state.fresh_entry || state.error_msg.len() > 0 {
                 return State { display: "0.", expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
             }
-            if str_contains(state.display, ".") {
+            if state.display.contains(".") {
                 return state
             }
             State { display: state.display + ".", expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
         },
         Event::ToggleSign => {
-            if state.display == "0" || str_len(state.error_msg) > 0 {
+            if state.display == "0" || state.error_msg.len() > 0 {
                 return state
             }
-            let next_disp = if str_starts_with(state.display, "-") {
-                str_slice(state.display, 1, str_len(state.display))
+            let next_disp = if state.display.starts_with("-") {
+                state.display.slice(1, state.display.len())
             } else {
                 "-" + state.display
             }
@@ -157,9 +157,9 @@ pub fn update(state: State, event: Event) -> State [pure] {
 pub fn view(state: State) -> Html [pure] {
     let mut hist_items: List<Html> = []
     for item in state.history {
-        list_push(hist_items, div("", [text(item)]))
+        hist_items.push(div("", [text(item)]))
     }
-    let hist_block = if list_len(state.history) > 0 {
+    let hist_block = if state.history.len() > 0 {
         div("ia-calc-hist", [el("div", "style=\"display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;\"", [text("History"), btn_attrs("class=\"ia-pill\"", "Clear", "ClearHistory")]), div("", hist_items)])
     } else {
         div("ia-calc-hist", [text("Tap numbers and operators (+ - * / =)")])
@@ -187,7 +187,7 @@ test "calculator performs chained operations safely" {
     s = update(s, Event::Digit("0"))
     s = update(s, Event::Equals)
     assert s.display == "42"
-    assert list_len(s.history) == 1
+    assert s.history.len() == 1
     s = update(s, Event::Op("*"))
     s = update(s, Event::Digit("2"))
     s = update(s, Event::Equals)

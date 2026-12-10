@@ -78,13 +78,13 @@ pub fn classify_pair(p: Pair<i64, i64>) -> str [pure] {
 }
 
 pub fn parse_and_sum_csv(csv: str) -> i64 [pure] {
-    let parts = str_split(str_trim(csv), ",")
-    let nums = list_map(parts, |s: str| match str_parse_i64(str_trim(s)) {
+    let parts = csv.trim().split(",")
+    let nums = parts.map(|s: str| match str_parse_i64(s.trim()) {
         ok(n) => n,
         err(_) => 0,
     })
-    let positives = list_filter(nums, |n: i64| n > 0)
-    list_fold(positives, 0, |acc: i64, n: i64| acc + n)
+    let positives = nums.filter(|n: i64| n > 0)
+    positives.fold(0, |acc: i64, n: i64| acc + n)
 }
 
 pub fn zero_leak_loop_delta() -> i64 [pure] {
@@ -94,7 +94,7 @@ pub fn zero_leak_loop_delta() -> i64 [pure] {
         buf_set_i64(b, 0, i)
         let xs = [i, i + 1, i + 2]
         let m: Map<i64, i64> = map_new()
-        map_set(m, 1, list_len(xs))
+        m.set(1, xs.len())
         let a = arena_new(64)
         let _ = arena_used(a)
     }

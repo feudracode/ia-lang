@@ -1,26 +1,26 @@
 pub fn escape_html(raw: str) -> str [pure]
-    ensures(r => !str_contains(r, "<"))
+    ensures(r => !r.contains("<"))
 {
-    let mut s = str_replace(raw, "&", "&amp;")
-    s = str_replace(s, "<", "&lt;")
-    s = str_replace(s, ">", "&gt;")
-    s = str_replace(s, "\"", "&quot;")
+    let mut s = raw.replace("&", "&amp;")
+    s = s.replace("<", "&lt;")
+    s = s.replace(">", "&gt;")
+    s = s.replace("\"", "&quot;")
     s
 }
 
 pub fn render_inline_delim(text_in: str, delim: str, open_tag: str, close_tag: str) -> str [pure] {
-    let dlen = str_len(delim)
+    let dlen = delim.len()
     let mut rest = text_in
     let mut out = ""
     let mut active = true
     while active {
-        if let some(start) = str_index_of(rest, delim) {
-            let after_start = str_slice(rest, start + dlen, str_len(rest))
-            if let some(end_rel) = str_index_of(after_start, delim) {
-                let before = str_slice(rest, 0, start)
-                let inner = str_slice(after_start, 0, end_rel)
+        if let some(start) = rest.index_of(delim) {
+            let after_start = rest.slice(start + dlen, rest.len())
+            if let some(end_rel) = after_start.index_of(delim) {
+                let before = rest.slice(0, start)
+                let inner = after_start.slice(0, end_rel)
                 out = out + before + open_tag + inner + close_tag
-                rest = str_slice(after_start, end_rel + dlen, str_len(after_start))
+                rest = after_start.slice(end_rel + dlen, after_start.len())
             } else {
                 out = out + rest
                 active = false
@@ -40,36 +40,36 @@ pub fn render_inline(raw: str) -> str [pure] {
 }
 
 pub fn compile_markdown(md: str) -> str [pure] {
-    let lines = str_split(md, "\n")
+    let lines = md.split("\n")
     let mut out = ""
     let mut in_list = false
     for raw_line in lines {
-        let line = str_trim(raw_line)
+        let line = raw_line.trim()
         if line == "" {
             if in_list {
                 out = out + "</ul>\n"
                 in_list = false
             }
-        } else if str_starts_with(line, "- ") {
+        } else if line.starts_with("- ") {
             if !in_list {
                 out = out + "<ul>\n"
                 in_list = true
             }
-            let body = str_slice(line, 2, str_len(line))
+            let body = line.slice(2, line.len())
             out = out + "  <li>" + render_inline(body) + "</li>\n"
         } else {
             if in_list {
                 out = out + "</ul>\n"
                 in_list = false
             }
-            if str_starts_with(line, "### ") {
-                let body = str_slice(line, 4, str_len(line))
+            if line.starts_with("### ") {
+                let body = line.slice(4, line.len())
                 out = out + "<h3>" + render_inline(body) + "</h3>\n"
-            } else if str_starts_with(line, "## ") {
-                let body = str_slice(line, 3, str_len(line))
+            } else if line.starts_with("## ") {
+                let body = line.slice(3, line.len())
                 out = out + "<h2>" + render_inline(body) + "</h2>\n"
-            } else if str_starts_with(line, "# ") {
-                let body = str_slice(line, 2, str_len(line))
+            } else if line.starts_with("# ") {
+                let body = line.slice(2, line.len())
                 out = out + "<h1>" + render_inline(body) + "</h1>\n"
             } else {
                 out = out + "<p>" + render_inline(line) + "</p>\n"
@@ -90,8 +90,8 @@ pub fn main() [io] {
 test "markdown renders headings bold inline code lists and escapes html" {
     let doc = "# Title\n## Sub\nText with **bold** & `code` <script>\n- Item A\n- Item B"
     let html = compile_markdown(doc)
-    assert str_contains(html, "<h1>Title</h1>")
-    assert str_contains(html, "<h2>Sub</h2>")
-    assert str_contains(html, "<strong>bold</strong> &amp; <code>code</code> &lt;script&gt;")
-    assert str_contains(html, "<ul>\n  <li>Item A</li>\n  <li>Item B</li>\n</ul>")
+    assert html.contains("<h1>Title</h1>")
+    assert html.contains("<h2>Sub</h2>")
+    assert html.contains("<strong>bold</strong> &amp; <code>code</code> &lt;script&gt;")
+    assert html.contains("<ul>\n  <li>Item A</li>\n  <li>Item B</li>\n</ul>")
 }

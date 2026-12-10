@@ -27,7 +27,7 @@ pub fn init() -> State [pure] {
 }
 
 pub fn count_open(items: List<TodoItem>) -> i64 [pure]
-    ensures(r => r >= 0 && r <= list_len(items))
+    ensures(r => r >= 0 && r <= items.len())
 {
     let mut open = 0
     for it in items {
@@ -42,35 +42,35 @@ pub fn update(state: State, event: Event) -> State [pure] {
     match event {
         Event::SetDraft(v) => State { draft: v, next_id: state.next_id, filter: state.filter, items: state.items },
         Event::Add => {
-            let trimmed = str_trim(state.draft)
-            if str_len(trimmed) == 0 {
+            let trimmed = state.draft.trim()
+            if trimmed.len() == 0 {
                 return state
             }
             let mut next_items: List<TodoItem> = []
             for it in state.items {
-                list_push(next_items, it)
+                next_items.push(it)
             }
-            list_push(next_items, TodoItem { id: state.next_id, text: trimmed, done: false })
+            next_items.push(TodoItem { id: state.next_id, text: trimmed, done: false })
             State { draft: "", next_id: state.next_id + 1, filter: state.filter, items: next_items }
         },
         Event::Toggle(target_id) => {
             let mut next_items: List<TodoItem> = []
             for it in state.items {
                 if it.id == target_id {
-                    list_push(next_items, TodoItem { id: it.id, text: it.text, done: !it.done })
+                    next_items.push(TodoItem { id: it.id, text: it.text, done: !it.done })
                 } else {
-                    list_push(next_items, it)
+                    next_items.push(it)
                 }
             }
             State { draft: state.draft, next_id: state.next_id, filter: state.filter, items: next_items }
         },
         Event::Remove(target_id) => {
-            let next_items = list_filter(state.items, |it: TodoItem| it.id != target_id)
+            let next_items = state.items.filter(|it: TodoItem| it.id != target_id)
             State { draft: state.draft, next_id: state.next_id, filter: state.filter, items: next_items }
         },
         Event::SetFilter(f) => State { draft: state.draft, next_id: state.next_id, filter: f, items: state.items },
         Event::ClearDone => {
-            let next_items = list_filter(state.items, |it: TodoItem| !it.done)
+            let next_items = state.items.filter(|it: TodoItem| !it.done)
             State { draft: state.draft, next_id: state.next_id, filter: state.filter, items: next_items }
         },
     }
@@ -95,7 +95,7 @@ pub fn view(state: State) -> Html [pure] {
                 "Open"
             }
             let sid = i64_to_str(it.id)
-            list_push(rows, div(cls, [el("span", "", [text(it.text)]), div("ia-actions", [btn_attrs("class=\"ia-pill\"", toggle_label, f"Toggle:{sid}"), btn_attrs("class=\"ia-pill\"", "Delete", f"Remove:{sid}")])]))
+            rows.push(div(cls, [el("span", "", [text(it.text)]), div("ia-actions", [btn_attrs("class=\"ia-pill\"", toggle_label, f"Toggle:{sid}"), btn_attrs("class=\"ia-pill\"", "Delete", f"Remove:{sid}")])]))
         }
     }
     let c_all = if state.filter == "all" {
@@ -121,7 +121,7 @@ pub fn main() [io] {
     let mut s = init()
     s = update(s, Event::SetDraft("Deploy Playground"))
     s = update(s, Event::Add)
-    println(f"Todo items: {list_len(s.items)}, open: {count_open(s.items)}")
+    println(f"Todo items: {s.items.len()}, open: {count_open(s.items)}")
 }
 
 test "todo adds toggles filters and removes items" {
@@ -129,10 +129,10 @@ test "todo adds toggles filters and removes items" {
     assert count_open(s.items) == 1
     s = update(s, Event::SetDraft("  Write docs  "))
     s = update(s, Event::Add)
-    assert list_len(s.items) == 3
+    assert s.items.len() == 3
     assert count_open(s.items) == 2
     s = update(s, Event::Toggle(3))
     assert count_open(s.items) == 1
     s = update(s, Event::ClearDone)
-    assert list_len(s.items) == 1
+    assert s.items.len() == 1
 }

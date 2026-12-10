@@ -46,32 +46,32 @@ pub fn update(state: State, event: Event) -> State [pure] {
         Event::SetLabel(v) => State { label_draft: v, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "", items: state.items },
         Event::SetAmount(v) => State { label_draft: state.label_draft, amount_draft: v, next_id: state.next_id, error_msg: "", items: state.items },
         Event::AddTransaction => {
-            let lbl = str_trim(state.label_draft)
-            if str_len(lbl) == 0 {
+            let lbl = state.label_draft.trim()
+            if lbl.len() == 0 {
                 return State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "Enter a label", items: state.items }
             }
-            match str_parse_f64(str_trim(state.amount_draft)) {
+            match str_parse_f64(state.amount_draft.trim()) {
                 err(msg) => State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: f"Invalid amount: {msg}", items: state.items },
                 ok(val) => {
                     let mut next_items: List<Transaction> = []
                     for tx in state.items {
-                        list_push(next_items, tx)
+                        next_items.push(tx)
                     }
-                    list_push(next_items, Transaction { id: state.next_id, label: lbl, amount: val })
+                    next_items.push(Transaction { id: state.next_id, label: lbl, amount: val })
                     State { label_draft: "", amount_draft: "", next_id: state.next_id + 1, error_msg: "", items: next_items }
                 },
             }
         },
         Event::QuickAdd(spec) => {
-            let parts = str_split(spec, "|")
-            if list_len(parts) != 2 {
+            let parts = spec.split("|")
+            if parts.len() != 2 {
                 return state
             }
-            let lbl = match list_get(parts, 0) {
+            let lbl = match parts.get(0) {
                 some(v) => v,
                 none => "Item",
             }
-            let amt_s = match list_get(parts, 1) {
+            let amt_s = match parts.get(1) {
                 some(v) => v,
                 none => "0",
             }
@@ -81,12 +81,12 @@ pub fn update(state: State, event: Event) -> State [pure] {
             }
             let mut next_items: List<Transaction> = []
             for tx in state.items {
-                list_push(next_items, tx)
+                next_items.push(tx)
             }
-            list_push(next_items, Transaction { id: state.next_id, label: lbl, amount: amt })
+            next_items.push(Transaction { id: state.next_id, label: lbl, amount: amt })
             State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id + 1, error_msg: "", items: next_items }
         },
-        Event::Remove(id) => State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "", items: list_filter(state.items, |tx: Transaction| tx.id != id) },
+        Event::Remove(id) => State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "", items: state.items.filter(|tx: Transaction| tx.id != id) },
     }
 }
 
@@ -106,11 +106,11 @@ pub fn view(state: State) -> Html [pure] {
             ""
         }
         let amt_str = f"{sign}{f64_to_str(tx.amount)}"
-        list_push(rows, div("ia-tx-row", [el("span", "", [text(tx.label)]), div("ia-actions", [el("strong", f"class=\"{amt_cls}\"", [text(amt_str)]), btn_attrs("class=\"ia-pill\"", "X", f"Remove:{sid}")])]))
+        rows.push(div("ia-tx-row", [el("span", "", [text(tx.label)]), div("ia-actions", [el("strong", f"class=\"{amt_cls}\"", [text(amt_str)]), btn_attrs("class=\"ia-pill\"", "X", f"Remove:{sid}")])]))
     }
     let lbl_attrs = attrs_join(["class=\"ia-input\"", "placeholder=\"Label (e.g. Coffee)\"", on_submit("AddTransaction")])
     let amt_attrs = attrs_join(["class=\"ia-input\"", "placeholder=\"Amount (+100 or -12.5)\"", on_submit("AddTransaction")])
-    let err_banner = if str_len(state.error_msg) > 0 {
+    let err_banner = if state.error_msg.len() > 0 {
         div("ia-neg", [text(state.error_msg)])
     } else {
         div("", [])

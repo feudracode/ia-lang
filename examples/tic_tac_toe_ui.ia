@@ -15,7 +15,7 @@ pub enum Event {
 }
 
 pub fn empty_board() -> List<str> [pure]
-    ensures(r => list_len(r) == 9)
+    ensures(r => r.len() == 9)
 {
     ["", "", "", "", "", "", "", "", ""]
 }
@@ -25,15 +25,15 @@ pub fn init() -> State [pure] {
 }
 
 fn check_line(b: List<str>, a: i64, k: i64, c: i64) -> str [pure] {
-    let va = match list_get(b, a) {
+    let va = match b.get(a) {
         some(v) => v,
         none => "",
     }
-    let vk = match list_get(b, k) {
+    let vk = match b.get(k) {
         some(v) => v,
         none => "",
     }
-    let vc = match list_get(b, c) {
+    let vc = match b.get(c) {
         some(v) => v,
         none => "",
     }
@@ -45,7 +45,7 @@ fn check_line(b: List<str>, a: i64, k: i64, c: i64) -> str [pure] {
 }
 
 pub fn detect_winner(b: List<str>) -> str [pure]
-    requires(list_len(b) == 9)
+    requires(b.len() == 9)
 {
     let lines = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6)]
     for line in lines {
@@ -76,7 +76,7 @@ pub fn update(state: State, event: Event) -> State [pure] {
             if state.winner != "" || idx < 0 || idx >= 9 {
                 return state
             }
-            let cur = match list_get(state.board, idx) {
+            let cur = match state.board.get(idx) {
                 some(v) => v,
                 none => "?",
             }
@@ -87,9 +87,9 @@ pub fn update(state: State, event: Event) -> State [pure] {
             let mut i = 0
             while i < 9 {
                 if i == idx {
-                    list_push(next_board, state.turn)
-                } else if let some(v) = list_get(state.board, i) {
-                    list_push(next_board, v)
+                    next_board.push(state.turn)
+                } else if let some(v) = state.board.get(i) {
+                    next_board.push(v)
                 }
                 i = i + 1
             }
@@ -130,7 +130,7 @@ pub fn view(state: State) -> Html [pure] {
     let mut cells: List<Html> = []
     let mut i = 0
     while i < 9 {
-        let mark = match list_get(state.board, i) {
+        let mark = match state.board.get(i) {
             some(v) => v,
             none => "",
         }
@@ -148,7 +148,7 @@ pub fn view(state: State) -> Html [pure] {
         }
         let cls = f"class=\"ia-ttt-cell{extra}\""
         let sid = i64_to_str(i)
-        list_push(cells, btn_attrs(cls, label, f"Play:{sid}"))
+        cells.push(btn_attrs(cls, label, f"Play:{sid}"))
         i = i + 1
     }
     div("ia-card", [el("h1", "", [text("Tic-Tac-Toe")]), div("ia-ttt-scores", [el("span", "class=\"ia-pill\"", [text(f"X Wins: {state.x_wins}")]), el("span", "class=\"ia-pill\"", [text(f"O Wins: {state.o_wins}")]), el("span", "class=\"ia-pill\"", [text(f"Draws: {state.draws}")])]), div("ia-ttt-status", [text(status)]), div("ia-ttt-board", cells), div("ia-actions", [btn("New Round", "NewRound"), btn("Reset Scoreboard", "ResetAll")])])

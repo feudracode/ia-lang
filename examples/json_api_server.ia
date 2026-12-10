@@ -17,7 +17,7 @@ pub fn route_request(method: str, path: str, body: str) -> (i64, str) [pure] {
     if method == "POST" && path == "/tasks" {
         match TaskPayload::from_json(body) {
             ok(task) => {
-                let normalized = TaskPayload { id: task.id, title: str_trim(task.title), done: task.done }
+                let normalized = TaskPayload { id: task.id, title: task.title.trim(), done: task.done }
                 return (201, normalized.to_json())
             },
             err(msg) => {

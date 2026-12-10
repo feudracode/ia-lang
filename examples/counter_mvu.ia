@@ -61,7 +61,7 @@ pub fn update(state: State, event: Event) -> State [pure]
 }
 
 pub fn view(state: State) -> Html [pure]
-    ensures(h => str_len(html_to_str(h)) > 0)
+    ensures(h => html_to_str(h).len() > 0)
 {
     let badge_text = "Step: " + i64_to_str(state.step)
     let count_text = i64_to_str(state.count)
@@ -106,5 +106,5 @@ test "MVU init, update, and pure HTML view" {
     assert s4.count == 1
     let s5 = update(s4, Event::Reset)
     assert s5.count == 0
-    assert str_len(html_to_str(view(s3))) > 50
+    assert html_to_str(view(s3)).len() > 50
 }

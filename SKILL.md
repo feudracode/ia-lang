@@ -68,14 +68,14 @@ fn sum_even(limit: i64) -> i64 [pure] {
 ```rust
 fn demo_collections() -> i64 [pure] {
     let xs = [10, 20]
-    list_push(xs, 30)
+    xs.push(30)
     let m: Map<str, i64> = map_new()
-    map_set(m, "sum", xs[0] + xs[1] + xs[2])
+    m.set("sum", xs[0] + xs[1] + xs[2])
     let r = rc_new(42)
     let arena = arena_new(64)
     let buf = arena_alloc(arena, 16)
     buf_set_i64(buf, 0, rc_get(r))
-    buf_get_i64(buf, 0) + list_len(xs)
+    buf_get_i64(buf, 0) + xs.len()
 }
 
 test "collections and arena work" {
@@ -166,9 +166,9 @@ fn describe<T: Show>(item: T) -> str [pure] {
 }
 
 fn sum_positive_scaled(xs: List<i64>, factor: i64) -> i64 [pure] {
-    let pos = list_filter(xs, |n: i64| n > 0)
-    let scaled = list_map(pos, |n: i64| n * factor)
-    list_fold(scaled, 0, |acc: i64, v: i64| acc + v)
+    let pos = xs.filter(|n: i64| n > 0)
+    let scaled = pos.map(|n: i64| n * factor)
+    scaled.fold(0, |acc: i64, v: i64| acc + v)
 }
 
 test "v0.2 generics traits closures and ffi" {
@@ -237,7 +237,7 @@ pub struct Metric {
 
 pub fn summarize(m: Metric, extra: Option<i64>) -> (str, i64) [pure] {
     let bonus = if let some(v) = extra { v } else { 0 }
-    (str_to_upper(m.name), m.val + bonus)
+    (m.name.to_upper(), m.val + bonus)
 }
 
 test "v0.3 tuples if let derive json sha256 and channels" {

@@ -13,24 +13,24 @@ pub fn kv_new() -> KvStore [pure] {
 }
 
 pub fn kv_set(store: KvStore, key: str, val: str) -> KvStore [pure]
-    requires(str_len(key) > 0)
+    requires(key.len() > 0)
 {
-    map_set(store.data, key, val)
+    store.data.set(key, val)
     store
 }
 
 pub fn kv_get(store: KvStore, key: str) -> Option<str> [pure] {
-    map_get(store.data, key)
+    store.data.get(key)
 }
 
 pub fn kv_delete(store: KvStore, key: str) -> Option<str> [pure] {
-    map_remove(store.data, key)
+    store.data.remove(key)
 }
 
 pub fn kv_export_lines(store: KvStore, keys: List<str>) -> str [pure] {
     let mut out = ""
     for k in keys {
-        if let some(v) = map_get(store.data, k) {
+        if let some(v) = store.data.get(k) {
             let rec = KvRecord { key: k, val: v }
             out = out + rec.to_json() + "\n"
         }
@@ -40,8 +40,8 @@ pub fn kv_export_lines(store: KvStore, keys: List<str>) -> str [pure] {
 
 pub fn kv_import_lines(raw: str) -> Result<KvStore, str> [pure] {
     let mut store = kv_new()
-    for line in str_split(raw, "\n") {
-        let trimmed = str_trim(line)
+    for line in raw.split("\n") {
+        let trimmed = line.trim()
         if trimmed != "" {
             let rec = KvRecord::from_json(trimmed)?
             store = kv_set(store, rec.key, rec.val)

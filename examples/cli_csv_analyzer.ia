@@ -5,30 +5,30 @@ pub struct SaleRow {
 }
 
 pub fn parse_csv(csv_text: str) -> Result<List<SaleRow>, str> [pure] {
-    let lines = str_split(csv_text, "\n")
+    let lines = csv_text.split("\n")
     let mut rows: List<SaleRow> = []
     let mut idx = 0
     for raw in lines {
-        let line = str_trim(raw)
+        let line = raw.trim()
         if line != "" && idx > 0 {
-            let cols = str_split(line, ",")
-            if list_len(cols) != 3 {
+            let cols = line.split(",")
+            if cols.len() != 3 {
                 return err(f"line {idx + 1}: expected 3 CSV columns")
             }
-            let reg = match list_get(cols, 0) {
-                some(v) => str_trim(v),
+            let reg = match cols.get(0) {
+                some(v) => v.trim(),
                 none => "",
             }
-            let prod = match list_get(cols, 1) {
-                some(v) => str_trim(v),
+            let prod = match cols.get(1) {
+                some(v) => v.trim(),
                 none => "",
             }
-            let rev_s = match list_get(cols, 2) {
-                some(v) => str_trim(v),
+            let rev_s = match cols.get(2) {
+                some(v) => v.trim(),
                 none => "0",
             }
             let rev = str_parse_f64(rev_s)?
-            list_push(rows, SaleRow { region: reg, product: prod, revenue: rev })
+            rows.push(SaleRow { region: reg, product: prod, revenue: rev })
         }
         idx = idx + 1
     }
@@ -36,15 +36,15 @@ pub fn parse_csv(csv_text: str) -> Result<List<SaleRow>, str> [pure] {
 }
 
 pub fn analyze_sales(rows: List<SaleRow>) -> (i64, f64, f64, f64) [pure]
-    requires(list_len(rows) > 0)
-    ensures(r => r.0 == list_len(rows) && r.2 <= r.3)
+    requires(rows.len() > 0)
+    ensures(r => r.0 == rows.len() && r.2 <= r.3)
 {
-    let revenues = list_map(rows, |row: SaleRow| row.revenue)
-    let first = match list_get(revenues, 0) {
+    let revenues = rows.map(|row: SaleRow| row.revenue)
+    let first = match revenues.get(0) {
         some(v) => v,
         none => 0.0,
     }
-    let total = list_fold(revenues, 0.0, |acc: f64, x: f64| acc + x)
+    let total = revenues.fold(0.0, |acc: f64, x: f64| acc + x)
     let mut lo = first
     let mut hi = first
     for v in revenues {
@@ -55,17 +55,17 @@ pub fn analyze_sales(rows: List<SaleRow>) -> (i64, f64, f64, f64) [pure]
             hi = v
         }
     }
-    (list_len(rows), total, lo, hi)
+    (rows.len(), total, lo, hi)
 }
 
 pub fn totals_by_region(rows: List<SaleRow>) -> Map<str, f64> [pure] {
     let mut by_reg: Map<str, f64> = map_new()
     for row in rows {
-        let prev = match map_get(by_reg, row.region) {
+        let prev = match by_reg.get(row.region) {
             some(v) => v,
             none => 0.0,
         }
-        map_set(by_reg, row.region, prev + row.revenue)
+        by_reg.set(row.region, prev + row.revenue)
     }
     by_reg
 }
@@ -73,7 +73,7 @@ pub fn totals_by_region(rows: List<SaleRow>) -> Map<str, f64> [pure] {
 pub fn analyze_csv_file(path: str) -> Result<(i64, f64, f64, f64), str> [fs] {
     let text = fs_read(path)?
     let rows = parse_csv(text)?
-    if list_len(rows) == 0 {
+    if rows.len() == 0 {
         return err("CSV has no data rows")
     }
     ok(analyze_sales(rows))
@@ -84,7 +84,7 @@ pub fn main() [io] {
     if let ok(rows) = parse_csv(sample) {
         let (count, total, lo, hi) = analyze_sales(rows)
         let by_reg = totals_by_region(rows)
-        let eu = match map_get(by_reg, "EU") {
+        let eu = match by_reg.get("EU") {
             some(v) => v,
             none => 0.0,
         }
@@ -102,9 +102,9 @@ test "csv analyzer aggregates tuples and region map" {
             assert lo == 49.5
             assert hi == 250.0
             let by_reg = totals_by_region(rows)
-            assert map_get(by_reg, "EU") == some(150.0)
-            assert map_get(by_reg, "US") == some(250.0)
-            assert list_any(rows, |r: SaleRow| r.revenue > 200.0)
+            assert by_reg.get("EU") == some(150.0)
+            assert by_reg.get("US") == some(250.0)
+            assert rows.any(|r: SaleRow| r.revenue > 200.0)
         },
         err(_) => {
             assert false
