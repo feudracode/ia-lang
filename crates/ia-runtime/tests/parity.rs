@@ -2351,3 +2351,20 @@ fn aot_pipeline_blocking_recv_and_allocator_are_race_free() {
     }
     let _ = std::fs::remove_file(&bin);
 }
+
+#[test]
+fn parity_integer_division_by_zero_traps_identically() {
+    let out = run_parity(
+        &{
+            let (prog, checked, diags) = check_source(
+                "fn d(a: i64, b: i64) -> i64 { a / b }\nfn r(a: i64, b: i64) -> i64 { a % b }\npub fn main() [io] {\n    println(d(7, 2) + r(7, 2))\n    println(d(1, 0))\n}\n",
+            );
+            assert!(diags.is_empty(), "{diags:#?}");
+            ia_ir::lower(&prog, &checked)
+        },
+        "main",
+    )
+    .expect("backends agree");
+    assert_eq!(out.stdout, "4\n");
+    assert!(out.trap.as_deref().is_some_and(|t| t.contains("division by zero")), "{out:?}");
+}

@@ -1384,7 +1384,7 @@ impl<'a> Lowerer<'a> {
         let mut next_loc = fb.next_local;
 
         // Symbolic stack trace frame instrumentation for functions that may trap or call
-        if stmts_may_trap_or_call(&body) {
+        if stmts_may_trap_or_call(&body, fid) {
             let label_sid = self.intern_str(&format!(
                 "{} (line {}:{})",
                 f.name, f.span.line, f.span.col
@@ -1556,6 +1556,26 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     /// `Free` ignores) that nothing else references, so its owner may free it.
     fn is_fresh_str_init(&self, value: &Expr) -> bool {
         self.lowerer.fresh_str_expr(&self.esc_cx(), value)
+    }
+
+    /// Integer `/` and `%` by zero trap with a message on both backends (the CPU would kill a
+    /// native process with SIGILL). Non-zero constant divisors need no check.
+    fn guard_divisor(&mut self, rv: IrExpr, out: &mut Vec<IrStmt>) -> IrExpr {
+        if matches!(rv, IrExpr::ConstI64(c) if c != 0) {
+            return rv;
+        }
+        let l = self.alloc_local("__divisor", IrType::I64);
+        out.push(IrStmt::SetLocal { local: l, value: rv });
+        let msg = self.lowerer.intern_str("division by zero");
+        out.push(IrStmt::TrapIfFalse {
+            cond: IrExpr::BinOp {
+                op: IrBinOp::I64Ne,
+                lhs: Box::new(IrExpr::LocalGet(l)),
+                rhs: Box::new(IrExpr::ConstI64(0)),
+            },
+            msg,
+        });
+        IrExpr::LocalGet(l)
     }
 
     fn esc_cx(&self) -> EscCx<'_> {
@@ -2622,6 +2642,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
         if op == BinOp::Add && *lt == Ty::Str {
             return self.emit_str_concat(lv, rv, out);
         }
+        let rv = if matches!(op, BinOp::Div | BinOp::Rem) && *lt != Ty::F64 {
+            self.guard_divisor(rv, out)
+        } else {
+            rv
+        };
         let ir_op = match (lt, op) {
             (Ty::F64, BinOp::Add) => IrBinOp::F64Add,
             (Ty::F64, BinOp::Sub) => IrBinOp::F64Sub,
@@ -3100,6 +3125,11 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     return self.emit_str_concat(lv, rv, out);
                 }
 
+                let rv = if matches!(op, BinOp::Div | BinOp::Rem) && lt != Ty::F64 {
+                    self.guard_divisor(rv, out)
+                } else {
+                    rv
+                };
                 let ir_op = match (&lt, op) {
                     (Ty::F64, BinOp::Add) => IrBinOp::F64Add,
                     (Ty::F64, BinOp::Sub) => IrBinOp::F64Sub,
@@ -10444,48 +10474,50 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 }
 
-fn expr_may_trap_or_call(e: &IrExpr) -> bool {
+fn expr_may_trap_or_call(e: &IrExpr, me: FnId) -> bool {
     match e {
+        // A direct self-call adds no trap source the body does not already show.
+        IrExpr::Call { fn_id, args, .. } if *fn_id == me => args.iter().any(|a| expr_may_trap_or_call(a, me)),
         IrExpr::Call { .. } | IrExpr::CallIndirect { .. } | IrExpr::CallExtern { .. } => true,
         IrExpr::BinOp { op, lhs, rhs } => {
             matches!(
                 op,
                 IrBinOp::I64SDiv | IrBinOp::I64UDiv | IrBinOp::I64SRem | IrBinOp::I64URem
-            ) || expr_may_trap_or_call(lhs)
-                || expr_may_trap_or_call(rhs)
+            ) || expr_may_trap_or_call(lhs, me)
+                || expr_may_trap_or_call(rhs, me)
         }
-        IrExpr::NegI64(x) | IrExpr::NegF64(x) | IrExpr::BoolNot(x) => expr_may_trap_or_call(x),
-        IrExpr::Builtin { args, .. } => args.iter().any(expr_may_trap_or_call),
+        IrExpr::NegI64(x) | IrExpr::NegF64(x) | IrExpr::BoolNot(x) => expr_may_trap_or_call(x, me),
+        IrExpr::Builtin { args, .. } => args.iter().any(|a| expr_may_trap_or_call(a, me)),
         _ => false,
     }
 }
 
-fn stmts_may_trap_or_call(stmts: &[IrStmt]) -> bool {
+fn stmts_may_trap_or_call(stmts: &[IrStmt], me: FnId) -> bool {
     stmts.iter().any(|s| match s {
         IrStmt::TrapIfFalse { .. } => true,
-        IrStmt::SetLocal { value, .. } | IrStmt::Expr(value) => expr_may_trap_or_call(value),
+        IrStmt::SetLocal { value, .. } | IrStmt::Expr(value) => expr_may_trap_or_call(value, me),
         IrStmt::StoreI64 { ptr, value, .. }
         | IrStmt::StoreF64 { ptr, value, .. }
         | IrStmt::StoreI32 { ptr, value, .. }
         | IrStmt::StoreI16 { ptr, value, .. }
         | IrStmt::StoreF32 { ptr, value, .. }
         | IrStmt::StoreU8 { ptr, value } => {
-            expr_may_trap_or_call(ptr) || expr_may_trap_or_call(value)
+            expr_may_trap_or_call(ptr, me) || expr_may_trap_or_call(value, me)
         }
         IrStmt::MemCopy { dst, src, len } => {
-            expr_may_trap_or_call(dst) || expr_may_trap_or_call(src) || expr_may_trap_or_call(len)
+            expr_may_trap_or_call(dst, me) || expr_may_trap_or_call(src, me) || expr_may_trap_or_call(len, me)
         }
         IrStmt::If {
             cond,
             then_body,
             else_body,
         } => {
-            expr_may_trap_or_call(cond)
-                || stmts_may_trap_or_call(then_body)
-                || stmts_may_trap_or_call(else_body)
+            expr_may_trap_or_call(cond, me)
+                || stmts_may_trap_or_call(then_body, me)
+                || stmts_may_trap_or_call(else_body, me)
         }
-        IrStmt::Loop(b) => stmts_may_trap_or_call(b),
-        IrStmt::Return(Some(e)) => expr_may_trap_or_call(e),
+        IrStmt::Loop(b) => stmts_may_trap_or_call(b, me),
+        IrStmt::Return(Some(e)) => expr_may_trap_or_call(e, me),
         IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => false,
     })
 }
