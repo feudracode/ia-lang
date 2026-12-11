@@ -625,12 +625,16 @@ fn inline_in_expr(
                         value: a,
                     });
                 }
-                let last_idx = callee.body.len() - 1;
-                for s in &callee.body[..last_idx] {
+                // Only a trailing `return` is consumed here; any other last statement is real work.
+                let (body, last) = match callee.body.split_last() {
+                    Some((last @ IrStmt::Return(_), rest)) => (rest, Some(last)),
+                    _ => (&callee.body[..], None),
+                };
+                for s in body {
                     pre.push(remap_stmt_locals(s, base));
                 }
                 *inlined += 1;
-                if let IrStmt::Return(Some(ret_e)) = &callee.body[last_idx] {
+                if let Some(IrStmt::Return(Some(ret_e))) = last {
                     let remapped = remap_expr_locals(ret_e, base);
                     if ret_ty != IrType::Void {
                         let res_loc = LocalId(*next_local);

@@ -21,11 +21,11 @@ pub enum Event {
     ClearHistory,
 }
 
-pub fn init() -> State [pure] {
+pub fn init() -> State {
     State { display: "0", expr_label: "", acc: 0.0, pending_op: "", fresh_entry: true, error_msg: "", history: [] }
 }
 
-pub fn apply_binary_op(lhs: f64, op: str, rhs: f64) -> Result<f64, str> [pure] {
+pub fn apply_binary_op(lhs: f64, op: str, rhs: f64) -> Result<f64, str> {
     if op == "+" {
         return ok(lhs + rhs)
     }
@@ -44,14 +44,14 @@ pub fn apply_binary_op(lhs: f64, op: str, rhs: f64) -> Result<f64, str> [pure] {
     ok(rhs)
 }
 
-pub fn parse_display(s: str) -> f64 [pure] {
+pub fn parse_display(s: str) -> f64 {
     match str_parse_f64(s) {
         ok(v) => v,
         err(_) => 0.0,
     }
 }
 
-pub fn fmt_calc_num(v: f64) -> str [pure] {
+pub fn fmt_calc_num(v: f64) -> str {
     let rounded = f64_to_i64(v)
     if i64_to_f64(rounded) == v {
         i64_to_str(rounded)
@@ -81,28 +81,28 @@ pub fn append_history(hist: List<str>, item: str) -> List<str> [pure]
     out
 }
 
-pub fn update(state: State, event: Event) -> State [pure] {
+pub fn update(state: State, event: Event) -> State {
     match event {
         Event::Clear => init(),
-        Event::ClearEntry => State { display: "0", expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: true, error_msg: "", history: state.history },
-        Event::ClearHistory => State { display: state.display, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: state.fresh_entry, error_msg: state.error_msg, history: [] },
+        Event::ClearEntry => State { ..state, display: "0", fresh_entry: true, error_msg: "" },
+        Event::ClearHistory => State { ..state, history: [] },
         Event::Digit(d) => {
             if state.fresh_entry || state.display == "0" || state.error_msg.len() > 0 {
-                return State { display: d, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
+                return State { ..state, display: d, fresh_entry: false, error_msg: "" }
             }
             if state.display.len() >= 16 {
                 return state
             }
-            State { display: state.display + d, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
+            State { ..state, display: state.display + d, fresh_entry: false, error_msg: "" }
         },
         Event::Dot => {
             if state.fresh_entry || state.error_msg.len() > 0 {
-                return State { display: "0.", expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
+                return State { ..state, display: "0.", fresh_entry: false, error_msg: "" }
             }
             if state.display.contains(".") {
                 return state
             }
-            State { display: state.display + ".", expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: false, error_msg: "", history: state.history }
+            State { ..state, display: state.display + ".", fresh_entry: false, error_msg: "" }
         },
         Event::ToggleSign => {
             if state.display == "0" || state.error_msg.len() > 0 {
@@ -113,11 +113,11 @@ pub fn update(state: State, event: Event) -> State [pure] {
             } else {
                 "-" + state.display
             }
-            State { display: next_disp, expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: state.fresh_entry, error_msg: "", history: state.history }
+            State { ..state, display: next_disp, error_msg: "" }
         },
         Event::Percent => {
             let cur = parse_display(state.display) / 100.0
-            State { display: fmt_calc_num(cur), expr_label: state.expr_label, acc: state.acc, pending_op: state.pending_op, fresh_entry: true, error_msg: "", history: state.history }
+            State { ..state, display: fmt_calc_num(cur), fresh_entry: true, error_msg: "" }
         },
         Event::Op(next_op) => {
             let rhs = parse_display(state.display)
@@ -154,7 +154,7 @@ pub fn update(state: State, event: Event) -> State [pure] {
     }
 }
 
-pub fn view(state: State) -> Html [pure] {
+pub fn view(state: State) -> Html {
     let mut hist_items: List<Html> = []
     for item in state.history {
         hist_items.push(div("", [text(item)]))

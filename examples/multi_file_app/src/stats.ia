@@ -3,7 +3,7 @@ pub struct Summary {
     total: i64,
 }
 
-fn secret_bias(n: i64) -> i64 [pure] {
+fn secret_bias(n: i64) -> i64 {
     n + 0
 }
 
@@ -17,6 +17,6 @@ pub fn summarize(xs: List<i64>) -> Summary [pure]
     Summary { count: list_len(xs), total: sum }
 }
 
-pub fn format_summary(s: Summary) -> str [pure] {
+pub fn format_summary(s: Summary) -> str {
     f"count={s.count}, total={s.total}"
 }

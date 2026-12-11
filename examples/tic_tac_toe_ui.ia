@@ -20,23 +20,14 @@ pub fn empty_board() -> List<str> [pure]
     ["", "", "", "", "", "", "", "", ""]
 }
 
-pub fn init() -> State [pure] {
+pub fn init() -> State {
     State { board: empty_board(), turn: "X", winner: "", x_wins: 0, o_wins: 0, draws: 0 }
 }
 
-fn check_line(b: List<str>, a: i64, k: i64, c: i64) -> str [pure] {
-    let va = match b.get(a) {
-        some(v) => v,
-        none => "",
-    }
-    let vk = match b.get(k) {
-        some(v) => v,
-        none => "",
-    }
-    let vc = match b.get(c) {
-        some(v) => v,
-        none => "",
-    }
+fn check_line(b: List<str>, a: i64, k: i64, c: i64) -> str {
+    let va = b.get(a) ?? ""
+    let vk = b.get(k) ?? ""
+    let vc = b.get(c) ?? ""
     if va != "" && va == vk && vk == vc {
         va
     } else {
@@ -68,18 +59,15 @@ pub fn detect_winner(b: List<str>) -> str [pure]
     }
 }
 
-pub fn update(state: State, event: Event) -> State [pure] {
+pub fn update(state: State, event: Event) -> State {
     match event {
-        Event::NewRound => State { board: empty_board(), turn: "X", winner: "", x_wins: state.x_wins, o_wins: state.o_wins, draws: state.draws },
+        Event::NewRound => State { ..state, board: empty_board(), turn: "X", winner: "" },
         Event::ResetAll => init(),
         Event::Play(idx) => {
             if state.winner != "" || idx < 0 || idx >= 9 {
                 return state
             }
-            let cur = match state.board.get(idx) {
-                some(v) => v,
-                none => "?",
-            }
+            let cur = state.board.get(idx) ?? "?"
             if cur != "" {
                 return state
             }
@@ -119,7 +107,7 @@ pub fn update(state: State, event: Event) -> State [pure] {
     }
 }
 
-pub fn view(state: State) -> Html [pure] {
+pub fn view(state: State) -> Html {
     let status = if state.winner == "Draw" {
         "Round ended in a Draw!"
     } else if state.winner != "" {
@@ -130,10 +118,7 @@ pub fn view(state: State) -> Html [pure] {
     let mut cells: List<Html> = []
     let mut i = 0
     while i < 9 {
-        let mark = match state.board.get(i) {
-            some(v) => v,
-            none => "",
-        }
+        let mark = state.board.get(i) ?? ""
         let label = if mark == "" {
             " "
         } else {

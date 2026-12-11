@@ -10,7 +10,7 @@ pub enum Event {
     Reset,
 }
 
-pub fn init() -> State [pure] {
+pub fn init() -> State {
     State { count: 0, step: 1 }
 }
 
@@ -25,7 +25,7 @@ pub fn update(state: State, event: Event) -> State [pure]
     }
 }
 
-pub fn view(state: State) -> Html [pure] {
+pub fn view(state: State) -> Html {
     div(attr("class", "card"), [
         h1("Counter"),
         p("Value: " + i64_to_str(state.count)),

@@ -1,0 +1,11 @@
+fn run(n: i64) -> i64 [pure] {
+    let xs: List<i64> = []
+    for i in 0..n {
+        xs.push(i)
+    }
+    xs.map(|x: i64| x * 3).filter(|x: i64| x % 2 == 0).fold(0, |acc: i64, x: i64| (acc + x) % 1000000007)
+}
+
+pub fn main() [io] {
+    println(run(2000000))
+}

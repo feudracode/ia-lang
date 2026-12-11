@@ -12,7 +12,7 @@ extern "C" fn labs(x: i64) -> i64 [unsafe]
 
 pub trait Summarizable {
     fn summary(self) -> str [pure]
-    fn badge(self) -> str [pure] {
+    fn badge(self) -> str {
         f"[{self.summary()}]"
     }
 }
@@ -22,11 +22,11 @@ pub struct Pair<A, B> {
     second: B,
 }
 
-pub fn make_pair<A, B>(a: A, b: B) -> Pair<A, B> [pure] {
+pub fn make_pair<A, B>(a: A, b: B) -> Pair<A, B> {
     Pair<A, B> { first: a, second: b }
 }
 
-pub fn describe<T: Summarizable>(item: T) -> str [pure] {
+pub fn describe<T: Summarizable>(item: T) -> str {
     item.badge()
 }
 
@@ -36,13 +36,13 @@ pub struct Metric {
 }
 
 impl Summarizable for Metric {
-    fn summary(self) -> str [pure] {
+    fn summary(self) -> str {
         f"{self.name}={self.value}"
     }
 }
 
 impl Metric {
-    fn scaled(self, factor: i64) -> i64 [pure] {
+    fn scaled(self, factor: i64) -> i64 {
         self.value * factor
     }
 }
@@ -53,7 +53,7 @@ struct ScopedScratch {
 }
 
 impl Drop for ScopedScratch {
-    fn drop(self) [pure] {
+    fn drop(self) {
         buf_free(self.buf)
     }
 }
@@ -69,7 +69,7 @@ pub fn clamp_score(x: i64) -> i64 [pure]
     }
 }
 
-pub fn classify_pair(p: Pair<i64, i64>) -> str [pure] {
+pub fn classify_pair(p: Pair<i64, i64>) -> str {
     match p {
         Pair { first: 0, second: 0 } => "origin",
         Pair { first: x, second: y } if x == y => f"diag:{x}",
@@ -77,7 +77,7 @@ pub fn classify_pair(p: Pair<i64, i64>) -> str [pure] {
     }
 }
 
-pub fn parse_and_sum_csv(csv: str) -> i64 [pure] {
+pub fn parse_and_sum_csv(csv: str) -> i64 {
     let parts = csv.trim().split(",")
     let nums = parts.map(|s: str| match str_parse_i64(s.trim()) {
         ok(n) => n,
@@ -87,7 +87,7 @@ pub fn parse_and_sum_csv(csv: str) -> i64 [pure] {
     positives.fold(0, |acc: i64, n: i64| acc + n)
 }
 
-pub fn zero_leak_loop_delta() -> i64 [pure] {
+pub fn zero_leak_loop_delta() -> i64 {
     let before = heap_live_allocs()
     for i in 0..2000 {
         let b = buf_new(64)

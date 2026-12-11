@@ -99,7 +99,7 @@ def main() -> int:
     has_rustc = shutil.which("rustc") is not None
     has_node = shutil.which("node") is not None
 
-    workloads = ["fib35", "loop_sum", "arena_buf"]
+    workloads = ["fib35", "loop_sum", "arena_buf", "strings", "pipeline", "wordcount", "structs"]
     results = []
 
     with tempfile.TemporaryDirectory(prefix="ia_bench_") as tmp_s:
@@ -173,7 +173,7 @@ def main() -> int:
                 entry["runtimes"]["nodejs"] = stats_js
 
             # 6. Python 3
-            py_runs = 3 if name in ("fib35", "loop_sum") else 5
+            py_runs = 3 if name in ("fib35", "loop_sum", "structs", "pipeline") else 5
             out_py, stats_py = measure_cmd([sys.executable, str(py_src)], runs=py_runs, warmup=1)
             assert out_py == out_ia_nat, f"checksum mismatch Python: {out_py} != {out_ia_nat}"
             entry["runtimes"]["python"] = stats_py

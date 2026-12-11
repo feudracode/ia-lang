@@ -23,11 +23,11 @@ pub enum Event {
     Reset,
 }
 
-pub fn init() -> State [pure] {
+pub fn init() -> State {
     State { label_draft: "", amount_draft: "", next_id: 3, error_msg: "", items: [Transaction { id: 1, label: "Salary Deposit", amount: 2400.0 }, Transaction { id: 2, label: "Cloud Server", amount: -48.5 }] }
 }
 
-pub fn summarize(items: List<Transaction>) -> (f64, f64, f64) [pure] {
+pub fn summarize(items: List<Transaction>) -> (f64, f64, f64) {
     let mut income = 0.0
     let mut expense = 0.0
     for tx in items {
@@ -40,15 +40,15 @@ pub fn summarize(items: List<Transaction>) -> (f64, f64, f64) [pure] {
     (income - expense, income, expense)
 }
 
-pub fn update(state: State, event: Event) -> State [pure] {
+pub fn update(state: State, event: Event) -> State {
     match event {
         Event::Reset => State { label_draft: "", amount_draft: "", next_id: 1, error_msg: "", items: [] },
-        Event::SetLabel(v) => State { label_draft: v, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "", items: state.items },
-        Event::SetAmount(v) => State { label_draft: state.label_draft, amount_draft: v, next_id: state.next_id, error_msg: "", items: state.items },
+        Event::SetLabel(v) => State { ..state, label_draft: v, error_msg: "" },
+        Event::SetAmount(v) => State { ..state, amount_draft: v, error_msg: "" },
         Event::AddTransaction => {
             let lbl = state.label_draft.trim()
             if lbl.len() == 0 {
-                return State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "Enter a label", items: state.items }
+                return State { ..state, error_msg: "Enter a label" }
             }
             match str_parse_f64(state.amount_draft.trim()) {
                 err(msg) => State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: f"Invalid amount: {msg}", items: state.items },
@@ -67,30 +67,21 @@ pub fn update(state: State, event: Event) -> State [pure] {
             if parts.len() != 2 {
                 return state
             }
-            let lbl = match parts.get(0) {
-                some(v) => v,
-                none => "Item",
-            }
-            let amt_s = match parts.get(1) {
-                some(v) => v,
-                none => "0",
-            }
-            let amt = match str_parse_f64(amt_s) {
-                ok(v) => v,
-                err(_) => 0.0,
-            }
+            let lbl = parts.get(0) ?? "Item"
+            let amt_s = parts.get(1) ?? "0"
+            let amt = str_parse_f64(amt_s) ?? 0.0
             let mut next_items: List<Transaction> = []
             for tx in state.items {
                 next_items.push(tx)
             }
             next_items.push(Transaction { id: state.next_id, label: lbl, amount: amt })
-            State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id + 1, error_msg: "", items: next_items }
+            State { ..state, next_id: state.next_id + 1, error_msg: "", items: next_items }
         },
-        Event::Remove(id) => State { label_draft: state.label_draft, amount_draft: state.amount_draft, next_id: state.next_id, error_msg: "", items: state.items.filter(|tx: Transaction| tx.id != id) },
+        Event::Remove(id) => State { ..state, error_msg: "", items: state.items.filter(|tx: Transaction| tx.id != id) },
     }
 }
 
-pub fn view(state: State) -> Html [pure] {
+pub fn view(state: State) -> Html {
     let (balance, income, expense) = summarize(state.items)
     let mut rows: List<Html> = []
     for tx in state.items {

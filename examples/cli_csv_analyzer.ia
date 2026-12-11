@@ -4,7 +4,7 @@ pub struct SaleRow {
     revenue: f64,
 }
 
-pub fn parse_csv(csv_text: str) -> Result<List<SaleRow>, str> [pure] {
+pub fn parse_csv(csv_text: str) -> Result<List<SaleRow>, str> {
     let lines = csv_text.split("\n")
     let mut rows: List<SaleRow> = []
     let mut idx = 0
@@ -40,10 +40,7 @@ pub fn analyze_sales(rows: List<SaleRow>) -> (i64, f64, f64, f64) [pure]
     ensures(r => r.0 == rows.len() && r.2 <= r.3)
 {
     let revenues = rows.map(|row: SaleRow| row.revenue)
-    let first = match revenues.get(0) {
-        some(v) => v,
-        none => 0.0,
-    }
+    let first = revenues.get(0) ?? 0.0
     let total = revenues.fold(0.0, |acc: f64, x: f64| acc + x)
     let mut lo = first
     let mut hi = first
@@ -58,13 +55,10 @@ pub fn analyze_sales(rows: List<SaleRow>) -> (i64, f64, f64, f64) [pure]
     (rows.len(), total, lo, hi)
 }
 
-pub fn totals_by_region(rows: List<SaleRow>) -> Map<str, f64> [pure] {
+pub fn totals_by_region(rows: List<SaleRow>) -> Map<str, f64> {
     let mut by_reg: Map<str, f64> = map_new()
     for row in rows {
-        let prev = match by_reg.get(row.region) {
-            some(v) => v,
-            none => 0.0,
-        }
+        let prev = by_reg.get(row.region) ?? 0.0
         by_reg.set(row.region, prev + row.revenue)
     }
     by_reg
@@ -84,10 +78,7 @@ pub fn main() [io] {
     if let ok(rows) = parse_csv(sample) {
         let (count, total, lo, hi) = analyze_sales(rows)
         let by_reg = totals_by_region(rows)
-        let eu = match by_reg.get("EU") {
-            some(v) => v,
-            none => 0.0,
-        }
+        let eu = by_reg.get("EU") ?? 0.0
         println(f"rows={count} total={total} min={lo} max={hi} EU={eu}")
     }
 }

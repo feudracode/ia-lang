@@ -2210,3 +2210,123 @@ fn closure_bare_return_with_inferred_value_type_is_rejected() {
     );
     assert_eq!(out.stdout, "30\n");
 }
+
+#[test]
+fn parity_unit_tail_calls_are_executed() {
+    let out = eval_parity(
+        r#"
+struct P { x: i64 }
+fn keep(p: P, xs: List<P>) { xs.push(p) }
+fn pass(p: P, xs: List<P>) { keep(p, xs) }
+fn twice(xs: List<P>) { if xs.len() < 9 { pass(P { x: 1 }, xs) } else { pass(P { x: 2 }, xs) } }
+fn by_match(o: Option<i64>, xs: List<P>) { match o { some(v) => pass(P { x: v }, xs), none => keep(P { x: 0 }, xs) } }
+pub fn main() [io] {
+    let xs: List<P> = []
+    pass(P { x: 5 }, xs)
+    twice(xs)
+    by_match(some(7), xs)
+    by_match(none, xs)
+    let f = |q: P| keep(q, xs)
+    f(P { x: 9 })
+    for i in 0..2 { pass(P { x: i }, xs) }
+    println(xs.len())
+}
+
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert_eq!(out.stdout, "7
+");
+}
+
+#[test]
+fn parity_structs_passed_to_read_only_params_are_freed() {
+    let out = eval_parity(
+        r#"
+struct P { x: i64, y: i64 }
+fn step(p: P, i: i64) -> P [pure] { P { x: p.y + i, y: (p.x * 3 + 1) % 1000003 } }
+fn peek(p: P) -> i64 { p.x }
+fn fwd(p: P) -> i64 { peek(p) }
+pub fn main() [io] {
+    let base = heap_live_allocs()
+    let mut acc = 0
+    for i in 0..200 {
+        let p = P { x: i, y: i * 2 }
+        let q = step(p, i)
+        acc = acc + q.x + fwd(q)
+    }
+    let leaked = heap_live_allocs() - base
+    println(f"{acc} leaked={leaked} ")
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert!(out.stdout.contains(" leaked=0 "), "{out:?}");
+}
+
+#[test]
+fn parity_hashed_map_matches_reference_and_options_do_not_leak() {
+    let src = include_str!("data/map_stress.ia");
+    let out = eval_parity(src);
+    assert!(out.trap.is_none(), "{out:?}");
+    // Reference values computed with Python dict semantics (see data/map_stress.ia).
+    assert_eq!(out.stdout, "225 535453903 87 82235\nleaked=0\n");
+}
+
+#[test]
+fn parity_coalesce_operator_is_lazy_and_leak_free() {
+    let out = eval_parity(
+        r#"
+fn boom() -> i64 {
+    println("evaluated")
+    99
+}
+pub fn main() {
+    let xs = [10, 20]
+    let m: Map<str, str> = map_new()
+    m.set("a", "alpha")
+    println(xs.get(1) ?? boom())
+    println(xs.get(5) ?? boom())
+    println(m.get("a") ?? "none")
+    println(m.get("z") ?? "none")
+    println("x".parse_i64() ?? -1)
+    let b = heap_live_allocs()
+    for i in 0..100 {
+        let v = xs.get(i % 3) ?? 0
+    }
+    println(heap_live_allocs() - b)
+    println(xs.get(0) ?? 1 + 2)
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert_eq!(out.stdout, "20\nevaluated\n99\nalpha\nnone\n-1\n0\n10\n");
+}
+
+#[test]
+fn unannotated_fns_infer_effects_but_explicit_pure_is_enforced() {
+    let (_, _, diags) = check_source(
+        "fn a(x: i64) { println(x) }\nfn b(x: i64) { a(x + 1) }\npub fn main() { b(1) }\n",
+    );
+    assert!(diags.is_empty(), "{diags:#?}");
+    let (_, _, diags) = check_source("fn d(x: i64) [pure] { println(x) }\npub fn main() { d(1) }\n");
+    assert!(diags.iter().any(|d| d.code == "E0302"), "{diags:#?}");
+}
+
+#[test]
+fn parity_struct_update_syntax_copies_unlisted_fields() {
+    let out = eval_parity(
+        r#"
+struct S { a: i64, name: str, b: i64 }
+fn bump(s: S) -> S { S { ..s, b: s.b + 1 } }
+pub fn main() {
+    let s = S { a: 1, name: f"n{1}", b: 2 }
+    let t = S { ..s, b: 5 }
+    let u = bump(bump(t))
+    let w = S { name: "w", ..u }
+    println(f"{t.a} {t.name} {t.b} {u.b} {w.name} {w.b} {s.name}")
+}
+"#,
+    );
+    assert_eq!(out.stdout, "1 n1 5 7 w 7 n1\n", "{out:?}");
+}

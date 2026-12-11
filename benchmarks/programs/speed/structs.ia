@@ -1,0 +1,17 @@
+struct P { x: i64, y: i64 }
+
+fn step(p: P, i: i64) -> P [pure] { P { x: p.y + i, y: (p.x * 3 + 1) % 1000003 } }
+
+fn run(n: i64) -> i64 [pure] {
+    let mut acc = 0
+    for i in 0..n {
+        let p = P { x: i, y: i * 2 }
+        let q = step(p, i)
+        acc = (acc + q.x + q.y) % 1000000007
+    }
+    acc
+}
+
+pub fn main() [io] {
+    println(run(3000000))
+}

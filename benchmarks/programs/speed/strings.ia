@@ -1,0 +1,15 @@
+fn run(n: i64) -> i64 [pure] {
+    let mut total = 0
+    for i in 0..n {
+        let s = f"item-{i}-x"
+        total = total + s.len()
+        if s.contains("77") {
+            total = total + 1
+        }
+    }
+    total
+}
+
+pub fn main() [io] {
+    println(run(1000000))
+}

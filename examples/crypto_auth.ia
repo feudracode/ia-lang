@@ -5,7 +5,7 @@ pub fn derive_token_digest(salt: str, secret: str) -> str [pure]
     hash_sha256(f"{salt}:{secret}")
 }
 
-pub fn verify_token(salt: str, candidate: str, expected_digest: str) -> bool [pure] {
+pub fn verify_token(salt: str, candidate: str, expected_digest: str) -> bool {
     if salt.len() < 4 || candidate.len() < 4 {
         return false
     }

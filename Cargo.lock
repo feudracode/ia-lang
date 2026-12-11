@@ -919,6 +919,7 @@ name = "ia-surface"
 version = "0.1.0"
 dependencies = [
  "ia-ast",
+ "ia-typeck",
 ]
 
 [[package]]

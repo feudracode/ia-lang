@@ -10,14 +10,14 @@ pub struct ApiError {
     error: str,
 }
 
-pub fn route_request(method: str, path: str, body: str) -> (i64, str) [pure] {
+pub fn route_request(method: str, path: str, body: str) -> (i64, str) {
     if method == "GET" && path == "/health" {
         return (200, "{\"status\":\"ok\",\"engine\":\"ia-http\"}")
     }
     if method == "POST" && path == "/tasks" {
         match TaskPayload::from_json(body) {
             ok(task) => {
-                let normalized = TaskPayload { id: task.id, title: task.title.trim(), done: task.done }
+                let normalized = TaskPayload { ..task, title: task.title.trim() }
                 return (201, normalized.to_json())
             },
             err(msg) => {

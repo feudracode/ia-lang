@@ -1240,6 +1240,7 @@ impl<'a> Parser<'a> {
 
     fn infix_op(kind: &TokenKind) -> Option<(BinOp, u8)> {
         match kind {
+            TokenKind::QuestionQuestion => Some((BinOp::Coalesce, 1)),
             TokenKind::PipePipe => Some((BinOp::Or, 2)),
             TokenKind::AmpAmp => Some((BinOp::And, 3)),
             TokenKind::Pipe => Some((BinOp::BitOr, 4)),
@@ -1683,6 +1684,15 @@ impl<'a> Parser<'a> {
                     self.advance(); // {
                     let mut fields = Vec::new();
                     while !matches!(self.cur().kind, TokenKind::RBrace | TokenKind::Eof) {
+                        // `..base` copies every field not listed (stored as the pseudo-field "..").
+                        if self.eat(&TokenKind::DotDot) {
+                            let base = self.parse_expr(true)?;
+                            fields.push(("..".to_string(), base));
+                            if !self.eat(&TokenKind::Comma) {
+                                break;
+                            }
+                            continue;
+                        }
                         let (fname, _) = self.expect_ident("field name")?;
                         self.expect(&TokenKind::Colon, "`:`")?;
                         let fval = self.parse_expr(true)?;

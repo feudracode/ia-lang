@@ -25,7 +25,7 @@
 ## Functions & Effects {#functions} {#effects}
 
 ```rust
-pub fn add(a: i64, b: i64) -> i64 [pure] {
+pub fn add(a: i64, b: i64) -> i64 {
     a + b
 }
 
@@ -51,7 +51,7 @@ Builtins:
 ## Variables & Control Flow {#variables} {#syntax}
 
 ```rust
-fn sum_even(limit: i64) -> i64 [pure] {
+fn sum_even(limit: i64) -> i64 {
     let mut acc = 0
     for i in 0..limit {
         if i % 2 != 0 {
@@ -66,7 +66,7 @@ fn sum_even(limit: i64) -> i64 [pure] {
 ## Collections & Hybrid Memory {#memory}
 
 ```rust
-fn demo_collections() -> i64 [pure] {
+fn demo_collections() -> i64 {
     let xs = [10, 20]
     xs.push(30)
     let m: Map<str, i64> = map_new()
@@ -86,14 +86,14 @@ test "collections and arena work" {
 ## Option, Result & `?` Propagation {#option-result}
 
 ```rust
-fn safe_div(a: i64, b: i64) -> Result<i64, str> [pure] {
+fn safe_div(a: i64, b: i64) -> Result<i64, str> {
     if b == 0 {
         return err("division_by_zero")
     }
     ok(a / b)
 }
 
-fn double_div(a: i64, b: i64) -> Result<i64, str> [pure] {
+fn double_div(a: i64, b: i64) -> Result<i64, str> {
     let q = safe_div(a, b)?
     ok(q * 2)
 }
@@ -107,7 +107,7 @@ enum Shape {
     Rect(f64, f64),
 }
 
-fn area(s: Shape) -> f64 [pure] {
+fn area(s: Shape) -> f64 {
     match s {
         Shape::Circle(r) => 3.14159265 * r * r,
         Shape::Rect(w, h) => w * h,
@@ -146,7 +146,7 @@ extern "C" fn sqrt(x: f64) -> f64 [unsafe]
 
 trait Show {
     fn show(self) -> str [pure]
-    fn bracketed(self) -> str [pure] {
+    fn bracketed(self) -> str {
         f"<{self.show()}>"
     }
 }
@@ -156,16 +156,16 @@ struct Boxed<T> {
 }
 
 impl Show for Boxed<i64> {
-    fn show(self) -> str [pure] {
+    fn show(self) -> str {
         f"{self.val}"
     }
 }
 
-fn describe<T: Show>(item: T) -> str [pure] {
+fn describe<T: Show>(item: T) -> str {
     item.bracketed()
 }
 
-fn sum_positive_scaled(xs: List<i64>, factor: i64) -> i64 [pure] {
+fn sum_positive_scaled(xs: List<i64>, factor: i64) -> i64 {
     let pos = xs.filter(|n: i64| n > 0)
     let scaled = pos.map(|n: i64| n * factor)
     scaled.fold(0, |acc: i64, v: i64| acc + v)
@@ -193,18 +193,18 @@ pub enum Event {
     Reset,
 }
 
-pub fn init() -> State [pure] {
+pub fn init() -> State {
     State { count: 0 }
 }
 
-pub fn update(state: State, event: Event) -> State [pure] {
+pub fn update(state: State, event: Event) -> State {
     match event {
         Event::Inc => State { count: state.count + 1 },
         Event::Reset => State { count: 0 },
     }
 }
 
-pub fn view(state: State) -> Html [pure] {
+pub fn view(state: State) -> Html {
     div(attr("class", "counter"), [
         h1("Count: " + i64_to_str(state.count)),
         btn("+1", "Inc"),
@@ -235,7 +235,7 @@ pub struct Metric {
     val: i64,
 }
 
-pub fn summarize(m: Metric, extra: Option<i64>) -> (str, i64) [pure] {
+pub fn summarize(m: Metric, extra: Option<i64>) -> (str, i64) {
     let bonus = if let some(v) = extra { v } else { 0 }
     (m.name.to_upper(), m.val + bonus)
 }
@@ -260,7 +260,7 @@ test "v0.3 tuples if let derive json sha256 and channels" {
 
 ## v0.4: Methods, `dyn Trait`, `async`, Auto-Free {#v04}
 
-- Prefer receiver methods: `s.len()`, `s.trim().split(",")`, `xs.push(v)`, `xs.get(i)`, `m.set(k, v)`, `xs.map(f).filter(p).fold(0, g)`, `opt.unwrap_or(d)`, `"42".parse_i64()`. They cost 25-40% fewer tokens than `str_len(s)`-style calls.
+- Prefer receiver methods: `s.len()`, `s.trim().split(",")`, `xs.push(v)`, `xs.get(i)`, `m.set(k, v)`, `xs.map(f).filter(p).fold(0, g)`, `opt ?? d`, `"42".parse_i64()`. They cost 25-40% fewer tokens than `str_len(s)`-style calls.
 - `.char_at(i)` returns the byte as `Option<i64>`.
 - `List<dyn Trait>` holds mixed implementors; `s.area()` dispatches dynamically.
 - `async fn` returns `Future<T>`; `await f(x)` inside `async fn`; `block_on(fut)` from sync code.
@@ -279,11 +279,31 @@ async fn sum() -> i64 { await twice(20) + await twice(1) }
 test "v0.4 methods, dyn and async" {
     let words = "  vibe,code,ia  ".trim().split(",")
     assert words.map(|w: str| w.len()).filter(|n: i64| n > 2).len() == 2
-    assert f"{words.get(5).unwrap_or("none")}" == "none"
+    assert f"{words.get(5) ?? "none"}" == "none"
     let shapes: List<dyn Shape> = [Sq { s: 3 }, Rect { w: 2, h: 5 }]
     assert shapes.map(|s: dyn Shape| s.area()).fold(0, |a: i64, b: i64| a + b) == 19
     assert block_on(sum()) == 42
     assert "42".parse_i64().unwrap_or(0) == 42
+}
+```
+
+## v0.5: Shortest Forms {#v05}
+
+- Effects are inferred: omit `[...]` and the compiler uses what the body calls. Write `[pure]`/`[io]` only to enforce or document an API.
+- `opt ?? default` replaces `match opt { some(v) => v, none => default }` (also `ok`/`err`); `default` runs only when needed.
+- `S { ..old, field: v }` copies every other field from `old` (MVU `update` in one line).
+- Closure params need no types: `xs.fold(0, |a, b| a + b)`.
+
+```rust
+struct Todo { title: str, done: bool, votes: i64 }
+fn toggle(t: Todo) -> Todo { Todo { ..t, done: !t.done } }
+
+test "v0.5 shortest forms" {
+    let xs = [3, 4]
+    let t = toggle(Todo { title: "ship", done: false, votes: 2 })
+    assert t.done && t.votes == 2
+    assert (xs.get(9) ?? 0) + xs.fold(0, |a, b| a + b) == 7
+    assert ("x".parse_i64() ?? -1) == -1
 }
 ```
 

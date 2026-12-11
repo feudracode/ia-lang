@@ -264,8 +264,21 @@ pub struct CheckedProgram {
 }
 
 pub fn check(program: &Program, source: &str, file: &str) -> CheckedProgram {
-    let mut checker = Checker::new(source, file);
-    checker.check_program(program);
+    // Fns without an effect annotation get the union of what they call. Inferred sets only
+    // grow, so re-checking until they stop changing terminates (bounded by fns x effects).
+    let mut inferred: HashMap<String, EffectSet> = HashMap::new();
+    let mut checker;
+    let mut rounds = 0;
+    loop {
+        checker = Checker::new(source, file);
+        checker.inferred_effects = inferred.clone();
+        checker.check_program(program);
+        rounds += 1;
+        if checker.inferred_effects == inferred || rounds >= 32 {
+            break;
+        }
+        inferred = checker.inferred_effects.clone();
+    }
     CheckedProgram {
         structs: checker.structs,
         enums: checker.enums,
@@ -356,6 +369,9 @@ struct Checker<'a> {
     closure_returns: Vec<Vec<(Ty, Span)>>,
     current_effects: EffectSet,
     current_fn_name: String,
+    /// The fn being checked has no effect annotation: missing effects are inferred, not errors.
+    current_fn_infers: bool,
+    inferred_effects: HashMap<String, EffectSet>,
     current_fn_sig_line: usize,
     in_contract: bool,
     in_async_fn: bool,
@@ -411,6 +427,8 @@ impl<'a> Checker<'a> {
             closure_returns: Vec::new(),
             current_effects: EffectSet::pure(),
             current_fn_name: String::new(),
+            current_fn_infers: false,
+            inferred_effects: HashMap::new(),
             current_fn_sig_line: 1,
             in_contract: false,
             in_async_fn: false,
@@ -1824,7 +1842,7 @@ impl<'a> Checker<'a> {
                                 name: f.name.clone(),
                                 params,
                                 ret,
-                                effects: f.effects.clone(),
+                                effects: self.decl_effects(&f.name, f.effects_explicit, &f.effects),
                             },
                         );
                     } else {
@@ -2556,10 +2574,10 @@ impl<'a> Checker<'a> {
             self.functions.insert(
                 full_name.clone(),
                 FnSig {
+                    effects: self.decl_effects(&full_name, m.effects_explicit, &m.effects),
                     name: full_name,
                     params,
                     ret,
-                    effects: m.effects.clone(),
                 },
             );
         }
@@ -2744,7 +2762,7 @@ impl<'a> Checker<'a> {
                 name: f.name.clone(),
                 params,
                 ret,
-                effects: f.effects.clone(),
+                effects: self.decl_effects(&f.name, f.effects_explicit, &f.effects),
             },
         );
         self.check_fn(f);
@@ -2857,6 +2875,7 @@ impl<'a> Checker<'a> {
         self.current_ret = body_expected_ret.clone();
         self.current_effects = sig.effects.clone();
         self.current_fn_name = f.name.clone();
+        self.current_fn_infers = !f.effects_explicit;
         self.current_fn_sig_line = f.sig_span.line;
 
         self.push_scope();
@@ -2931,6 +2950,7 @@ impl<'a> Checker<'a> {
         self.current_effects =
             EffectSet::from_effects([Effect::Io, Effect::Fs, Effect::Net, Effect::Unsafe]);
         self.current_fn_name = format!("test \"{}\"", t.name);
+        self.current_fn_infers = false;
         self.current_fn_sig_line = t.span.line;
 
         self.push_scope();
@@ -3353,6 +3373,26 @@ impl<'a> Checker<'a> {
                     Ty::Bool
                 }
             },
+            ExprKind::Binary { op: BinOp::Coalesce, left, right } => {
+                let lt = self.check_expr(left, None);
+                let inner = match &lt {
+                    Ty::Option(t) | Ty::Result(t, _) => t.as_ref().clone(),
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0204",
+                            DiagnosticCategory::TypeError,
+                            &self.file,
+                            left.span,
+                            format!("`??` expects an `Option<T>` or `Result<T, E>` on the left, found `{other}`"),
+                        ));
+                        Ty::Unknown
+                    }
+                };
+                let rt = self.check_expr(right, if inner != Ty::Unknown { Some(&inner) } else { None });
+                self.expect_type(&inner, &rt, right.span, "`??` default must match the payload type");
+                if inner == Ty::Unknown { rt } else { inner }
+            }
             ExprKind::Binary { op, left, right } => {
                 let lt = self.check_expr(left, None);
                 let rt = self.check_expr(right, if lt != Ty::Unknown { Some(&lt) } else { None });
@@ -3404,6 +3444,7 @@ impl<'a> Checker<'a> {
                         self.expect_type(&lt, &rt, right.span, &format!("mismatched operand types for `{op}`"));
                         Ty::Bool
                     }
+                    BinOp::Coalesce => Ty::Unknown, // handled above
                     BinOp::And | BinOp::Or => {
                         self.expect_type(&Ty::Bool, &lt, left.span, &format!("left operand of `{op}` must be `bool`"));
                         self.expect_type(&Ty::Bool, &rt, right.span, &format!("right operand of `{op}` must be `bool`"));
@@ -3526,6 +3567,14 @@ impl<'a> Checker<'a> {
                 if let Some(def) = self.structs.get(&effective_name).cloned() {
                     let mut provided = HashSet::new();
                     for (fname, fexpr) in fields {
+                        if fname == ".." {
+                            // `..base`: every field not listed is copied from `base`.
+                            let base_ty = Ty::Struct(effective_name.clone());
+                            let actual = self.check_expr(fexpr, Some(&base_ty));
+                            self.expect_type(&base_ty, &actual, fexpr.span, "`..base` must be the same struct");
+                            provided.extend(def.fields.iter().map(|(n, _)| n.as_str()));
+                            continue;
+                        }
                         provided.insert(fname.as_str());
                         if let Some((_, expected_fty)) = def.fields.iter().find(|(n, _)| n == fname) {
                             let actual = self.check_expr(fexpr, Some(expected_fty));
@@ -4048,9 +4097,26 @@ impl<'a> Checker<'a> {
             .collect()
     }
 
+    /// Declared effects, or the inferred ones for a fn written without an annotation.
+    fn decl_effects(&self, name: &str, explicit: bool, declared: &EffectSet) -> EffectSet {
+        if explicit {
+            return declared.clone();
+        }
+        self.inferred_effects.get(name).cloned().unwrap_or_else(|| declared.clone())
+    }
+
     fn check_effect_subset(&mut self, callee_effects: &EffectSet, span: Span, callee_label: &str) {
         if let Some(top) = self.closure_effect_stack.last_mut() {
             *top = top.union(callee_effects);
+            return;
+        }
+        if !callee_effects.is_subset_of(&self.current_effects)
+            && self.current_fn_infers
+            && !self.in_contract
+        {
+            let grown = self.current_effects.union(callee_effects);
+            self.current_effects = grown.clone();
+            self.inferred_effects.insert(self.current_fn_name.clone(), grown);
             return;
         }
         if !callee_effects.is_subset_of(&self.current_effects) {
