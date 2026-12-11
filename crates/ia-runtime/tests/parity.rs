@@ -2330,3 +2330,79 @@ pub fn main() {
     );
     assert_eq!(out.stdout, "1 n1 5 7 w 7 n1\n", "{out:?}");
 }
+
+#[test]
+fn aot_pipeline_blocking_recv_and_allocator_are_race_free() {
+    let _guard = spawn_lock();
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = std::fs::read_to_string(root.join("examples/concurrency_pipeline.ia")).expect("read example");
+    let (prog, checked, diags) = check_source(&src);
+    assert!(diags.is_empty(), "diagnostics: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+    let obj = ia_codegen_cranelift::compile_object(&ir).expect("compile native object");
+    let raw = std::env::temp_dir().join(format!("ia_test_aot_pipe_{}", std::process::id()));
+    let bin = ia_codegen_cranelift::link_native_executable(&obj, &raw).expect("link");
+    // `chan_recv` used to return `none` on an empty channel: the result depended on thread timing.
+    for _ in 0..25 {
+        let run = std::process::Command::new(&bin).output().expect("run");
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && out.contains("sum of squares = 385"), "{out} {}", String::from_utf8_lossy(&run.stderr));
+    }
+    let _ = std::fs::remove_file(&bin);
+}
+
+#[test]
+fn parity_integer_division_by_zero_traps_identically() {
+    let out = run_parity(
+        &{
+            let (prog, checked, diags) = check_source(
+                "fn d(a: i64, b: i64) -> i64 { a / b }\nfn r(a: i64, b: i64) -> i64 { a % b }\npub fn main() [io] {\n    println(d(7, 2) + r(7, 2))\n    println(d(1, 0))\n}\n",
+            );
+            assert!(diags.is_empty(), "{diags:#?}");
+            ia_ir::lower(&prog, &checked)
+        },
+        "main",
+    )
+    .expect("backends agree");
+    assert_eq!(out.stdout, "4\n");
+    assert!(out.trap.as_deref().is_some_and(|t| t.contains("division by zero")), "{out:?}");
+}
+
+#[test]
+fn parity_method_chains_free_intermediates_and_closure_envs() {
+    let out = eval_parity(
+        r#"
+struct P { n: i64, name: str }
+pub fn main() [io] {
+    let b0 = heap_live_allocs()
+    for i in 0..50 {
+        let t = [1, 2, 3, 4].map(|x| x * 3).filter(|x| x % 2 == 0).fold(0, |a, x| a + x)
+    }
+    let leaked = heap_live_allocs() - b0
+    println(f"leaked={leaked}")
+    let base = 10
+    let words = ["a", "bb", "ccc"]
+    let f = |x: i64| x + base
+    let ys = [1, 2, 3].map(f)
+    let zs = ys.filter(|x| x > base + 1).map(|x| x * 2)
+    let total = zs.fold(0, |a, x| a + x)
+    let lens = words.map(|w| w.len()).filter(|n| n > 1)
+    let ps = [P { n: 1, name: "x" }, P { n: 2, name: "y" }].filter(|p| p.n > 1)
+    let first = ps.get(0)
+    let hit = words.find(|w| w.len() == 2) ?? "none"
+    let any3 = words.any(|w| w.len() == 3)
+    let opt = some(4).map(|v| v + base).and_then(|v| if v > 5 { some(v) } else { none }) ?? 0
+    println(f"{ys.len()} {zs.len()} {total} {lens.len()} {hit} {any3} {opt}")
+    match first { some(p) => println(p.name), none => println("none") }
+    println(f(1))
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert_eq!(out.stdout, "leaked=0
+3 2 50 2 bb true 14
+y
+11
+", "{out:?}");
+}
