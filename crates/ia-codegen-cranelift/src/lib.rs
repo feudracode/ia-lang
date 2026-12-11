@@ -34,7 +34,7 @@ use cranelift_jit::{JITBuilder, JITModule};
 use cranelift_module::{DataDescription, DataId, FuncId, Linkage, Module};
 use cranelift_object::{ObjectBuilder, ObjectModule};
 use ia_ir::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
@@ -237,11 +237,31 @@ const CAP_MASK: u64 = LIVE_BIT - 1;
 const SMALL_MAX: usize = 512;
 const CLASS_STEP: usize = 16;
 
+/// Per-thread heap state: one TLS lookup serves a whole alloc/free.
+struct HeapTls {
+    /// Freed small blocks per size class (index = capacity / CLASS_STEP). A block freed on
+    /// another thread lands in that thread's list.
+    free: RefCell<Vec<Vec<usize>>>,
+    /// Live-block deltas not yet published to the run context (a freed foreign block makes
+    /// them negative). Worker threads publish theirs when their task ends.
+    allocs: Cell<i64>,
+    bytes: Cell<i64>,
+}
+
 thread_local! {
-    /// Freed small blocks per size class (index = capacity / CLASS_STEP). Thread-local, so the
-    /// fast path takes no lock; a block freed on another thread lands in that thread's list.
-    static FREE_SMALL: RefCell<Vec<Vec<usize>>> =
-        RefCell::new(vec![Vec::new(); SMALL_MAX / CLASS_STEP + 1]);
+    static HEAP: HeapTls = HeapTls {
+        free: RefCell::new(vec![Vec::new(); SMALL_MAX / CLASS_STEP + 1]),
+        allocs: Cell::new(0),
+        bytes: Cell::new(0),
+    };
+}
+
+/// Publish this thread's heap counters to the run context and zero them.
+fn flush_heap_counters(ctx: &SharedJitCtx) {
+    HEAP.with(|h| {
+        ctx.live_allocs.fetch_add(h.allocs.replace(0), Ordering::Relaxed);
+        ctx.live_bytes.fetch_add(h.bytes.replace(0), Ordering::Relaxed);
+    });
 }
 
 fn block_word0(base: usize) -> u64 {
@@ -361,11 +381,11 @@ extern "C" fn rt_alloc(size: i64) -> i64 {
     let p = ((size.max(8) as usize) + 7) & !7;
     let small = p <= SMALL_MAX;
     let cap = if small { p.next_multiple_of(CLASS_STEP) } else { p };
-    let reused = if small {
-        FREE_SMALL.with(|f| f.borrow_mut()[cap / CLASS_STEP].pop())
-    } else {
-        None
-    };
+    let reused = HEAP.with(|h| {
+        h.allocs.set(h.allocs.get() + 1);
+        h.bytes.set(h.bytes.get() + cap as i64);
+        if small { h.free.borrow_mut()[cap / CLASS_STEP].pop() } else { None }
+    });
     let base = match reused {
         Some(base) => {
             unsafe { std::ptr::write_bytes((base + BLOCK_HDR) as *mut u8, 0, cap) };
@@ -374,10 +394,6 @@ extern "C" fn rt_alloc(size: i64) -> i64 {
         }
         None => with_ctx(|ctx| ctx.raw_block(cap)),
     };
-    with_ctx(|ctx| {
-        ctx.live_allocs.fetch_add(1, Ordering::Relaxed);
-        ctx.live_bytes.fetch_add(cap as i64, Ordering::Relaxed);
-    });
     (base + BLOCK_HDR) as i64
 }
 
@@ -393,13 +409,14 @@ extern "C" fn rt_free(ptr: i64) {
     }
     let cap = (w0 & CAP_MASK) as usize;
     set_word0(base, w0 & !LIVE_BIT);
-    with_ctx(|ctx| {
-        ctx.live_allocs.fetch_sub(1, Ordering::Relaxed);
-        ctx.live_bytes.fetch_sub(cap as i64, Ordering::Relaxed);
+    HEAP.with(|h| {
+        h.allocs.set(h.allocs.get() - 1);
+        h.bytes.set(h.bytes.get() - cap as i64);
+        if cap <= SMALL_MAX {
+            h.free.borrow_mut()[cap / CLASS_STEP].push(base);
+        }
     });
-    if cap <= SMALL_MAX {
-        FREE_SMALL.with(|f| f.borrow_mut()[cap / CLASS_STEP].push(base));
-    } else {
+    if cap > SMALL_MAX {
         with_ctx(|ctx| ctx.release_big(base, cap));
     }
 }
@@ -413,11 +430,11 @@ extern "C" fn rt_is_live(ptr: i64) -> i64 {
 }
 
 extern "C" fn rt_live_allocs() -> i64 {
-    with_ctx(|ctx| ctx.live_allocs.load(Ordering::Relaxed))
+    with_ctx(|ctx| ctx.live_allocs.load(Ordering::Relaxed)) + HEAP.with(|h| h.allocs.get())
 }
 
 extern "C" fn rt_live_bytes() -> i64 {
-    with_ctx(|ctx| ctx.live_bytes.load(Ordering::Relaxed))
+    with_ctx(|ctx| ctx.live_bytes.load(Ordering::Relaxed)) + HEAP.with(|h| h.bytes.get())
 }
 
 fn alloc_ia_str(s: &str) -> i64 {
@@ -648,6 +665,7 @@ extern "C" fn rt_thread_spawn(env_ptr: i64, ret_kind: i64, free_env: i64) -> i64
         if free_env != 0 {
             rt_free(env_ptr);
         }
+        flush_heap_counters(&worker_ctx);
 
         {
             let mut st = worker_ctx.inner.lock().unwrap();
@@ -1270,7 +1288,11 @@ fn finish_jit_run(shared: &Arc<SharedJitCtx>) -> NativeRunResult {
         stdout: std::mem::take(&mut st.stdout),
         trap: st.trap.take(),
     };
-    FREE_SMALL.with(|f| f.borrow_mut().iter_mut().for_each(Vec::clear));
+    HEAP.with(|h| {
+        h.free.borrow_mut().iter_mut().for_each(Vec::clear);
+        h.allocs.set(0);
+        h.bytes.set(0);
+    });
     st.channels.clear();
     st.tasks.clear();
     res

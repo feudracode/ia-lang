@@ -43,17 +43,31 @@ static void ia_lock(void) { pthread_mutex_lock(&g_rt_lock); }
 static void ia_unlock(void) { pthread_mutex_unlock(&g_rt_lock); }
 #endif
 
-typedef struct {
-    void* ptr;
-    int64_t size;
-    uint8_t state;
-} IaAllocSlot;
-
-static IaAllocSlot* g_alloc_tbl = NULL;
-static size_t g_alloc_cap = 0;
-static size_t g_alloc_used = 0;
+/* Heap blocks: 16-byte header (word0 = magic<<48 | live bit 47 | payload capacity, word1 = free-list
+   link) before the payload. Static string data has 16 zero bytes in front, so free/is_live on it read
+   "not live". Small blocks (<= 512 B) recycle through per-thread, lock-free free lists. */
+#define IA_HDR 16
+#define IA_MAGIC_BITS (0xA11CULL << 48)
+#define IA_LIVE (1ULL << 47)
+#define IA_CAPMASK (IA_LIVE - 1)
+#define IA_SMALL_MAX 512
+#define IA_STEP 16
+#define IA_NCLASS (IA_SMALL_MAX / IA_STEP + 1)
+#ifdef _MSC_VER
+#define IA_ATOMIC_ADD64(p, v) _InterlockedExchangeAdd64((volatile long long*)(p), (long long)(v))
+#else
+#define IA_ATOMIC_ADD64(p, v) __atomic_fetch_add((p), (v), __ATOMIC_RELAXED)
+#endif
+#ifdef _WIN32
+#define IA_TLS __declspec(thread)
+#else
+#define IA_TLS __thread
+#endif
 static int64_t g_live_allocs = 0;
 static int64_t g_live_bytes = 0;
+static IA_TLS int64_t t_live_allocs = 0;
+static IA_TLS int64_t t_live_bytes = 0;
+static IA_TLS uint8_t* t_free[IA_NCLASS];
 static int g_argc = 0;
 static char** g_argv = NULL;
 
@@ -71,31 +85,6 @@ void ia_rt_trace_push(int64_t label_ptr) {
 }
 void ia_rt_trace_pop(void) {
     if (t_trace_depth > 0) t_trace_depth--;
-}
-
-static size_t ia_hash_ptr(void* p) {
-    uintptr_t x = (uintptr_t)p;
-    x = (x ^ (x >> 30)) * (uintptr_t)0xbf58476d1ce4e5b9ULL;
-    x = (x ^ (x >> 27)) * (uintptr_t)0x94d049bb133111ebULL;
-    return (size_t)(x ^ (x >> 31));
-}
-
-static void ia_alloc_rehash(size_t new_cap) {
-    IaAllocSlot* old = g_alloc_tbl;
-    size_t old_cap = g_alloc_cap;
-    g_alloc_tbl = (IaAllocSlot*)calloc(new_cap, sizeof(IaAllocSlot));
-    if (!g_alloc_tbl) { fprintf(stderr, "ia: out of memory\n"); exit(1); }
-    g_alloc_cap = new_cap;
-    g_alloc_used = 0;
-    for (size_t i = 0; i < old_cap; i++) {
-        if (old[i].state == 1) {
-            size_t idx = ia_hash_ptr(old[i].ptr) & (new_cap - 1);
-            while (g_alloc_tbl[idx].state == 1) idx = (idx + 1) & (new_cap - 1);
-            g_alloc_tbl[idx] = old[i];
-            g_alloc_used++;
-        }
-    }
-    free(old);
 }
 
 void ia_rt_print_i64(int64_t v) { ia_lock(); printf("%lld", (long long)v); ia_unlock(); }
@@ -118,66 +107,60 @@ void ia_rt_print_str(int64_t ptr) {
 void ia_rt_print_newline(void) { ia_lock(); putchar('\n'); ia_unlock(); }
 
 int64_t ia_rt_alloc(int64_t size) {
-    size_t n = (size < 8) ? 8 : (size_t)((size + 7) & ~7);
-    void* p = calloc(1, n);
-    if (!p) { fprintf(stderr, "ia: out of memory\n"); exit(1); }
-    ia_lock();
-    if ((g_alloc_used + 1) * 2 >= g_alloc_cap) {
-        ia_alloc_rehash(g_alloc_cap ? g_alloc_cap * 2 : 1024);
+    size_t p = (size < 8) ? 8 : (size_t)((size + 7) & ~7);
+    int small = p <= IA_SMALL_MAX;
+    size_t cap = small ? ((p + (IA_STEP - 1)) & ~(size_t)(IA_STEP - 1)) : p;
+    uint8_t* base = NULL;
+    if (small && t_free[cap / IA_STEP]) {
+        base = t_free[cap / IA_STEP];
+        t_free[cap / IA_STEP] = (uint8_t*)(uintptr_t)*(uint64_t*)(base + 8);
+        memset(base + IA_HDR, 0, cap);
+    } else {
+        base = (uint8_t*)calloc(1, IA_HDR + cap);
+        if (!base) { fprintf(stderr, "ia: out of memory\n"); exit(1); }
     }
-    size_t idx = ia_hash_ptr(p) & (g_alloc_cap - 1);
-    while (g_alloc_tbl[idx].state == 1) idx = (idx + 1) & (g_alloc_cap - 1);
-    g_alloc_tbl[idx].ptr = p;
-    g_alloc_tbl[idx].size = (int64_t)n;
-    g_alloc_tbl[idx].state = 1;
-    g_alloc_used++;
-    g_live_allocs++;
-    g_live_bytes += (int64_t)n;
-    ia_unlock();
-    return (int64_t)(uintptr_t)p;
+    *(uint64_t*)base = IA_MAGIC_BITS | IA_LIVE | (uint64_t)cap;
+    *(uint64_t*)(base + 8) = 0;
+    t_live_allocs++;
+    t_live_bytes += (int64_t)cap;
+    return (int64_t)(uintptr_t)(base + IA_HDR);
 }
 
 void ia_rt_free(int64_t ptr) {
     if (!ptr) return;
-    ia_lock();
-    if (!g_alloc_tbl || !g_alloc_cap) { ia_unlock(); return; }
-    void* p = (void*)(uintptr_t)ptr;
-    size_t idx = ia_hash_ptr(p) & (g_alloc_cap - 1);
-    for (size_t probe = 0; probe < g_alloc_cap; probe++) {
-        uint8_t st = g_alloc_tbl[idx].state;
-        if (st == 0) { ia_unlock(); return; }
-        if (st == 1 && g_alloc_tbl[idx].ptr == p) {
-            g_live_allocs--;
-            g_live_bytes -= g_alloc_tbl[idx].size;
-            g_alloc_tbl[idx].state = 2;
-            g_alloc_tbl[idx].ptr = NULL;
-            free(p);
-            ia_unlock();
-            return;
-        }
-        idx = (idx + 1) & (g_alloc_cap - 1);
+    uint8_t* base = (uint8_t*)(uintptr_t)ptr - IA_HDR;
+    uint64_t w0 = *(uint64_t*)base;
+    /* Not a live block of ours (double free, static data, foreign pointer): ignore. */
+    if ((w0 & ~IA_CAPMASK) != (IA_MAGIC_BITS | IA_LIVE)) return;
+    size_t cap = (size_t)(w0 & IA_CAPMASK);
+    *(uint64_t*)base = w0 & ~IA_LIVE;
+    t_live_allocs--;
+    t_live_bytes -= (int64_t)cap;
+    if (cap <= IA_SMALL_MAX) {
+        size_t c = cap / IA_STEP;
+        *(uint64_t*)(base + 8) = (uint64_t)(uintptr_t)t_free[c];
+        t_free[c] = base;
+    } else {
+        free(base);
     }
-    ia_unlock();
 }
 
 int64_t ia_rt_is_live(int64_t ptr) {
     if (!ptr) return 0;
-    ia_lock();
-    if (!g_alloc_tbl || !g_alloc_cap) { ia_unlock(); return 0; }
-    void* p = (void*)(uintptr_t)ptr;
-    size_t idx = ia_hash_ptr(p) & (g_alloc_cap - 1);
-    for (size_t probe = 0; probe < g_alloc_cap; probe++) {
-        uint8_t st = g_alloc_tbl[idx].state;
-        if (st == 0) { ia_unlock(); return 0; }
-        if (st == 1 && g_alloc_tbl[idx].ptr == p) { ia_unlock(); return 1; }
-        idx = (idx + 1) & (g_alloc_cap - 1);
-    }
-    ia_unlock();
-    return 0;
+    uint64_t w0 = *(const uint64_t*)((const uint8_t*)(uintptr_t)ptr - IA_HDR);
+    return (w0 & ~IA_CAPMASK) == (IA_MAGIC_BITS | IA_LIVE);
 }
 
-int64_t ia_rt_live_allocs(void) { ia_lock(); int64_t r = g_live_allocs; ia_unlock(); return r; }
-int64_t ia_rt_live_bytes(void) { ia_lock(); int64_t r = g_live_bytes; ia_unlock(); return r; }
+/* A finished worker publishes its live-block deltas (read after join). */
+static void ia_flush_heap_counters(void) {
+    IA_ATOMIC_ADD64(&g_live_allocs, t_live_allocs);
+    IA_ATOMIC_ADD64(&g_live_bytes, t_live_bytes);
+    t_live_allocs = 0;
+    t_live_bytes = 0;
+}
+
+int64_t ia_rt_live_allocs(void) { return g_live_allocs + t_live_allocs; }
+int64_t ia_rt_live_bytes(void) { return g_live_bytes + t_live_bytes; }
 
 static int64_t ia_alloc_str_bytes(const char* s, size_t len) {
     int64_t ptr = ia_rt_alloc((int64_t)(8 + len));
@@ -579,7 +562,34 @@ int64_t ia_rt_chan_try_recv(int64_t ch_ptr) {
     ia_unlock();
     return ia_alloc_tagged_1(0, val);
 }
-int64_t ia_rt_chan_recv(int64_t ch_ptr) { return ia_rt_chan_try_recv(ch_ptr); }
+/* Live worker tasks; a blocking recv only waits while another task could still send. */
+static int64_t g_active_tasks = 0;
+static IA_TLS int t_is_task = 0;
+static void ia_yield(void) {
+#ifdef _WIN32
+    Sleep(0);
+#else
+    usleep(50);
+#endif
+}
+int64_t ia_rt_chan_recv(int64_t ch_ptr) {
+    IaChan* ch = (IaChan*)(uintptr_t)ch_ptr;
+    if (!ch) return ia_alloc_none();
+    for (;;) {
+        ia_lock();
+        if (ch->len > 0) {
+            int64_t val = ch->data[ch->head];
+            ch->head = (ch->head + 1) % ch->cap;
+            ch->len--;
+            ia_unlock();
+            return ia_alloc_tagged_1(0, val);
+        }
+        int64_t others = *(volatile int64_t*)&g_active_tasks - (t_is_task ? 1 : 0);
+        if (ch->closed || others <= 0) { ia_unlock(); return ia_alloc_none(); }
+        ia_unlock();
+        ia_yield();
+    }
+}
 int64_t ia_rt_chan_len(int64_t ch_ptr) {
     IaChan* ch = (IaChan*)(uintptr_t)ch_ptr;
     if (!ch) return 0;
@@ -619,18 +629,24 @@ typedef struct {
 #ifdef _WIN32
 static unsigned __stdcall ia_task_entry(void* arg) {
     IaTask* t = (IaTask*)arg;
+    t_is_task = 1;
     int64_t fn_idx = *(int64_t*)(uintptr_t)t->env_ptr;
     t->result_bits = ia_aot_dispatch_closure(fn_idx, t->env_ptr, t->ret_kind);
     if (t->free_env) ia_rt_free(t->env_ptr);
+    ia_flush_heap_counters();
+    IA_ATOMIC_ADD64(&g_active_tasks, -1);
     t->done = 1;
     return 0;
 }
 #else
 static void* ia_task_entry(void* arg) {
     IaTask* t = (IaTask*)arg;
+    t_is_task = 1;
     int64_t fn_idx = *(int64_t*)(uintptr_t)t->env_ptr;
     t->result_bits = ia_aot_dispatch_closure(fn_idx, t->env_ptr, t->ret_kind);
     if (t->free_env) ia_rt_free(t->env_ptr);
+    ia_flush_heap_counters();
+    IA_ATOMIC_ADD64(&g_active_tasks, -1);
     t->done = 1;
     return NULL;
 }
@@ -639,6 +655,7 @@ static void* ia_task_entry(void* arg) {
 int64_t ia_rt_thread_spawn(int64_t env_ptr, int64_t ret_kind, int64_t free_env) {
     IaTask* t = (IaTask*)calloc(1, sizeof(IaTask));
     t->env_ptr = env_ptr; t->ret_kind = ret_kind; t->free_env = free_env;
+    IA_ATOMIC_ADD64(&g_active_tasks, 1);
 #ifdef _WIN32
     t->handle = (HANDLE)_beginthreadex(NULL, 0, ia_task_entry, t, 0, NULL);
 #else

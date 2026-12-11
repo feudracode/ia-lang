@@ -2330,3 +2330,24 @@ pub fn main() {
     );
     assert_eq!(out.stdout, "1 n1 5 7 w 7 n1\n", "{out:?}");
 }
+
+#[test]
+fn aot_pipeline_blocking_recv_and_allocator_are_race_free() {
+    let _guard = spawn_lock();
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let root = manifest_dir.parent().unwrap().parent().unwrap();
+    let src = std::fs::read_to_string(root.join("examples/concurrency_pipeline.ia")).expect("read example");
+    let (prog, checked, diags) = check_source(&src);
+    assert!(diags.is_empty(), "diagnostics: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+    let obj = ia_codegen_cranelift::compile_object(&ir).expect("compile native object");
+    let raw = std::env::temp_dir().join(format!("ia_test_aot_pipe_{}", std::process::id()));
+    let bin = ia_codegen_cranelift::link_native_executable(&obj, &raw).expect("link");
+    // `chan_recv` used to return `none` on an empty channel: the result depended on thread timing.
+    for _ in 0..25 {
+        let run = std::process::Command::new(&bin).output().expect("run");
+        let out = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && out.contains("sum of squares = 385"), "{out} {}", String::from_utf8_lossy(&run.stderr));
+    }
+    let _ = std::fs::remove_file(&bin);
+}
