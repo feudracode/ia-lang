@@ -287,6 +287,27 @@ pub fn http_accept_shared(srv: i64) -> Result<i64, String> {
         l.try_clone().map_err(|e| e.to_string())?
     };
     let (stream, _) = listener.accept().map_err(|e| format!("http_accept failed: {e}"))?;
+    register_accepted_http_stream(stream)
+}
+
+pub fn http_try_accept_shared(srv: i64) -> Option<i64> {
+    let listener = {
+        let reg = HTTP_REGISTRY.lock().unwrap();
+        reg.listeners.get(&srv).and_then(|l| l.try_clone().ok())
+    }?;
+    let _ = listener.set_nonblocking(true);
+    let accepted = listener.accept();
+    let _ = listener.set_nonblocking(false);
+    match accepted {
+        Ok((stream, _)) => {
+            let _ = stream.set_nonblocking(false);
+            register_accepted_http_stream(stream).ok()
+        }
+        Err(_) => None,
+    }
+}
+
+fn register_accepted_http_stream(stream: TcpStream) -> Result<i64, String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 

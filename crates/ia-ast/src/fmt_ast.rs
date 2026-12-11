@@ -206,6 +206,8 @@ fn format_fn_params(params: &[Param], out: &mut String) {
         .map(|p| {
             if p.name == "self" {
                 "self".to_string()
+            } else if let Some(ref def) = p.default {
+                format!("{}: {} = {}", p.name, format_type_expr(&p.ty), format_expr_inline(def))
             } else {
                 format!("{}: {}", p.name, format_type_expr(&p.ty))
             }
@@ -449,6 +451,13 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
                         format_expr(e, indent, out);
                         out.push('}');
                     }
+                    FormatPart::FormattedExpr(e, spec) => {
+                        out.push('{');
+                        format_expr(e, indent, out);
+                        out.push(':');
+                        out.push_str(spec);
+                        out.push('}');
+                    }
                 }
             }
             out.push('"');
@@ -501,6 +510,7 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
             callee,
             type_args,
             args,
+            arg_names,
         } => {
             format_expr(callee, indent, out);
             if !type_args.is_empty() {
@@ -511,6 +521,10 @@ fn format_expr(expr: &Expr, indent: usize, out: &mut String) {
             for (i, a) in args.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
+                }
+                if let Some(Some(aname)) = arg_names.get(i) {
+                    out.push_str(aname);
+                    out.push_str(": ");
                 }
                 format_expr(a, indent, out);
             }

@@ -44,7 +44,7 @@ Modern AI coding agents rarely fail on basic syntax. They fail on **hidden side 
 | **Context window bloat** | `ia surface` strips function bodies and outputs only public types, signatures, effects, and contracts (**-73.5%** smaller on `transfer.ia`). |
 | **Token waste vs. readability** | Familiar Rust/TypeScript syntax with `{ ... }` blocks (safe for AI diffs), 1-token BPE keywords, tuples + destructuring, `if let`, local type inference, and zero mandatory `;`. |
 | **High-level vs. low-level split** | Automatic scope-exit auto-free for strings/structs/collections + `Rc<T>` / `Drop` RAII / zero-GC `Arena` / `Buffer` — plus `@repr(C)`/`@repr(packed)`, `size_of::<T>()`, raw pointers, and `extern "C"` FFI isolated inside `[unsafe]`. |
-| **Batteries included (v0.4)** | Chainable receiver methods (`s.trim().split(",")`, `xs.map(f)`), `dyn Trait` & associated types, `async`/`await`/`Future<T>`, static QF_LIA contract verifier (`ia verify`), embedded SQLite, HTTPS/TLS + WebSockets, pure UTF-8/regex/dates stdlib, interactive `ia repl`, and real Git + SemVer package manager (`ia add --version` / `ia install`). |
+| **Batteries included (v0.5)** | Default/named arguments, f-string format specifiers (`:.2f`, `:x`, `:04`), `Set<T>`, `List` `sort`/`sort_by`/`dedup`/`zip`/`sum`, `math_*`/Base64/Hex/Gzip, `dyn Trait` & `async`/`await`, static QF_LIA verifier (`ia verify`), embedded SQLite, HTTPS/TLS + WebSockets, `ia wit`, `ia repl`, and Git + SemVer package manager (`ia add --version` / `ia install`). |
 | **Zero-friction execution & shipping** | Double-click `.ia` files like `.exe`/`.py` (`ia install-assoc` on Windows, macOS & Linux) + one-command packaging into **`.dmg`**, **`.app`**, **`.AppImage`**, **`.deb`**, **`.tar.gz`**, and **`.zip`** (`ia package`). |
 | **Platform lock-in** | Single `TypedIR` compiles to both **WebAssembly** (`wasm-encoder` + `wasmparser` + `wasmtime`) and **native binaries** (`cranelift-jit` / `cranelift-object` x86_64 & ARM64 with DWARF v4 debug info). |
 
@@ -270,7 +270,7 @@ Connect **Claude Code**, **Cursor**, or **Antigravity** directly to the IA compi
 - **Static Contract Prover (`ia verify`)**: path-sensitive QF_LIA symbolic verification of `ensures`, division-by-zero safety, and fixed-array bounds (`PROVED`/`REFUTED` with counterexamples, plus `--smt2`, `--json`, and optional `--z3`).
 - **Interactive REPL (`ia repl`)**: Cranelift Native JIT or WASM interactive evaluation with `:type`, `:env`, `:load`, `:target`, `:clear`.
 - **LSP (`ia lsp`)**: live diagnostics, one-click Quick Fix code actions from `suggested_patches`, hover signatures with effects & contracts, autocomplete, go-to-definition, document symbols, and canonical formatting (`ia fmt`).
-- **VS Code extension**: full v0.4 TextMate grammar & LSP client in [`editors/vscode/`](editors/vscode/).
+- **VS Code extension**: full v0.5 TextMate grammar & Pro LSP client (`references`, `rename`, `inlayHint`, `signatureHelp`, `codeLens`) in [`editors/vscode/`](editors/vscode/).
 
 ### Self-Healing JSON Diagnostics (`ia check --json`)
 
@@ -523,6 +523,7 @@ python benchmarks/run_all.py
 - [x] **v0.2 — Systems Language Upgrade**: Multi-file `use` + `ia.toml` + `ia new`, generics & trait bounds (monomorphization), `trait`/`impl`/default methods/`Drop` RAII, capturing closures & `list_map`/`filter`/`fold`, match guards & struct patterns, `f"..."` strings + pure string/`[fs]`/`[net]`/`[io]` stdlib, `extern "C"` FFI, free-list zero-leak reclamation (`heap_live_allocs()`), and IR optimization passes (`ia-ir/src/opt.rs`).
 - [x] **v0.3 — Vibe Coding Edition**: First-class tuples & destructuring, `if let`, closure inference + `list_find`/`any`/`all`, `@derive(Show, Json)` + JSON/SHA-256/PRNG/`f64` stdlib, `Channel<T>` + `spawn`/`join`, built-in HTTP/1.1 server (`http_listen`/`accept`/`respond`), `storage_*` & `fs_list_dir`, rich MVU inputs (`input`/`on_submit`/`btn_attrs`), `E0401` auto-patches, `ia fix`/`watch`/`add`/`mcp init` + `ia_fix` MCP tool, upgraded Browser Playground, and **17 verified examples** (including interactive Calculator, Todo, Tic-Tac-Toe & Expense Tracker UIs).
 - [x] **v0.4 — Production & Distribution Edition**: Chainable receiver methods across `str`/`List`/`Map`/`Option`/`Result`/`[T; N]`/`[T]`/`Channel`/`Task`, `async`/`await`/`Future<T>`/`block_on`/`async_join`/`yield_now`, `dyn Trait` fat-pointer dispatch + associated types, `while let`, or-patterns, range patterns, `0..=`, `for _`, `@repr(C)`/`@repr(packed)` + `size_of`/`align_of`, automatic scope-exit string/struct/collection reclamation, pure UTF-8/grapheme/regex/date/URL stdlib, embedded SQLite (`db_*`), native HTTPS/TLS + WebSockets (`ws_*`), static QF_LIA contract verifier (`ia verify` + MCP `ia_verify`), real Git + SemVer package manager (`ia add --version` / `ia install`), interactive REPL (`ia repl`), DWARF v4 debug info (`--debug`), double-click `.ia` execution (`ia install-assoc`), cross-platform packaging (`.dmg`, `.app`, `.AppImage`, `.deb`, `.tar.gz`, `.zip`), multi-OS GitHub Release workflow, and full/lite AI coding manuals ([`doc_ia/`](doc_ia/)).
+- [x] **v0.5 — Production & Ecosystem Edition**: Default & named arguments (`E0106`), f-string format specifiers (`:.2f`, `:x`, `:X`, `:b`, `:0N`, `:<N`, `:>N`, `:^N`), `Set<T>` collection, `List` functional helpers (`sort`/`sort_by`/`dedup`/`take`/`skip`/`zip`/`enumerate`/`sum`/`join`), `str[a..b]` & `[T].to_list()`, compile-time `Send` check on `spawn` (`E0405`), `math_*`/Base64/Hex/Gzip/CLI/fs-walk/`http_try_accept` stdlib, full-feature `ia-rt-native` staticlib for native AOT builds, Component Model WIT emitter (`ia wit`), per-statement DWARF `.debug_line`, incremental `.ia/cache/` AST cache, Pro LSP (`references`, `rename`, `inlayHint`, `signatureHelp`, `codeLens`), and `ia self-install` (`install.ps1` / `install.sh`).
 
 ---
 
@@ -531,7 +532,7 @@ python benchmarks/run_all.py
 - [`doc_ia/full/`](doc_ia/full/) — Exhaustive AI coding manual ([`IA_FULL_MANUAL.md`](doc_ia/full/IA_FULL_MANUAL.md) + modular chapters `01`–`06`)
 - [`doc_ia/lite/`](doc_ia/lite/) — Condensed low-token AI coding manual ([`IA_LITE_MANUAL.md`](doc_ia/lite/IA_LITE_MANUAL.md))
 - [`SKILL.md`](SKILL.md) — Self-contained 1-page AI agent language reference (every code block is compiled and parity-tested in CI)
-- [`SPEC.md`](SPEC.md) — Formal v0.4 language specification, runtime ABI layouts, and diagnostic code ranges
+- [`SPEC.md`](SPEC.md) — Formal v0.5 language specification, runtime ABI layouts, and diagnostic code ranges
 - [`DESIGN.md`](DESIGN.md) — Compiler engineering decisions and architectural trade-offs
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) — Development setup, testing workflow, and how to extend the compiler
 - [`LICENSE`](LICENSE) — MIT License

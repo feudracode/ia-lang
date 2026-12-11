@@ -260,6 +260,10 @@ impl Affine {
 #[derive(Debug, Clone)]
 enum SymVal {
     Affine(Affine),
+    Tagged {
+        tag: &'static str,
+        payload: Option<Box<SymVal>>,
+    },
     Unknown(Interval),
 }
 
@@ -268,6 +272,7 @@ impl SymVal {
         match self {
             SymVal::Unknown(iv) => *iv,
             SymVal::Affine(af) => env.eval_affine_interval(af),
+            SymVal::Tagged { .. } => Interval::full(),
         }
     }
 }
@@ -667,6 +672,7 @@ fn eval_sym(expr: &Expr, env: &mut SymEnv) -> SymVal {
                         hi: iv.lo.saturating_neg(),
                         non_zero: iv.non_zero,
                     }),
+                    SymVal::Tagged { .. } => SymVal::Unknown(Interval::full()),
                 },
                 UnaryOp::Not => {
                     let iv = v.interval(env);
@@ -839,6 +845,31 @@ fn eval_sym(expr: &Expr, env: &mut SymEnv) -> SymVal {
             env.imprecise = true;
             SymVal::Unknown(Interval::full())
         }
+        ExprKind::Field { target, field } => {
+            if let ExprKind::Ident(base) = &target.kind
+                && let Some(v) = env.bindings.get(&format!("{base}.{field}"))
+            {
+                return v.clone();
+            }
+            env.imprecise = true;
+            SymVal::Unknown(Interval::full())
+        }
+        ExprKind::Ok(inner) => SymVal::Tagged {
+            tag: "ok",
+            payload: Some(Box::new(eval_sym(inner, env))),
+        },
+        ExprKind::Err(inner) => SymVal::Tagged {
+            tag: "err",
+            payload: Some(Box::new(eval_sym(inner, env))),
+        },
+        ExprKind::Some(inner) => SymVal::Tagged {
+            tag: "some",
+            payload: Some(Box::new(eval_sym(inner, env))),
+        },
+        ExprKind::None => SymVal::Tagged {
+            tag: "none",
+            payload: None,
+        },
         _ => {
             env.imprecise = true;
             SymVal::Unknown(Interval::full())
@@ -1082,6 +1113,45 @@ fn check_obligation_on_env(
     env: &SymEnv,
     cond: &Expr,
 ) -> (ProofStatus, Option<BTreeMap<String, i64>>, String) {
+    if let ExprKind::Match { scrutinee, arms } = &cond.kind {
+        let mut e_scr = env.clone();
+        if let SymVal::Tagged { tag, payload } = eval_sym(scrutinee, &mut e_scr) {
+            for arm in arms {
+                if arm.guard.is_some() {
+                    continue;
+                }
+                let matched_pat = match (&arm.pattern.kind, tag) {
+                    (PatternKind::Ok(p), "ok")
+                    | (PatternKind::Err(p), "err")
+                    | (PatternKind::Some(p), "some") => Some(Some(p.as_ref())),
+                    (PatternKind::None, "none") | (PatternKind::Wildcard, _) => Some(None),
+                    (PatternKind::Ident(name), _) => {
+                        let mut arm_env = env.clone();
+                        arm_env.bindings.insert(
+                            name.clone(),
+                            SymVal::Tagged {
+                                tag,
+                                payload: payload.clone(),
+                            },
+                        );
+                        return check_obligation_on_env(&arm_env, &arm.body);
+                    }
+                    _ => None,
+                };
+                if let Some(opt_inner) = matched_pat {
+                    let mut arm_env = env.clone();
+                    if let (Some(inner_pat), Some(pl)) = (opt_inner, &payload) {
+                        if let PatternKind::Ident(bname) = &inner_pat.kind {
+                            arm_env.bindings.insert(bname.clone(), (**pl).clone());
+                        } else if !matches!(inner_pat.kind, PatternKind::Wildcard) {
+                            continue;
+                        }
+                    }
+                    return check_obligation_on_env(&arm_env, &arm.body);
+                }
+            }
+        }
+    }
     let smt2 = if !env.imprecise
         && let Some(neg_smt) = cond_to_smt2(cond, env, true)
     {
@@ -1310,6 +1380,7 @@ impl<'a> FnVerifier<'a> {
                                 (ProofStatus::Unknown, None, String::new())
                             }
                         }
+                        SymVal::Tagged { .. } => (ProofStatus::Unknown, None, String::new()),
                     };
                     let z3_queries = if status == ProofStatus::Unknown && !smt2.is_empty() {
                         vec![smt2.clone()]
@@ -1384,6 +1455,7 @@ impl<'a> FnVerifier<'a> {
                                 (ProofStatus::Unknown, None, String::new())
                             }
                         }
+                        SymVal::Tagged { .. } => (ProofStatus::Unknown, None, String::new()),
                     };
                     let z3_queries = if status == ProofStatus::Unknown && !smt2.is_empty() {
                         vec![smt2.clone()]
@@ -1458,6 +1530,12 @@ impl<'a> FnVerifier<'a> {
                         if let Some(v) = val {
                             e2.bindings.insert(name.clone(), v);
                         }
+                        if let ExprKind::StructLit { fields, .. } = &value.kind {
+                            for (fname, fexpr) in fields {
+                                let fv = eval_sym(fexpr, &mut e2);
+                                e2.bindings.insert(format!("{name}.{fname}"), fv);
+                            }
+                        }
                         next_envs.push(e2);
                     }
                 }
@@ -1522,7 +1600,39 @@ impl<'a> FnVerifier<'a> {
                     next_envs.push(e);
                 }
             }
-            StmtKind::For { iter, body, .. } => {
+            StmtKind::For { var, iter, body, .. } => {
+                if let ExprKind::Range {
+                    start,
+                    end,
+                    inclusive,
+                } = &iter.kind
+                    && let Some(first_env) = envs.first()
+                {
+                    let mut tmp_s = first_env.clone();
+                    let mut tmp_e = first_env.clone();
+                    if let (SymVal::Affine(sa), SymVal::Affine(ea)) =
+                        (eval_sym(start, &mut tmp_s), eval_sym(end, &mut tmp_e))
+                        && let (Some(sv), Some(ev)) = (sa.as_const(), ea.as_const())
+                    {
+                        let hi = if *inclusive { ev + 1 } else { ev };
+                        let count = hi - sv;
+                        if (0..=16).contains(&count) {
+                            let mut cur = envs;
+                            for i in sv..hi {
+                                let mut iter_envs = Vec::new();
+                                for mut e in cur {
+                                    self.verify_expr_safety(iter, &mut e);
+                                    e.bindings.insert(var.clone(), SymVal::Affine(Affine::constant(i)));
+                                    iter_envs.push(e);
+                                }
+                                let step_out = self.exec_block(body, iter_envs);
+                                cur = step_out.into_iter().map(|(env, _)| env).collect();
+                            }
+                            next_envs.extend(cur);
+                            return next_envs;
+                        }
+                    }
+                }
                 let mut mutated = HashSet::new();
                 collect_assigned_vars_in_block(body, &mut mutated);
                 if block_contains_return(body) {
@@ -1605,6 +1715,14 @@ pub fn verify_program(program: &Program, checked: &CheckedProgram) -> VerifyRepo
         for (pname, pty) in &sig.params {
             if matches!(pty, Ty::I64 | Ty::U64 | Ty::Bool) {
                 base.declare_param(pname, pty);
+            } else if let Ty::Struct(sname) = pty
+                && let Some(sdef) = checked.structs.get(sname)
+            {
+                for (fname, fty) in &sdef.fields {
+                    if matches!(fty, Ty::I64 | Ty::U64 | Ty::Bool) {
+                        base.declare_param(&format!("{pname}.{fname}"), fty);
+                    }
+                }
             }
         }
 
@@ -1723,5 +1841,53 @@ pub fn verify_program(program: &Program, checked: &CheckedProgram) -> VerifyRepo
         proved,
         refuted,
         unknown,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proves_transfer_struct_match_and_small_loop() {
+        let src = r#"
+pub struct Transfer {
+    from: u64,
+    to: u64,
+    amount: u64,
+}
+
+pub fn apply_transfer(balance: u64, tx: Transfer) -> Result<u64, str> [pure]
+    requires(tx.amount > 0)
+    ensures(res => match res {
+        ok(next) => next == balance - tx.amount,
+        err(_) => tx.amount > balance,
+    })
+{
+    if tx.amount > balance {
+        return err("insufficient_funds")
+    }
+    ok(balance - tx.amount)
+}
+
+pub fn loop_sum_4(x: i64) -> i64 [pure]
+    requires(x >= 0)
+    ensures(r => r == x + 6)
+{
+    let mut acc = x
+    for i in 0..4 {
+        acc = acc + i
+    }
+    acc
+}
+"#;
+        let parsed = ia_parser::parse(src, "verify_test.ia");
+        assert!(parsed.diagnostics.is_empty(), "{:?}", parsed.diagnostics);
+        let checked = ia_typeck::check(&parsed.program, src, "verify_test.ia");
+        assert!(checked.diagnostics.is_empty(), "{:?}", checked.diagnostics);
+        let report = verify_program(&parsed.program, &checked);
+        assert_eq!(report.refuted, 0, "{report:#?}");
+        assert_eq!(report.unknown, 0, "expected all obligations proved: {report:#?}");
+        assert!(report.proved >= 2, "{report:#?}");
     }
 }

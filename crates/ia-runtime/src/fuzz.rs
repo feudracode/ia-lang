@@ -125,6 +125,7 @@ enum GenVal {
     ResultOk(Ty, Box<GenVal>),
     ResultErr(Ty, Box<GenVal>),
     List(Ty, Vec<GenVal>),
+    Set(Ty, Vec<GenVal>),
     Tuple(Vec<(Ty, GenVal)>),
 }
 
@@ -170,6 +171,10 @@ impl GenVal {
                 let ps: Vec<String> = items.iter().map(GenVal::pretty).collect();
                 format!("[{}]", ps.join(", "))
             }
+            GenVal::Set(_, items) => {
+                let ps: Vec<String> = items.iter().map(GenVal::pretty).collect();
+                format!("Set([{}])", ps.join(", "))
+            }
             GenVal::Tuple(items) => {
                 let ps: Vec<String> = items.iter().map(|(_, v)| v.pretty()).collect();
                 format!("({})", ps.join(", "))
@@ -194,7 +199,7 @@ fn is_fuzzable(ty: &Ty, checked: &CheckedProgram, depth: usize) -> bool {
                     .iter()
                     .all(|(_, fts)| fts.iter().all(|ft| is_fuzzable(ft, checked, depth + 1)))
         }),
-        Ty::Option(t) | Ty::List(t) => is_fuzzable(t, checked, depth + 1),
+        Ty::Option(t) | Ty::List(t) | Ty::Set(t) => is_fuzzable(t, checked, depth + 1),
         Ty::Tuple(ts) => ts.iter().all(|t| is_fuzzable(t, checked, depth + 1)),
         Ty::Result(ok, err) => {
             is_fuzzable(ok, checked, depth + 1) && is_fuzzable(err, checked, depth + 1)
@@ -314,6 +319,22 @@ fn gen_value(ty: &Ty, checked: &CheckedProgram, rng: &mut Rng, case_idx: usize, 
                 .map(|_| gen_value(elem, checked, rng, case_idx, depth + 1))
                 .collect();
             GenVal::List(elem.as_ref().clone(), items)
+        }
+        Ty::Set(elem) => {
+            let len = if depth >= 2 {
+                rng.range_usize(3)
+            } else {
+                rng.range_usize(6)
+            };
+            let mut items: Vec<GenVal> = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for _ in 0..len {
+                let v = gen_value(elem, checked, rng, case_idx, depth + 1);
+                if seen.insert(v.pretty()) {
+                    items.push(v);
+                }
+            }
+            GenVal::Set(elem.as_ref().clone(), items)
         }
         Ty::Tuple(ts) => {
             let elems = ts
@@ -498,6 +519,38 @@ impl<'a> WrapperBuilder<'a> {
                             offset: off,
                             value: v,
                         });
+                    }
+                }
+                IrExpr::LocalGet(hdr)
+            }
+            GenVal::Set(elem_ty, items) => {
+                let cap = items.len().max(8) as i64;
+                let hdr = self.alloc_local(IrType::I64);
+                let kp = self.alloc_local(IrType::I64);
+                let vp = self.alloc_local(IrType::I64);
+                self.body.push(IrStmt::SetLocal {
+                    local: hdr,
+                    value: IrExpr::Builtin { op: BuiltinOp::Alloc, args: vec![IrExpr::ConstI64(32)] },
+                });
+                self.body.push(IrStmt::SetLocal {
+                    local: kp,
+                    value: IrExpr::Builtin { op: BuiltinOp::Alloc, args: vec![IrExpr::ConstI64(cap * 8)] },
+                });
+                self.body.push(IrStmt::SetLocal {
+                    local: vp,
+                    value: IrExpr::Builtin { op: BuiltinOp::Alloc, args: vec![IrExpr::ConstI64(cap * 8)] },
+                });
+                self.body.push(IrStmt::StoreI64 { ptr: IrExpr::LocalGet(hdr), offset: 0, value: IrExpr::ConstI64(items.len() as i64) });
+                self.body.push(IrStmt::StoreI64 { ptr: IrExpr::LocalGet(hdr), offset: 8, value: IrExpr::ConstI64(cap) });
+                self.body.push(IrStmt::StoreI64 { ptr: IrExpr::LocalGet(hdr), offset: 16, value: IrExpr::LocalGet(kp) });
+                self.body.push(IrStmt::StoreI64 { ptr: IrExpr::LocalGet(hdr), offset: 24, value: IrExpr::LocalGet(vp) });
+                for (i, it) in items.iter().enumerate() {
+                    let v = self.emit_val(it);
+                    let off = (i * 8) as i32;
+                    if IrType::slot_type(elem_ty) == IrType::F64 {
+                        self.body.push(IrStmt::StoreF64 { ptr: IrExpr::LocalGet(kp), offset: off, value: v });
+                    } else {
+                        self.body.push(IrStmt::StoreI64 { ptr: IrExpr::LocalGet(kp), offset: off, value: v });
                     }
                 }
                 IrExpr::LocalGet(hdr)

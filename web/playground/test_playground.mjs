@@ -416,6 +416,31 @@ const v4Out = v4Rt.callEntry("main");
 assert.equal(v4Out.trap, null);
 assert.equal(v4Out.stdout, "2:19:42:true:2026-04-09T12:00:00Z\n");
 
+// 11. v0.5 Features inside Browser Playground WASM (default/named args, f-string specs, Set<T>, sort/dedup, base64, math)
+const v5Src = `
+fn tag(name: str, val: f64, code: i64 = 7) -> str [pure] {
+    f"[{code:03}] {name:<4} {val:.2f}"
+}
+pub fn main() [io] {
+    let s: Set<i64> = set_new()
+    let _ = s.insert(10)
+    let _ = s.insert(20)
+    let _ = s.insert(10)
+    let xs = [4, 1, 4, 2].sort().dedup()
+    let enc = base64_encode("hi")
+    let rt = match base64_decode(enc) { ok(v) => v, err(_) => "" }
+    let hyp = math_sqrt(9.0 + 16.0)
+    let t = tag(val: 3.5, name: "ok")
+    println(f"{t}|{s.len()}|{xs.sum()}|{rt}|{hyp:.1f}")
+}
+`;
+const v5Compiled = callCompiler("ia_compile_wasm", v5Src);
+assert.equal(v5Compiled.ok, true, "v0.5 snippet should compile inside browser WASM");
+const v5Rt = await instantiateIaWasm(v5Compiled.bytes);
+const v5Out = v5Rt.callEntry("main");
+assert.equal(v5Out.trap, null);
+assert.equal(v5Out.stdout, "[007] ok   3.50|2|7|hi|5.0\n");
+
 console.log(
   `PASS: Browser Playground WASM (${(compilerBytes.length / 1024).toFixed(1)} KiB) verified end-to-end! ` +
   `transfer compile=${compileMs.toFixed(2)}ms, MVU hot-reload+schema-hydration=${reloadMs.toFixed(2)}ms`

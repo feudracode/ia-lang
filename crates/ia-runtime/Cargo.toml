@@ -12,6 +12,7 @@ ia-codegen-wasm.workspace = true
 ia-codegen-cranelift.workspace = true
 wasmtime.workspace = true
 serde.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]
 ia-diagnostics.workspace = true

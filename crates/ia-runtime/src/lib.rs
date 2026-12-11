@@ -5,13 +5,15 @@
 pub mod fuzz;
 
 use ia_codegen_cranelift::{
-    db_close_shared, db_exec_shared, db_open_shared, db_query_shared, format_f64_canonical,
-    fs_list_dir_sorted, http_accept_shared, http_close_shared, http_listen_shared,
+    cmd_run_shared, db_close_shared, db_exec_shared, db_open_shared, db_query_shared,
+    format_f64_canonical, fs_list_dir_sorted, fs_walk_dir_sorted, gzip_compress_bytes,
+    gzip_decompress_bytes, http_accept_shared, http_close_shared, http_listen_shared,
     http_local_port_shared, http_req_field_shared, http_req_header_shared,
     http_req_query_param_shared, http_request_full, http_request_simple,
-    http_respond_headers_shared, http_respond_shared, http_upgrade_ws_shared, run_jit,
-    run_jit_batch, time_local_offset_min_shared, ws_close_shared, ws_connect_shared,
-    ws_recv_shared, ws_send_shared,
+    http_respond_headers_shared, http_respond_shared, http_try_accept_shared,
+    http_upgrade_ws_shared, run_jit, run_jit_batch, stdin_read_line_shared,
+    time_local_offset_min_shared, ws_close_shared, ws_connect_shared, ws_recv_shared,
+    ws_send_shared,
 };
 use ia_codegen_wasm::compile_wasm;
 use ia_ir::IrModule;
@@ -734,6 +736,187 @@ fn build_wasm_linker(engine: &Engine) -> Result<Linker<WasmHostState>, String> {
         .func_wrap("env", "db_close", |db: i64| -> i64 {
             db_close_shared(db);
             0
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "math_sin", |x: f64| -> f64 { x.sin() })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "math_cos", |x: f64| -> f64 { x.cos() })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "math_tan", |x: f64| -> f64 { x.tan() })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "math_pow", |a: f64, b: f64| -> f64 { a.powf(b) })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "math_log", |x: f64| -> f64 { x.ln() })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "math_exp", |x: f64| -> f64 { x.exp() })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "gzip_compress", |mut c: Caller<'_, WasmHostState>, str_ptr: i64| -> i64 {
+            let bytes = {
+                let Some(wasmtime::Extern::Memory(mem)) = c.get_export("memory") else {
+                    return 0;
+                };
+                let data = mem.data(&c);
+                let addr = str_ptr as usize;
+                if addr + 8 > data.len() {
+                    Vec::new()
+                } else {
+                    let len = i64::from_le_bytes(data[addr..addr + 8].try_into().unwrap()).max(0) as usize;
+                    if addr + 8 + len > data.len() {
+                        Vec::new()
+                    } else {
+                        data[addr + 8..addr + 8 + len].to_vec()
+                    }
+                }
+            };
+            match gzip_compress_bytes(&bytes) {
+                Ok(comp) => {
+                    let Some((mem_d, dptr)) = alloc_wasm_bytes(&mut c, comp.len().max(1) as i64) else {
+                        return 0;
+                    };
+                    if !comp.is_empty() {
+                        mem_d.data_mut(&mut c)[dptr as usize..dptr as usize + comp.len()].copy_from_slice(&comp);
+                    }
+                    let Some((mem_b, bptr)) = alloc_wasm_bytes(&mut c, 16) else {
+                        return 0;
+                    };
+                    {
+                        let d = mem_b.data_mut(&mut c);
+                        let ba = bptr as usize;
+                        d[ba..ba + 8].copy_from_slice(&dptr.to_le_bytes());
+                        d[ba + 8..ba + 16].copy_from_slice(&(comp.len() as i64).to_le_bytes());
+                    }
+                    write_wasm_tagged_1(&mut c, 0, bptr)
+                }
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "gzip_decompress", |mut c: Caller<'_, WasmHostState>, buf_ptr: i64| -> i64 {
+            let bytes = {
+                let Some(wasmtime::Extern::Memory(mem)) = c.get_export("memory") else {
+                    return 0;
+                };
+                let data = mem.data(&c);
+                let addr = buf_ptr as usize;
+                if addr + 16 > data.len() {
+                    Vec::new()
+                } else {
+                    let dptr = i64::from_le_bytes(data[addr..addr + 8].try_into().unwrap()) as usize;
+                    let len = i64::from_le_bytes(data[addr + 8..addr + 16].try_into().unwrap()).max(0) as usize;
+                    if dptr + len > data.len() {
+                        Vec::new()
+                    } else {
+                        data[dptr..dptr + len].to_vec()
+                    }
+                }
+            };
+            match gzip_decompress_bytes(&bytes) {
+                Ok(s) => {
+                    let sptr = write_wasm_str(&mut c, &s);
+                    write_wasm_tagged_1(&mut c, 0, sptr)
+                }
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "stdin_read_line", |mut c: Caller<'_, WasmHostState>| -> i64 {
+            match stdin_read_line_shared() {
+                Ok(s) => {
+                    let sptr = write_wasm_str(&mut c, &s);
+                    write_wasm_tagged_1(&mut c, 0, sptr)
+                }
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap(
+            "env",
+            "cmd_run",
+            |mut c: Caller<'_, WasmHostState>, prog_ptr: i64, args_ptr: i64| -> i64 {
+                let prog = read_wasm_str(&mut c, prog_ptr);
+                let args = read_wasm_str_list(&mut c, args_ptr);
+                match cmd_run_shared(&prog, &args) {
+                    Ok((code, out_s, err_s)) => {
+                        let op = write_wasm_str(&mut c, &out_s);
+                        let ep = write_wasm_str(&mut c, &err_s);
+                        let Some((mem_t, tptr)) = alloc_wasm_bytes(&mut c, 24) else {
+                            return 0;
+                        };
+                        {
+                            let d = mem_t.data_mut(&mut c);
+                            let ta = tptr as usize;
+                            d[ta..ta + 8].copy_from_slice(&code.to_le_bytes());
+                            d[ta + 8..ta + 16].copy_from_slice(&op.to_le_bytes());
+                            d[ta + 16..ta + 24].copy_from_slice(&ep.to_le_bytes());
+                        }
+                        write_wasm_tagged_1(&mut c, 0, tptr)
+                    }
+                    Err(e) => {
+                        let eptr = write_wasm_str(&mut c, &e);
+                        write_wasm_tagged_1(&mut c, 1, eptr)
+                    }
+                }
+            },
+        )
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "fs_mkdir", |mut c: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let path = read_wasm_str(&mut c, path_ptr);
+            match std::fs::create_dir_all(&path) {
+                Ok(()) => write_wasm_tagged_1(&mut c, 0, 0),
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e.to_string());
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "fs_walk_dir", |mut c: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let path = read_wasm_str(&mut c, path_ptr);
+            match fs_walk_dir_sorted(&path) {
+                Ok(paths) => {
+                    let lptr = write_wasm_str_list(&mut c, &paths);
+                    write_wasm_tagged_1(&mut c, 0, lptr)
+                }
+                Err(e) => {
+                    let eptr = write_wasm_str(&mut c, &e);
+                    write_wasm_tagged_1(&mut c, 1, eptr)
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "fs_is_dir", |mut c: Caller<'_, WasmHostState>, path_ptr: i64| -> i64 {
+            let path = read_wasm_str(&mut c, path_ptr);
+            i64::from(std::path::Path::new(&path).is_dir())
+        })
+        .map_err(|e| e.to_string())?;
+    linker
+        .func_wrap("env", "http_try_accept", |mut c: Caller<'_, WasmHostState>, srv: i64| -> i64 {
+            match http_try_accept_shared(srv) {
+                Some(rid) => write_wasm_tagged_1(&mut c, 0, rid),
+                None => write_wasm_none(&mut c),
+            }
         })
         .map_err(|e| e.to_string())?;
 

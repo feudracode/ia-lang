@@ -61,7 +61,7 @@ fn expr_has_await(e: &Expr) -> bool {
         }
         ExprKind::FormatStr(parts) => parts.iter().any(|p| match p {
             FormatPart::Literal(_) => false,
-            FormatPart::Expr(x) => expr_has_await(x),
+            FormatPart::Expr(x) | FormatPart::FormattedExpr(x, _) => expr_has_await(x),
         }),
         ExprKind::If {
             cond,

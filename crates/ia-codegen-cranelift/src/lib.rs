@@ -19,8 +19,9 @@ pub use net_tls_ws::{
     http_accept_shared, http_close_shared, http_get_simple, http_listen_shared,
     http_local_port_shared, http_req_field_shared, http_req_header_shared,
     http_req_query_param_shared, http_request_full, http_request_simple,
-    http_respond_headers_shared, http_respond_shared, http_upgrade_ws_shared, ws_close_shared,
-    ws_connect_shared, ws_recv_shared, ws_send_shared,
+    http_respond_headers_shared, http_respond_shared, http_try_accept_shared,
+    http_upgrade_ws_shared, ws_close_shared, ws_connect_shared, ws_recv_shared,
+    ws_send_shared,
 };
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
@@ -421,6 +422,72 @@ pub fn fs_list_dir_sorted(path: &str) -> Result<Vec<String>, String> {
     }
     names.sort();
     Ok(names)
+}
+
+pub fn fs_walk_dir_sorted(path: &str) -> Result<Vec<String>, String> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<String>) -> Result<(), String> {
+        let mut entries = std::fs::read_dir(dir)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let p = entry.path();
+            out.push(p.to_string_lossy().replace('\\', "/"));
+            if p.is_dir() {
+                walk(&p, out)?;
+            }
+        }
+        Ok(())
+    }
+    let root = std::path::Path::new(path);
+    if !root.exists() {
+        return Err(format!("path does not exist: {path}"));
+    }
+    let mut out = Vec::new();
+    walk(root, &mut out)?;
+    out.sort();
+    Ok(out)
+}
+
+pub fn gzip_compress_bytes(input: &[u8]) -> Result<Vec<u8>, String> {
+    use flate2::{Compression, write::GzEncoder};
+    use std::io::Write;
+    let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+    enc.write_all(input).map_err(|e| e.to_string())?;
+    enc.finish().map_err(|e| e.to_string())
+}
+
+pub fn gzip_decompress_bytes(input: &[u8]) -> Result<String, String> {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+    let mut dec = GzDecoder::new(input);
+    let mut out = String::new();
+    dec.read_to_string(&mut out).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+pub fn cmd_run_shared(prog: &str, args: &[String]) -> Result<(i64, String, String), String> {
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let code = i64::from(out.status.code().unwrap_or(-1));
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    Ok((code, stdout, stderr))
+}
+
+pub fn stdin_read_line_shared() -> Result<String, String> {
+    let mut line = String::new();
+    let n = std::io::stdin().read_line(&mut line).map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("eof".into());
+    }
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(line)
 }
 
 extern "C" fn rt_trace_push(label_ptr: i64) {
@@ -976,6 +1043,104 @@ extern "C" fn rt_sleep_ms(ms: i64) -> i64 {
     0
 }
 
+extern "C" fn rt_math_sin(x: f64) -> f64 { x.sin() }
+extern "C" fn rt_math_cos(x: f64) -> f64 { x.cos() }
+extern "C" fn rt_math_tan(x: f64) -> f64 { x.tan() }
+extern "C" fn rt_math_pow(a: f64, b: f64) -> f64 { a.powf(b) }
+extern "C" fn rt_math_log(x: f64) -> f64 { x.ln() }
+extern "C" fn rt_math_exp(x: f64) -> f64 { x.exp() }
+
+extern "C" fn rt_gzip_compress(str_ptr: i64) -> i64 {
+    let s = unsafe { read_ia_str(str_ptr) };
+    match gzip_compress_bytes(s.as_bytes()) {
+        Ok(bytes) => {
+            let dptr = rt_alloc(bytes.len().max(1) as i64);
+            unsafe {
+                if !bytes.is_empty() {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dptr as *mut u8, bytes.len());
+                }
+                let bptr = rt_alloc(16);
+                let raw = bptr as *mut u8;
+                std::ptr::copy_nonoverlapping(&dptr.to_le_bytes()[0], raw, 8);
+                std::ptr::copy_nonoverlapping(&(bytes.len() as i64).to_le_bytes()[0], raw.add(8), 8);
+                alloc_ia_tagged_1(0, bptr)
+            }
+        }
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_gzip_decompress(buf_ptr: i64) -> i64 {
+    if buf_ptr == 0 {
+        return alloc_ia_tagged_1(1, alloc_ia_str("null buffer"));
+    }
+    let slice = unsafe {
+        let raw = buf_ptr as *const u8;
+        let dptr = *(raw as *const i64) as *const u8;
+        let len = (*(raw.add(8) as *const i64)).max(0) as usize;
+        if dptr.is_null() || len == 0 { &[][..] } else { std::slice::from_raw_parts(dptr, len) }
+    };
+    match gzip_decompress_bytes(slice) {
+        Ok(s) => alloc_ia_tagged_1(0, alloc_ia_str(&s)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_stdin_read_line() -> i64 {
+    match stdin_read_line_shared() {
+        Ok(s) => alloc_ia_tagged_1(0, alloc_ia_str(&s)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_cmd_run(prog_ptr: i64, args_ptr: i64) -> i64 {
+    let prog = unsafe { read_ia_str(prog_ptr) };
+    let args = unsafe { read_ia_str_list(args_ptr) };
+    match cmd_run_shared(&prog, &args) {
+        Ok((code, out_s, err_s)) => {
+            let tup = rt_alloc(24);
+            let out_p = alloc_ia_str(&out_s);
+            let err_p = alloc_ia_str(&err_s);
+            unsafe {
+                let raw = tup as *mut u8;
+                std::ptr::copy_nonoverlapping(&code.to_le_bytes()[0], raw, 8);
+                std::ptr::copy_nonoverlapping(&out_p.to_le_bytes()[0], raw.add(8), 8);
+                std::ptr::copy_nonoverlapping(&err_p.to_le_bytes()[0], raw.add(16), 8);
+            }
+            alloc_ia_tagged_1(0, tup)
+        }
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_fs_mkdir(path_ptr: i64) -> i64 {
+    let path = unsafe { read_ia_str(path_ptr) };
+    match std::fs::create_dir_all(&path) {
+        Ok(()) => alloc_ia_tagged_1(0, 0),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e.to_string())),
+    }
+}
+
+extern "C" fn rt_fs_walk_dir(path_ptr: i64) -> i64 {
+    let path = unsafe { read_ia_str(path_ptr) };
+    match fs_walk_dir_sorted(&path) {
+        Ok(paths) => alloc_ia_tagged_1(0, alloc_ia_str_list(&paths)),
+        Err(e) => alloc_ia_tagged_1(1, alloc_ia_str(&e)),
+    }
+}
+
+extern "C" fn rt_fs_is_dir(path_ptr: i64) -> i64 {
+    let path = unsafe { read_ia_str(path_ptr) };
+    i64::from(std::path::Path::new(&path).is_dir())
+}
+
+extern "C" fn rt_http_try_accept(srv: i64) -> i64 {
+    match net_tls_ws::http_try_accept_shared(srv) {
+        Some(rid) => alloc_ia_tagged_1(0, rid),
+        None => alloc_ia_none(),
+    }
+}
+
 extern "C" fn rt_c_sqrt(v: f64) -> f64 {
     v.sqrt()
 }
@@ -1100,6 +1265,20 @@ fn register_jit_symbols(jit_builder: &mut JITBuilder) {
     jit_builder.symbol("ia_rt_clock_ms", rt_clock_ms as *const u8);
     jit_builder.symbol("ia_rt_time_local_offset_min", rt_time_local_offset_min as *const u8);
     jit_builder.symbol("ia_rt_sleep_ms", rt_sleep_ms as *const u8);
+    jit_builder.symbol("ia_rt_math_sin", rt_math_sin as *const u8);
+    jit_builder.symbol("ia_rt_math_cos", rt_math_cos as *const u8);
+    jit_builder.symbol("ia_rt_math_tan", rt_math_tan as *const u8);
+    jit_builder.symbol("ia_rt_math_pow", rt_math_pow as *const u8);
+    jit_builder.symbol("ia_rt_math_log", rt_math_log as *const u8);
+    jit_builder.symbol("ia_rt_math_exp", rt_math_exp as *const u8);
+    jit_builder.symbol("ia_rt_gzip_compress", rt_gzip_compress as *const u8);
+    jit_builder.symbol("ia_rt_gzip_decompress", rt_gzip_decompress as *const u8);
+    jit_builder.symbol("ia_rt_stdin_read_line", rt_stdin_read_line as *const u8);
+    jit_builder.symbol("ia_rt_cmd_run", rt_cmd_run as *const u8);
+    jit_builder.symbol("ia_rt_fs_mkdir", rt_fs_mkdir as *const u8);
+    jit_builder.symbol("ia_rt_fs_walk_dir", rt_fs_walk_dir as *const u8);
+    jit_builder.symbol("ia_rt_fs_is_dir", rt_fs_is_dir as *const u8);
+    jit_builder.symbol("ia_rt_http_try_accept", rt_http_try_accept as *const u8);
     jit_builder.symbol("sqrt", rt_c_sqrt as *const u8);
     jit_builder.symbol("sin", rt_c_sin as *const u8);
     jit_builder.symbol("cos", rt_c_cos as *const u8);
@@ -1226,7 +1405,7 @@ pub fn run_jit(ir_module: &IrModule, entry_name: &str) -> Result<NativeRunResult
     let jit_builder = create_jit_builder()?;
 
     let mut module = JITModule::new(jit_builder);
-    let fn_ids = compile_into_module(&mut module, ir_module, true)?;
+    let (fn_ids, _) = compile_into_module(&mut module, ir_module, true)?;
     module.finalize_definitions().map_err(|e| e.to_string())?;
 
     let fn_table_ptrs: Vec<usize> = ir_module
@@ -1273,7 +1452,7 @@ pub fn run_jit_batch(
     let jit_builder = create_jit_builder()?;
 
     let mut module = JITModule::new(jit_builder);
-    let fn_ids = compile_into_module(&mut module, ir_module, true)?;
+    let (fn_ids, _) = compile_into_module(&mut module, ir_module, true)?;
     module.finalize_definitions().map_err(|e| e.to_string())?;
 
     let fn_table_ptrs: Vec<usize> = ir_module
@@ -1358,21 +1537,23 @@ pub fn compile_object_for_target(
     .map_err(|e| e.to_string())?;
 
     let mut module = ObjectModule::new(obj_builder);
-    let user_fn_ids = compile_into_module(&mut module, ir_module, false)?;
+    let (user_fn_ids, fn_line_rows) = compile_into_module(&mut module, ir_module, false)?;
     let mut product = module.finish();
 
     if debug_info {
         let mut fn_symbols = Vec::new();
-        for func in &ir_module.functions {
+        for (i, func) in ir_module.functions.iter().enumerate() {
             let fid = user_fn_ids[func.id.0 as usize];
             let sym_id = product.function_symbol(fid);
             let code_size = product.object.symbol(sym_id).size.max(1) as u32;
+            let rows = fn_line_rows.get(i).cloned().unwrap_or_default();
             fn_symbols.push((
                 func.name.clone(),
                 sym_id,
                 func.source_line as u32,
                 func.source_col as u32,
                 code_size,
+                rows,
             ));
         }
         debug_dwarf::emit_dwarf_sections(&mut product.object, ir_module, source_file, &fn_symbols)?;
@@ -1381,7 +1562,79 @@ pub fn compile_object_for_target(
     product.emit().map_err(|e| e.to_string())
 }
 
-/// Link a compiled Cranelift object file with the C runtime shim into a standalone native executable.
+const IA_RT_ENTRY_C: &str = r#"
+#ifdef _WIN32
+#include <fcntl.h>
+#include <io.h>
+#include <stdio.h>
+#endif
+extern void ia_rt_set_args(int argc, char** argv);
+extern void ia_user_main(void);
+int main(int argc, char** argv) {
+    ia_rt_set_args(argc, argv);
+#ifdef _WIN32
+    _setmode(_fileno(stdout), _O_BINARY);
+#endif
+    ia_user_main();
+    return 0;
+}
+"#;
+
+pub fn find_ia_rt_native_lib() -> Option<std::path::PathBuf> {
+    #[cfg(windows)]
+    let names = ["ia_rt_native.lib", "libia_rt_native.a"];
+    #[cfg(not(windows))]
+    let names = ["libia_rt_native.a"];
+
+    if let Some(p) = std::env::var_os("IA_RT_NATIVE_LIB") {
+        let pb = std::path::PathBuf::from(p);
+        if pb.is_file() {
+            return Some(pb);
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        let mut cur = exe.parent().map(std::path::Path::to_path_buf);
+        for _ in 0..7 {
+            if let Some(dir) = cur {
+                for name in &names {
+                    let cand = dir.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+                for sub in ["release", "debug"] {
+                    for name in &names {
+                        let cand = dir.join(sub).join(name);
+                        if cand.is_file() {
+                            return Some(cand);
+                        }
+                    }
+                }
+                cur = dir.parent().map(std::path::Path::to_path_buf);
+            }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let mut cur = Some(cwd);
+        for _ in 0..5 {
+            if let Some(dir) = cur {
+                for rel in ["target/release", "target/debug"] {
+                    for name in &names {
+                        let cand = dir.join(rel).join(name);
+                        if cand.is_file() {
+                            return std::fs::canonicalize(&cand).ok().or(Some(cand));
+                        }
+                    }
+                }
+                cur = dir.parent().map(std::path::Path::to_path_buf);
+            }
+        }
+    }
+    None
+}
+
+/// Link a compiled Cranelift object file with the full `ia_rt_native` static library
+/// (when available) or the embedded C runtime shim into a standalone native executable.
 pub fn link_native_executable(
     obj_bytes: &[u8],
     out_path: &std::path::Path,
@@ -1393,6 +1646,7 @@ pub fn link_native_executable(
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp_dir = std::env::temp_dir();
     let pid = std::process::id();
+    let rt_staticlib = find_ia_rt_native_lib();
 
     #[cfg(windows)]
     {
@@ -1407,7 +1661,12 @@ pub fn link_native_executable(
 
         std::fs::write(&obj_path, obj_bytes)
             .map_err(|e| format!("error writing object file: {e}"))?;
-        std::fs::write(&shim_path, NATIVE_RUNTIME_SHIM_C)
+        let c_src = if rt_staticlib.is_some() {
+            IA_RT_ENTRY_C
+        } else {
+            NATIVE_RUNTIME_SHIM_C
+        };
+        std::fs::write(&shim_path, c_src)
             .map_err(|e| format!("error writing runtime shim: {e}"))?;
 
         let cleanup = || {
@@ -1416,21 +1675,23 @@ pub fn link_native_executable(
             let _ = std::fs::remove_file(&shim_obj);
         };
 
-        for compiler in ["cc", "clang", "gcc"] {
-            if let Ok(status) = Command::new(compiler)
-                .arg(&obj_path)
-                .arg(&shim_path)
-                .arg("-lm")
-                .arg("-lws2_32")
-                .arg("-o")
-                .arg(&final_out)
-                .status()
-            {
-                cleanup();
-                if status.success() {
-                    return Ok(final_out);
+        if rt_staticlib.is_none() {
+            for compiler in ["cc", "clang", "gcc"] {
+                if let Ok(status) = Command::new(compiler)
+                    .arg(&obj_path)
+                    .arg(&shim_path)
+                    .arg("-lm")
+                    .arg("-lws2_32")
+                    .arg("-o")
+                    .arg(&final_out)
+                    .status()
+                {
+                    cleanup();
+                    if status.success() {
+                        return Ok(final_out);
+                    }
+                    return Err(format!("linker `{compiler}` exited with status {status}"));
                 }
-                return Err(format!("linker `{compiler}` exited with status {status}"));
             }
         }
 
@@ -1477,26 +1738,59 @@ pub fn link_native_executable(
                 .join("Auxiliary")
                 .join("Build")
                 .join("vcvars64.bat");
+            let cl_cmd = if let Some(ref lib_path) = rt_staticlib {
+                format!(
+                    "cl /nologo /O2 /MD /Fo:\"{}\" /Fe:\"{}\" \"{}\" \"{}\" \"{}\" /link ws2_32.lib bcrypt.lib userenv.lib ntdll.lib advapi32.lib kernel32.lib crypt32.lib secur32.lib ncrypt.lib shell32.lib ole32.lib synchronization.lib",
+                    shim_obj.display(),
+                    out_abs.display(),
+                    obj_path.display(),
+                    shim_path.display(),
+                    lib_path.display(),
+                )
+            } else {
+                format!(
+                    "cl /nologo /O2 /Fo:\"{}\" /Fe:\"{}\" \"{}\" \"{}\"",
+                    shim_obj.display(),
+                    out_abs.display(),
+                    obj_path.display(),
+                    shim_path.display(),
+                )
+            };
             let bat_content = format!(
-                "@echo off\r\ncall \"{}\" >NUL 2>&1\r\ncl /nologo /O2 /Fo:\"{}\" /Fe:\"{}\" \"{}\" \"{}\"\r\n",
+                "@echo off\r\ncall \"{}\" >NUL 2>&1\r\n{cl_cmd}\r\n",
                 vcvars.display(),
-                shim_obj.display(),
-                out_abs.display(),
-                obj_path.display(),
-                shim_path.display()
             );
             std::fs::write(&bat_path, bat_content)
                 .map_err(|e| format!("error writing linker script: {e}"))?;
             Command::new("cmd").arg("/C").arg(&bat_path).output()
         } else {
-            Command::new("cl")
-                .arg("/nologo")
-                .arg("/O2")
-                .arg(format!("/Fo:{}", shim_obj.display()))
+            let mut cmd = Command::new("cl");
+            cmd.arg("/nologo").arg("/O2");
+            if rt_staticlib.is_some() {
+                cmd.arg("/MD");
+            }
+            cmd.arg(format!("/Fo:{}", shim_obj.display()))
                 .arg(format!("/Fe:{}", out_abs.display()))
                 .arg(&obj_path)
-                .arg(&shim_path)
-                .output()
+                .arg(&shim_path);
+            if let Some(ref lib_path) = rt_staticlib {
+                cmd.arg(lib_path).args([
+                    "/link",
+                    "ws2_32.lib",
+                    "bcrypt.lib",
+                    "userenv.lib",
+                    "ntdll.lib",
+                    "advapi32.lib",
+                    "kernel32.lib",
+                    "crypt32.lib",
+                    "secur32.lib",
+                    "ncrypt.lib",
+                    "shell32.lib",
+                    "ole32.lib",
+                    "synchronization.lib",
+                ]);
+            }
+            cmd.output()
         };
 
         let _ = std::fs::remove_file(&bat_path);
@@ -1525,17 +1819,34 @@ pub fn link_native_executable(
 
         std::fs::write(&obj_path, obj_bytes)
             .map_err(|e| format!("error writing object file: {e}"))?;
-        std::fs::write(&shim_path, NATIVE_RUNTIME_SHIM_C)
+        let c_src = if rt_staticlib.is_some() {
+            IA_RT_ENTRY_C
+        } else {
+            NATIVE_RUNTIME_SHIM_C
+        };
+        std::fs::write(&shim_path, c_src)
             .map_err(|e| format!("error writing runtime shim: {e}"))?;
 
-        let status = Command::new("cc")
-            .arg(&obj_path)
-            .arg(&shim_path)
-            .arg("-lm")
-            .arg("-lpthread")
-            .arg("-o")
-            .arg(out_path)
-            .status();
+        let mut cmd = Command::new("cc");
+        cmd.arg(&obj_path).arg(&shim_path);
+        if let Some(ref lib_path) = rt_staticlib {
+            cmd.arg(lib_path);
+            #[cfg(target_os = "macos")]
+            cmd.args([
+                "-lpthread",
+                "-lm",
+                "-liconv",
+                "-framework",
+                "Security",
+                "-framework",
+                "CoreFoundation",
+            ]);
+            #[cfg(not(target_os = "macos"))]
+            cmd.args(["-lpthread", "-ldl", "-lm"]);
+        } else {
+            cmd.args(["-lm", "-lpthread"]);
+        }
+        let status = cmd.arg("-o").arg(out_path).status();
 
         let _ = std::fs::remove_file(&obj_path);
         let _ = std::fs::remove_file(&shim_path);
@@ -1624,13 +1935,29 @@ struct RtFuncs {
     clock_ms: FuncId,
     time_local_offset_min: FuncId,
     sleep_ms: FuncId,
+    math_sin: FuncId,
+    math_cos: FuncId,
+    math_tan: FuncId,
+    math_pow: FuncId,
+    math_log: FuncId,
+    math_exp: FuncId,
+    gzip_compress: FuncId,
+    gzip_decompress: FuncId,
+    stdin_read_line: FuncId,
+    cmd_run: FuncId,
+    fs_mkdir: FuncId,
+    fs_walk_dir: FuncId,
+    fs_is_dir: FuncId,
+    http_try_accept: FuncId,
 }
+
+type CompiledModuleResult = (Vec<FuncId>, Vec<Vec<(u32, u32)>>);
 
 fn compile_into_module<M: Module>(
     module: &mut M,
     ir_module: &IrModule,
     jit_mode: bool,
-) -> Result<Vec<FuncId>, String> {
+) -> Result<CompiledModuleResult, String> {
     let target_config = module.target_config();
     let ptr_ty = target_config.pointer_type();
 
@@ -1710,6 +2037,20 @@ fn compile_into_module<M: Module>(
         clock_ms: declare_rt(module, "ia_rt_clock_ms", &[], &[types::I64])?,
         time_local_offset_min: declare_rt(module, "ia_rt_time_local_offset_min", &[], &[types::I64])?,
         sleep_ms: declare_rt(module, "ia_rt_sleep_ms", &[types::I64], &[types::I64])?,
+        math_sin: declare_rt(module, "ia_rt_math_sin", &[types::F64], &[types::F64])?,
+        math_cos: declare_rt(module, "ia_rt_math_cos", &[types::F64], &[types::F64])?,
+        math_tan: declare_rt(module, "ia_rt_math_tan", &[types::F64], &[types::F64])?,
+        math_pow: declare_rt(module, "ia_rt_math_pow", &[types::F64, types::F64], &[types::F64])?,
+        math_log: declare_rt(module, "ia_rt_math_log", &[types::F64], &[types::F64])?,
+        math_exp: declare_rt(module, "ia_rt_math_exp", &[types::F64], &[types::F64])?,
+        gzip_compress: declare_rt(module, "ia_rt_gzip_compress", &[types::I64], &[types::I64])?,
+        gzip_decompress: declare_rt(module, "ia_rt_gzip_decompress", &[types::I64], &[types::I64])?,
+        stdin_read_line: declare_rt(module, "ia_rt_stdin_read_line", &[], &[types::I64])?,
+        cmd_run: declare_rt(module, "ia_rt_cmd_run", &[types::I64, types::I64], &[types::I64])?,
+        fs_mkdir: declare_rt(module, "ia_rt_fs_mkdir", &[types::I64], &[types::I64])?,
+        fs_walk_dir: declare_rt(module, "ia_rt_fs_walk_dir", &[types::I64], &[types::I64])?,
+        fs_is_dir: declare_rt(module, "ia_rt_fs_is_dir", &[types::I64], &[types::I64])?,
+        http_try_accept: declare_rt(module, "ia_rt_http_try_accept", &[types::I64], &[types::I64])?,
     };
 
     let mut extern_fn_ids = Vec::with_capacity(ir_module.extern_fns.len());
@@ -1768,6 +2109,7 @@ fn compile_into_module<M: Module>(
     // 4. Compile each user function body
     let mut fn_ctx = FunctionBuilderContext::new();
     let mut ctx = module.make_context();
+    let mut fn_line_rows: Vec<Vec<(u32, u32)>> = Vec::with_capacity(ir_module.functions.len());
 
     for func in &ir_module.functions {
         ctx.func.signature = module.make_signature();
@@ -1852,6 +2194,19 @@ fn compile_into_module<M: Module>(
         module
             .define_function(fid, &mut ctx)
             .map_err(|e| format!("Cranelift error in `{}`: {e:?}", func.name))?;
+        let mut rows: Vec<(u32, u32)> = Vec::new();
+        if let Some(cc) = ctx.compiled_code() {
+            for sl in cc.buffer.get_srclocs_sorted() {
+                if sl.loc.is_abs() {
+                    let abs_loc = sl.loc.as_abs();
+                    let ln = abs_loc.bits();
+                    if !abs_loc.is_default() && ln > 0 && rows.last().is_none_or(|&(_, prev)| prev != ln) {
+                        rows.push((sl.start, ln));
+                    }
+                }
+            }
+        }
+        fn_line_rows.push(rows);
         module.clear_context(&mut ctx);
     }
 
@@ -1909,7 +2264,7 @@ fn compile_into_module<M: Module>(
         module.clear_context(&mut ctx);
     }
 
-    Ok(user_fn_ids)
+    Ok((user_fn_ids, fn_line_rows))
 }
 
 fn declare_rt<M: Module>(
@@ -2181,6 +2536,10 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                 self.builder.switch_to_block(ok_blk);
                 self.builder.seal_block(ok_blk);
                 self.terminated = false;
+            }
+            IrStmt::SourceLine(line) => {
+                self.builder
+                    .set_srcloc(cranelift_codegen::ir::SourceLoc::new(*line));
             }
         }
     }
@@ -2802,6 +3161,77 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
                 BuiltinOp::SleepMs => {
                     let ms = self.compile_expr(&args[0]);
                     self.call_rt(self.rt.sleep_ms, &[ms])[0]
+                }
+                BuiltinOp::MathAbs => {
+                    let v = self.compile_expr(&args[0]);
+                    self.builder.ins().fabs(v)
+                }
+                BuiltinOp::MathSqrt => {
+                    let v = self.compile_expr(&args[0]);
+                    self.builder.ins().sqrt(v)
+                }
+                BuiltinOp::MathFloor => {
+                    let v = self.compile_expr(&args[0]);
+                    self.builder.ins().floor(v)
+                }
+                BuiltinOp::MathCeil => {
+                    let v = self.compile_expr(&args[0]);
+                    self.builder.ins().ceil(v)
+                }
+                BuiltinOp::MathSin => {
+                    let v = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.math_sin, &[v])[0]
+                }
+                BuiltinOp::MathCos => {
+                    let v = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.math_cos, &[v])[0]
+                }
+                BuiltinOp::MathTan => {
+                    let v = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.math_tan, &[v])[0]
+                }
+                BuiltinOp::MathPow => {
+                    let a = self.compile_expr(&args[0]);
+                    let b = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.math_pow, &[a, b])[0]
+                }
+                BuiltinOp::MathLog => {
+                    let v = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.math_log, &[v])[0]
+                }
+                BuiltinOp::MathExp => {
+                    let v = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.math_exp, &[v])[0]
+                }
+                BuiltinOp::GzipCompress => {
+                    let s = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.gzip_compress, &[s])[0]
+                }
+                BuiltinOp::GzipDecompress => {
+                    let b = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.gzip_decompress, &[b])[0]
+                }
+                BuiltinOp::StdinReadLine => self.call_rt(self.rt.stdin_read_line, &[])[0],
+                BuiltinOp::CmdRun => {
+                    let p = self.compile_expr(&args[0]);
+                    let a = self.compile_expr(&args[1]);
+                    self.call_rt(self.rt.cmd_run, &[p, a])[0]
+                }
+                BuiltinOp::FsMkdir => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.fs_mkdir, &[p])[0]
+                }
+                BuiltinOp::FsWalkDir => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.fs_walk_dir, &[p])[0]
+                }
+                BuiltinOp::FsIsDir => {
+                    let p = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.fs_is_dir, &[p])[0]
+                }
+                BuiltinOp::HttpTryAccept => {
+                    let srv = self.compile_expr(&args[0]);
+                    self.call_rt(self.rt.http_try_accept, &[srv])[0]
                 }
             },
         }

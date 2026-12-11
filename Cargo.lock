@@ -802,6 +802,7 @@ dependencies = [
  "ia-codegen-wasm",
  "ia-diagnostics",
  "ia-ir",
+ "ia-lexer",
  "ia-parser",
  "ia-project",
  "ia-runtime",
@@ -822,6 +823,7 @@ dependencies = [
  "cranelift-module",
  "cranelift-native",
  "cranelift-object",
+ "flate2",
  "gimli",
  "ia-ir",
  "object",
@@ -854,6 +856,7 @@ version = "0.1.0"
 dependencies = [
  "ia-ast",
  "ia-diagnostics",
+ "ia-parser",
  "ia-typeck",
 ]
 
@@ -895,12 +898,25 @@ dependencies = [
  "ia-ast",
  "ia-diagnostics",
  "ia-parser",
+ "serde_json",
+]
+
+[[package]]
+name = "ia-rt-native"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "flate2",
+ "rusqlite",
+ "rustls",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
 name = "ia-runtime"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "ia-ast",
  "ia-codegen-cranelift",
  "ia-codegen-wasm",
@@ -919,6 +935,7 @@ name = "ia-surface"
 version = "0.1.0"
 dependencies = [
  "ia-ast",
+ "ia-diagnostics",
 ]
 
 [[package]]

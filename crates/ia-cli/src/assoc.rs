@@ -266,6 +266,87 @@ pub fn install_file_association_for_exe(exe: &Path) -> Result<String, String> {
     }
 }
 
+/// Permanently install `ia` (and adjacent `ia_rt_native` staticlib when available)
+/// into `%LOCALAPPDATA%\ia\bin` (Windows) or `~/.local/bin` (Unix), update user `PATH`,
+/// and register `.ia` double-click file association against the installed binary.
+pub fn self_install() -> Result<String, String> {
+    let src_exe = current_ia_exe()?;
+
+    #[cfg(windows)]
+    let bin_dir = {
+        let local_app = std::env::var("LOCALAPPDATA")
+            .map_err(|_| "LOCALAPPDATA environment variable not set".to_string())?;
+        PathBuf::from(local_app).join("ia").join("bin")
+    };
+    #[cfg(not(windows))]
+    let bin_dir = {
+        let home = std::env::var("HOME")
+            .map_err(|_| "HOME environment variable not set".to_string())?;
+        PathBuf::from(home).join(".local").join("bin")
+    };
+
+    std::fs::create_dir_all(&bin_dir)
+        .map_err(|e| format!("failed to create `{}`: {e}", bin_dir.display()))?;
+
+    let exe_name = if cfg!(windows) { "ia.exe" } else { "ia" };
+    let dest_exe = bin_dir.join(exe_name);
+    let same_exe = std::fs::canonicalize(&src_exe).ok() == std::fs::canonicalize(&dest_exe).ok();
+    if !same_exe {
+        std::fs::copy(&src_exe, &dest_exe)
+            .map_err(|e| format!("failed to copy `{}` to `{}`: {e}", src_exe.display(), dest_exe.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = std::fs::metadata(&dest_exe) {
+            let mut perms = meta.permissions();
+            perms.set_mode(0o755);
+            let _ = std::fs::set_permissions(&dest_exe, perms);
+        }
+    }
+
+    let mut installed_rt = false;
+    if let Some(rt_src) = ia_codegen_cranelift::find_ia_rt_native_lib()
+        && let Some(rt_name) = rt_src.file_name()
+    {
+        let rt_dest = bin_dir.join(rt_name);
+        let same_rt = std::fs::canonicalize(&rt_src).ok() == std::fs::canonicalize(&rt_dest).ok();
+        if !same_rt {
+            let _ = std::fs::copy(&rt_src, &rt_dest);
+        }
+        installed_rt = rt_dest.is_file();
+    }
+
+    #[cfg(windows)]
+    {
+        let bin_str = bin_dir.display().to_string();
+        let ps = format!(
+            "$cur = [Environment]::GetEnvironmentVariable('Path', 'User'); \
+             $parts = @(); if ($cur) {{ $parts = $cur -split ';' | Where-Object {{ $_ -ne '' }} }}; \
+             if (-not ($parts | Where-Object {{ $_.TrimEnd('\\') -ieq '{}' }})) {{ \
+               $newPath = (@($parts) + '{}') -join ';'; \
+               [Environment]::SetEnvironmentVariable('Path', $newPath, 'User') \
+             }}",
+            bin_str.trim_end_matches('\\').replace('\'', "''"),
+            bin_str.replace('\'', "''")
+        );
+        let _ = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ps])
+            .output();
+    }
+
+    let assoc_msg = install_file_association_for_exe(&dest_exe)?;
+    let rt_note = if installed_rt {
+        " + native staticlib"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "Installed `ia`{rt_note} to `{}`\n{assoc_msg}",
+        dest_exe.display()
+    ))
+}
+
 /// Remove `.ia` double-click file association for the current user.
 pub fn uninstall_file_association() -> Result<String, String> {
     #[cfg(windows)]

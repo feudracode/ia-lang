@@ -15,6 +15,7 @@ struct DocState {
     text: String,
     program: Program,
     diagnostics: Vec<Diagnostic>,
+    checked: ia_typeck::CheckedProgram,
 }
 
 pub struct LspServer {
@@ -86,7 +87,7 @@ impl LspServer {
         };
 
         let checked = ia_typeck::check(&merged_program, &text, uri);
-        diags.extend(checked.diagnostics);
+        diags.extend(checked.diagnostics.clone());
 
         let entry_fs = uri_to_fs_path(uri).map(|p| p.display().to_string());
         let lsp_diags: Vec<Value> = diags
@@ -102,6 +103,7 @@ impl LspServer {
                 text,
                 program: local_parsed.program,
                 diagnostics: diags,
+                checked,
             },
         );
 
@@ -142,7 +144,12 @@ impl LspServer {
                             },
                             "documentFormattingProvider": true,
                             "documentSymbolProvider": true,
-                            "definitionProvider": true
+                            "definitionProvider": true,
+                            "referencesProvider": true,
+                            "renameProvider": { "prepareProvider": true },
+                            "inlayHintProvider": true,
+                            "signatureHelpProvider": { "triggerCharacters": ["(", ","] },
+                            "codeLensProvider": { "resolveProvider": false }
                         },
                         "serverInfo": {
                             "name": "ia-lsp",
@@ -271,6 +278,72 @@ impl LspServer {
                         "jsonrpc": "2.0",
                         "id": id.unwrap_or(Value::Null),
                         "result": def
+                    })],
+                    false,
+                )
+            }
+            "textDocument/references" => {
+                let refs = self.compute_references(msg);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": refs
+                    })],
+                    false,
+                )
+            }
+            "textDocument/prepareRename" => {
+                let prep = self.compute_prepare_rename(msg).unwrap_or(Value::Null);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": prep
+                    })],
+                    false,
+                )
+            }
+            "textDocument/rename" => {
+                let edit = self.compute_rename(msg).unwrap_or(Value::Null);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": edit
+                    })],
+                    false,
+                )
+            }
+            "textDocument/inlayHint" => {
+                let hints = self.compute_inlay_hints(msg);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": hints
+                    })],
+                    false,
+                )
+            }
+            "textDocument/signatureHelp" => {
+                let sig = self.compute_signature_help(msg).unwrap_or(Value::Null);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": sig
+                    })],
+                    false,
+                )
+            }
+            "textDocument/codeLens" => {
+                let lenses = self.compute_code_lenses(msg);
+                (
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id.unwrap_or(Value::Null),
+                        "result": lenses
                     })],
                     false,
                 )
@@ -668,7 +741,292 @@ impl LspServer {
                 }));
             }
         }
+        let item = Item::Fn(Box::new(ia_ast::FnDecl {
+            attrs: vec![],
+            is_pub: false,
+            is_async: false,
+            name: "".into(),
+            type_params: vec![],
+            type_param_bounds: vec![],
+            params: vec![],
+            return_type: None,
+            effects: ia_ast::EffectSet::pure(),
+            effects_explicit: false,
+            contracts: vec![],
+            body: ia_ast::Block { stmts: vec![], tail_expr: None, span: Span::new(0, 0, 1, 1, 1, 1) },
+            span: Span::new(0, 0, 1, 1, 1, 1),
+            sig_span: Span::new(0, 0, 1, 1, 1, 1),
+        }));
+        let _ = item;
         None
+    }
+
+    fn ident_reference_ranges(&self, uri: &str, word: &str) -> Vec<Value> {
+        let Some(doc) = self.docs.get(uri) else {
+            return Vec::new();
+        };
+        let lexed = ia_lexer::lex(&doc.text, uri);
+        lexed
+            .tokens
+            .iter()
+            .filter_map(|tok| match &tok.kind {
+                ia_lexer::TokenKind::Ident(name) if name == word => {
+                    Some(span_to_lsp_range(tok.span, &doc.text))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn compute_references(&self, msg: &Value) -> Value {
+        let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(line) = msg.pointer("/params/position/line").and_then(Value::as_u64) else {
+            return json!([]);
+        };
+        let Some(ch) = msg.pointer("/params/position/character").and_then(Value::as_u64) else {
+            return json!([]);
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return json!([]);
+        };
+        let Some(word) = word_at_position(&doc.text, line as usize, ch as usize) else {
+            return json!([]);
+        };
+        let locs: Vec<Value> = self
+            .ident_reference_ranges(uri, &word)
+            .into_iter()
+            .map(|range| json!({ "uri": uri, "range": range }))
+            .collect();
+        json!(locs)
+    }
+
+    fn compute_prepare_rename(&self, msg: &Value) -> Option<Value> {
+        let uri = msg.pointer("/params/textDocument/uri")?.as_str()?;
+        let line = msg.pointer("/params/position/line")?.as_u64()? as usize;
+        let ch = msg.pointer("/params/position/character")?.as_u64()? as usize;
+        let doc = self.docs.get(uri)?;
+        let word = word_at_position(&doc.text, line, ch)?;
+        let lexed = ia_lexer::lex(&doc.text, uri);
+        for tok in &lexed.tokens {
+            if let ia_lexer::TokenKind::Ident(name) = &tok.kind
+                && name == &word
+            {
+                let r = span_to_lsp_range(tok.span, &doc.text);
+                let sl = r["start"]["line"].as_u64()? as usize;
+                let sc = r["start"]["character"].as_u64()? as usize;
+                let ec = r["end"]["character"].as_u64()? as usize;
+                if sl == line && ch >= sc && ch <= ec {
+                    return Some(json!({ "range": r, "placeholder": word }));
+                }
+            }
+        }
+        None
+    }
+
+    fn compute_rename(&self, msg: &Value) -> Option<Value> {
+        let uri = msg.pointer("/params/textDocument/uri")?.as_str()?;
+        let line = msg.pointer("/params/position/line")?.as_u64()? as usize;
+        let ch = msg.pointer("/params/position/character")?.as_u64()? as usize;
+        let new_name = msg.pointer("/params/newName")?.as_str()?;
+        let doc = self.docs.get(uri)?;
+        let word = word_at_position(&doc.text, line, ch)?;
+        let edits: Vec<Value> = self
+            .ident_reference_ranges(uri, &word)
+            .into_iter()
+            .map(|range| json!({ "range": range, "newText": new_name }))
+            .collect();
+        Some(json!({ "changes": { uri: edits } }))
+    }
+
+    fn compute_inlay_hints(&self, msg: &Value) -> Value {
+        let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return json!([]);
+        };
+        fn collect_block_hints(
+            block: &ia_ast::Block,
+            text: &str,
+            expr_map: &std::collections::HashMap<(usize, usize), ia_typeck::Ty>,
+            global_map: &std::collections::HashMap<(usize, usize), ia_typeck::Ty>,
+            out: &mut Vec<Value>,
+        ) {
+            for stmt in &block.stmts {
+                match &stmt.kind {
+                    ia_ast::StmtKind::Let { name, ty: None, value, .. } => {
+                        let span = stmt.span;
+                        let key = (value.span.start, value.span.end);
+                        if let Some(inferred) = expr_map.get(&key).or_else(|| global_map.get(&key))
+                            && *inferred != ia_typeck::Ty::Unknown
+                        {
+                            let line0 = span.line.saturating_sub(1);
+                            if let Some(raw_line) = text.split('\n').nth(line0) {
+                                let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+                                if let Some(pos) = line_str.find(name.as_str()) {
+                                    let utf16_col = line_str[..pos + name.len()].encode_utf16().count();
+                                    out.push(json!({
+                                        "position": { "line": line0, "character": utf16_col },
+                                        "label": format!(": {inferred}"),
+                                        "kind": 1
+                                    }));
+                                }
+                            }
+                        }
+                    }
+                    ia_ast::StmtKind::While { body, .. }
+                    | ia_ast::StmtKind::WhileLet { body, .. }
+                    | ia_ast::StmtKind::For { body, .. } => {
+                        collect_block_hints(body, text, expr_map, global_map, out);
+                    }
+                    ia_ast::StmtKind::Expr(e) => {
+                        if let ia_ast::ExprKind::If { then_branch, else_branch, .. } = &e.kind {
+                            collect_block_hints(then_branch, text, expr_map, global_map, out);
+                            if let Some(eb) = else_branch
+                                && let ia_ast::ExprKind::Block(b) = &eb.kind
+                            {
+                                collect_block_hints(b, text, expr_map, global_map, out);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut hints = Vec::new();
+        for item in &doc.program.items {
+            if let Item::Fn(f) = item {
+                let expr_map = doc
+                    .checked
+                    .fn_expr_types
+                    .get(&f.name)
+                    .unwrap_or(&doc.checked.expr_types);
+                collect_block_hints(&f.body, &doc.text, expr_map, &doc.checked.expr_types, &mut hints);
+            }
+        }
+        json!(hints)
+    }
+
+    fn compute_signature_help(&self, msg: &Value) -> Option<Value> {
+        let uri = msg.pointer("/params/textDocument/uri")?.as_str()?;
+        let line = msg.pointer("/params/position/line")?.as_u64()? as usize;
+        let ch = msg.pointer("/params/position/character")?.as_u64()? as usize;
+        let doc = self.docs.get(uri)?;
+        let raw_line = doc.text.split('\n').nth(line)?;
+        let line_str = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let chars: Vec<char> = line_str.chars().collect();
+        let mut cursor = chars.len();
+        let mut utf16 = 0usize;
+        for (i, &c) in chars.iter().enumerate() {
+            if utf16 >= ch {
+                cursor = i;
+                break;
+            }
+            utf16 += c.len_utf16();
+        }
+        let mut depth = 0i32;
+        let mut commas = 0u64;
+        let mut open_idx = None;
+        for i in (0..cursor).rev() {
+            match chars[i] {
+                ')' | ']' | '}' => depth += 1,
+                '(' if depth == 0 => {
+                    open_idx = Some(i);
+                    break;
+                }
+                '(' | '[' | '{' => depth -= 1,
+                ',' if depth == 0 => commas += 1,
+                _ => {}
+            }
+        }
+        let open = open_idx?;
+        if open == 0 {
+            return None;
+        }
+        let mut start = open;
+        while start > 0 && (chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_') {
+            start -= 1;
+        }
+        let fn_name: String = chars[start..open].iter().collect();
+        if fn_name.is_empty() {
+            return None;
+        }
+        for item in &doc.program.items {
+            if let Item::Fn(f) = item
+                && f.name == fn_name
+            {
+                let params: Vec<Value> = f
+                    .params
+                    .iter()
+                    .map(|p| json!({ "label": format!("{}: {}", p.name, format_type_expr(&p.ty)) }))
+                    .collect();
+                let sig_params: Vec<String> = f
+                    .params
+                    .iter()
+                    .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
+                    .collect();
+                let ret = f
+                    .return_type
+                    .as_ref()
+                    .map(|r| format!(" -> {}", format_type_expr(r)))
+                    .unwrap_or_default();
+                let label = format!("fn {}({}){} {}", f.name, sig_params.join(", "), ret, f.effects);
+                return Some(json!({
+                    "signatures": [{ "label": label, "parameters": params }],
+                    "activeSignature": 0,
+                    "activeParameter": commas
+                }));
+            }
+        }
+        for &(bname, bsig, bdesc) in BUILTIN_DOCS {
+            if bname == fn_name {
+                return Some(json!({
+                    "signatures": [{ "label": bsig, "documentation": bdesc }],
+                    "activeSignature": 0,
+                    "activeParameter": commas
+                }));
+            }
+        }
+        None
+    }
+
+    fn compute_code_lenses(&self, msg: &Value) -> Value {
+        let Some(uri) = msg.pointer("/params/textDocument/uri").and_then(Value::as_str) else {
+            return json!([]);
+        };
+        let Some(doc) = self.docs.get(uri) else {
+            return json!([]);
+        };
+        let mut lenses = Vec::new();
+        for item in &doc.program.items {
+            match item {
+                Item::Test(t) => {
+                    lenses.push(json!({
+                        "range": span_to_lsp_range(t.span, &doc.text),
+                        "command": {
+                            "title": format!("▶ Run test \"{}\"", t.name),
+                            "command": "ia.runTest",
+                            "arguments": [uri, t.name]
+                        }
+                    }));
+                }
+                Item::Fn(f) if !f.contracts.is_empty() => {
+                    lenses.push(json!({
+                        "range": span_to_lsp_range(f.sig_span, &doc.text),
+                        "command": {
+                            "title": format!("✓ Verify {} contract(s)", f.contracts.len()),
+                            "command": "ia.verifyContracts",
+                            "arguments": [uri, f.name]
+                        }
+                    }));
+                }
+                _ => {}
+            }
+        }
+        json!(lenses)
     }
 }
 
@@ -833,6 +1191,37 @@ const BUILTIN_DOCS: &[(&str, &str, &str)] = &[
     ("buf_ptr", "fn buf_ptr(b: Buffer) -> u64 [unsafe]", "Extract raw base address of a `Buffer` (requires `[unsafe]`)."),
     ("ptr_offset", "fn ptr_offset(addr: u64, off: i64) -> u64 [unsafe]", "Raw pointer byte offset arithmetic (requires `[unsafe]`)."),
     ("ptr_read_u8", "fn ptr_read_u8(addr: u64) -> u64 [unsafe]", "Unchecked raw byte read (requires `[unsafe]`)."),
+    ("math_abs", "fn math_abs(x: f64) -> f64 [pure]", "Floating-point absolute value."),
+    ("math_sqrt", "fn math_sqrt(x: f64) -> f64 [pure]", "Square root of a float."),
+    ("math_floor", "fn math_floor(x: f64) -> f64 [pure]", "Floor of a float."),
+    ("math_ceil", "fn math_ceil(x: f64) -> f64 [pure]", "Ceiling of a float."),
+    ("math_round", "fn math_round(x: f64) -> f64 [pure]", "Round half away from zero."),
+    ("math_sin", "fn math_sin(x: f64) -> f64 [pure]", "Sine in radians."),
+    ("math_cos", "fn math_cos(x: f64) -> f64 [pure]", "Cosine in radians."),
+    ("math_tan", "fn math_tan(x: f64) -> f64 [pure]", "Tangent in radians."),
+    ("math_pow", "fn math_pow(base: f64, exp: f64) -> f64 [pure]", "Raise `base` to `exp`."),
+    ("math_log", "fn math_log(x: f64) -> f64 [pure]", "Natural logarithm ln(x)."),
+    ("math_exp", "fn math_exp(x: f64) -> f64 [pure]", "Exponential e^x."),
+    ("base64_encode", "fn base64_encode(s: str) -> str [pure]", "Encode UTF-8 string/bytes as RFC 4648 Base64."),
+    ("base64_decode", "fn base64_decode(s: str) -> Result<str, str> [pure]", "Decode RFC 4648 Base64."),
+    ("hex_encode", "fn hex_encode(s: str) -> str [pure]", "Encode bytes to lowercase hexadecimal."),
+    ("hex_decode", "fn hex_decode(s: str) -> Result<str, str> [pure]", "Decode hexadecimal string."),
+    ("gzip_compress", "fn gzip_compress(s: str) -> Result<Buffer, str> [pure]", "Compress string with gzip."),
+    ("gzip_decompress", "fn gzip_decompress(b: Buffer) -> Result<str, str> [pure]", "Decompress gzip Buffer to UTF-8 string."),
+    ("set_new", "fn set_new() -> Set<T> [pure]", "Create an empty insertion-ordered `Set<T>`."),
+    ("set_insert", "fn set_insert(s: Set<T>, v: T) -> bool [pure]", "Insert element into `Set<T>`; returns `true` if newly added."),
+    ("set_remove", "fn set_remove(s: Set<T>, v: T) -> bool [pure]", "Remove element from `Set<T>`."),
+    ("set_contains", "fn set_contains(s: Set<T>, v: T) -> bool [pure]", "Check membership in `Set<T>`."),
+    ("set_len", "fn set_len(s: Set<T>) -> i64 [pure]", "Number of unique elements in `Set<T>`."),
+    ("set_to_list", "fn set_to_list(s: Set<T>) -> List<T> [pure]", "Convert `Set<T>` to `List<T>`."),
+    ("set_union", "fn set_union(a: Set<T>, b: Set<T>) -> Set<T> [pure]", "Return union of two `Set<T>` values."),
+    ("set_intersect", "fn set_intersect(a: Set<T>, b: Set<T>) -> Set<T> [pure]", "Return intersection of two `Set<T>` values."),
+    ("stdin_read_line", "fn stdin_read_line() -> Result<str, str> [io]", "Read a line from standard input."),
+    ("cmd_run", "fn cmd_run(prog: str, args: List<str>) -> Result<(i64, str, str), str> [io]", "Run an external process and capture `(exit_code, stdout, stderr)`."),
+    ("fs_mkdir", "fn fs_mkdir(path: str) -> Result<unit, str> [fs]", "Create directory and parent directories."),
+    ("fs_walk_dir", "fn fs_walk_dir(path: str) -> Result<List<str>, str> [fs]", "Recursively walk directory returning sorted paths."),
+    ("fs_is_dir", "fn fs_is_dir(path: str) -> bool [fs]", "Check whether `path` is an existing directory."),
+    ("http_try_accept", "fn http_try_accept(srv: i64) -> Option<i64> [net]", "Non-blocking accept on an HTTP listener."),
     ("ptr_write_u8", "fn ptr_write_u8(addr: u64, v: u64) [unsafe]", "Unchecked raw byte write (requires `[unsafe]`)."),
     ("ptr_read_i64", "fn ptr_read_i64(addr: u64) -> i64 [unsafe]", "Unchecked raw 64-bit read (requires `[unsafe]`)."),
     ("ptr_write_i64", "fn ptr_write_i64(addr: u64, v: i64) [unsafe]", "Unchecked raw 64-bit write (requires `[unsafe]`)."),
@@ -1174,5 +1563,62 @@ mod tests {
             .unwrap();
         // "fn f() [pure] { // —" is 20 UTF-16 units (22 UTF-8 bytes)
         assert_eq!(edit_end_col, 20);
+    }
+
+    #[test]
+    fn lsp_pro_references_rename_inlay_signature_and_codelens() {
+        let mut srv = LspServer::new();
+        let uri = "file:///pro.ia";
+        let src = "fn add_one(x: i64, y: i64 = 1) -> i64 [pure]\n    requires(x >= 0)\n{\n    x + y\n}\n\npub fn main() [io] {\n    let total = add_one(41)\n    println(total)\n}\n\ntest \"demo\" {\n    assert add_one(1) == 2\n}\n";
+        let _ = srv.handle_message(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": { "textDocument": { "uri": uri, "languageId": "ia", "version": 1, "text": src } }
+        }));
+
+        // References for `add_one`
+        let (refs, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 20, "method": "textDocument/references",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 0, "character": 4 } }
+        }));
+        assert_eq!(refs[0]["result"].as_array().unwrap().len(), 3);
+
+        // PrepareRename + Rename `total` -> `sum_val`
+        let (prep, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 21, "method": "textDocument/prepareRename",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 7, "character": 9 } }
+        }));
+        assert_eq!(prep[0]["result"]["placeholder"], "total");
+        let (ren, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 22, "method": "textDocument/rename",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 7, "character": 9 }, "newName": "sum_val" }
+        }));
+        assert_eq!(ren[0]["result"]["changes"][uri].as_array().unwrap().len(), 2);
+
+        // InlayHint for `let total` -> `: i64`
+        let (hints, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 23, "method": "textDocument/inlayHint",
+            "params": { "textDocument": { "uri": uri } }
+        }));
+        assert_eq!(hints[0]["result"][0]["label"], ": i64");
+
+        // CodeLens for contracted fn + test block
+        let (lenses, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 24, "method": "textDocument/codeLens",
+            "params": { "textDocument": { "uri": uri } }
+        }));
+        assert_eq!(lenses[0]["result"].as_array().unwrap().len(), 2);
+
+        // SignatureHelp inside `add_one(41, `
+        let src_sig = "fn add_one(x: i64, y: i64 = 1) -> i64 [pure] { x + y }\npub fn main() [io] {\n    let z = add_one(41, )\n}\n";
+        let _ = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "method": "textDocument/didChange",
+            "params": { "textDocument": { "uri": uri, "version": 2 }, "contentChanges": [{ "text": src_sig }] }
+        }));
+        let (sig, _) = srv.handle_message(&json!({
+            "jsonrpc": "2.0", "id": 25, "method": "textDocument/signatureHelp",
+            "params": { "textDocument": { "uri": uri }, "position": { "line": 2, "character": 24 } }
+        }));
+        assert_eq!(sig[0]["result"]["activeParameter"], 1);
     }
 }

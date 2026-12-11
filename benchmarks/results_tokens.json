@@ -118,6 +118,15 @@
       "char_reduction_pct": 85.2
     },
     {
+      "file": "examples/cli_sysadmin_tool.ia",
+      "full_tokens": 492,
+      "surface_tokens": 18,
+      "token_reduction_pct": 96.3,
+      "full_chars": 1777,
+      "surface_chars": 56,
+      "char_reduction_pct": 96.8
+    },
+    {
       "file": "examples/collections_and_memory.ia",
       "full_tokens": 1132,
       "surface_tokens": 124,
@@ -242,6 +251,15 @@
       "full_chars": 1640,
       "surface_chars": 435,
       "char_reduction_pct": 73.5
+    },
+    {
+      "file": "examples/v5_production_showcase.ia",
+      "full_tokens": 1088,
+      "surface_tokens": 31,
+      "token_reduction_pct": 97.2,
+      "full_chars": 3169,
+      "surface_chars": 95,
+      "char_reduction_pct": 97.0
     }
   ]
 }

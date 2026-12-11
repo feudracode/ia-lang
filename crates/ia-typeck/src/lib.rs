@@ -20,6 +20,7 @@ pub enum Ty {
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     List(Box<Ty>),
+    Set(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
     Rc(Box<Ty>),
     Channel(Box<Ty>),
@@ -67,6 +68,7 @@ impl Ty {
             Ty::Option(t) => format!("Option_{}", t.mangle_segment()),
             Ty::Result(ok, err) => format!("Result_{}_{}", ok.mangle_segment(), err.mangle_segment()),
             Ty::List(t) => format!("List_{}", t.mangle_segment()),
+            Ty::Set(t) => format!("Set_{}", t.mangle_segment()),
             Ty::Map(k, v) => format!("Map_{}_{}", k.mangle_segment(), v.mangle_segment()),
             Ty::Rc(t) => format!("Rc_{}", t.mangle_segment()),
             Ty::Channel(t) => format!("Channel_{}", t.mangle_segment()),
@@ -106,6 +108,7 @@ impl fmt::Display for Ty {
             Ty::Option(t) => write!(f, "Option<{t}>"),
             Ty::Result(ok, err) => write!(f, "Result<{ok}, {err}>"),
             Ty::List(t) => write!(f, "List<{t}>"),
+            Ty::Set(t) => write!(f, "Set<{t}>"),
             Ty::Map(k, v) => write!(f, "Map<{k}, {v}>"),
             Ty::Rc(t) => write!(f, "Rc<{t}>"),
             Ty::Channel(t) => write!(f, "Channel<{t}>"),
@@ -222,6 +225,13 @@ pub struct ExternFnSig {
     pub effects: EffectSet,
 }
 
+/// Resolved call-argument source after applying named arguments and parameter defaults.
+#[derive(Debug, Clone)]
+pub enum ResolvedCallArg {
+    CallerArg(usize),
+    DefaultExpr(Box<Expr>),
+}
+
 /// Output of type + effect + contract checking.
 pub type SpanKey = (usize, usize);
 pub type ClosureCaptures = Vec<(String, Ty)>;
@@ -260,6 +270,11 @@ pub struct CheckedProgram {
     /// Captured outer variables `(name, Ty)` keyed by closure `(span.start, span.end)`.
     pub closure_captures: HashMap<SpanKey, ClosureCaptures>,
     pub fn_closure_captures: FnClosureCapturesMap,
+    /// Parameter default expressions per function name.
+    pub fn_defaults: HashMap<String, Vec<Option<Expr>>>,
+    /// Resolved call-argument ordering/defaults keyed by call span (only when named or defaulted).
+    pub resolved_call_args: HashMap<SpanKey, Vec<ResolvedCallArg>>,
+    pub fn_resolved_call_args: HashMap<String, HashMap<SpanKey, Vec<ResolvedCallArg>>>,
     pub diagnostics: Vec<Diagnostic>,
 }
 
@@ -291,6 +306,9 @@ pub fn check(program: &Program, source: &str, file: &str) -> CheckedProgram {
         fn_nominal_resolutions: checker.fn_nominal_resolutions,
         closure_captures: checker.closure_captures,
         fn_closure_captures: checker.fn_closure_captures,
+        fn_defaults: checker.fn_defaults,
+        resolved_call_args: checker.resolved_call_args,
+        fn_resolved_call_args: checker.fn_resolved_call_args,
         diagnostics: checker.diagnostics,
     }
 }
@@ -344,6 +362,9 @@ struct Checker<'a> {
     fn_nominal_resolutions: HashMap<String, HashMap<(usize, usize), String>>,
     closure_captures: HashMap<SpanKey, ClosureCaptures>,
     fn_closure_captures: FnClosureCapturesMap,
+    fn_defaults: HashMap<String, Vec<Option<Expr>>>,
+    resolved_call_args: HashMap<SpanKey, Vec<ResolvedCallArg>>,
+    fn_resolved_call_args: HashMap<String, HashMap<SpanKey, Vec<ResolvedCallArg>>>,
     diagnostics: Vec<Diagnostic>,
     scopes: Vec<HashMap<String, VarInfo>>,
     capture_stack: Vec<CaptureFrame>,
@@ -360,6 +381,70 @@ struct Checker<'a> {
     in_contract: bool,
     in_async_fn: bool,
     loop_depth: usize,
+}
+
+fn validate_format_spec(spec: &str, ty: &Ty) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = spec.chars().collect();
+    let mut i = 0;
+    // Optional [fill]<align>
+    if i + 1 < chars.len() && matches!(chars[i + 1], '<' | '>' | '^') {
+        i += 2;
+    } else if i < chars.len() && matches!(chars[i], '<' | '>' | '^') {
+        i += 1;
+    }
+    // Optional zero-padding flag
+    let mut zero_pad = false;
+    if i < chars.len() && chars[i] == '0' {
+        zero_pad = true;
+        i += 1;
+    }
+    // Optional width digits
+    while i < chars.len() && chars[i].is_ascii_digit() {
+        i += 1;
+    }
+    // Optional precision `.N`
+    let mut has_prec = false;
+    if i < chars.len() && chars[i] == '.' {
+        i += 1;
+        let start = i;
+        while i < chars.len() && chars[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start {
+            return false;
+        }
+        has_prec = true;
+    }
+    // Optional type char
+    let mut type_char: Option<char> = None;
+    if i < chars.len() && matches!(chars[i], 'f' | 'x' | 'X' | 'b' | 'd' | 's') {
+        type_char = Some(chars[i]);
+        i += 1;
+    }
+    if i != chars.len() {
+        return false;
+    }
+    if *ty == Ty::Unknown || matches!(ty, Ty::TypeParam(_)) {
+        return true;
+    }
+    match type_char {
+        Some('f') => matches!(ty, Ty::F64),
+        Some('x' | 'X' | 'b' | 'd') => ty.is_int(),
+        Some('s') => !has_prec && !zero_pad && matches!(ty, Ty::I64 | Ty::U64 | Ty::F64 | Ty::Bool | Ty::Str),
+        None => {
+            if has_prec {
+                matches!(ty, Ty::F64)
+            } else if zero_pad {
+                ty.is_int() || matches!(ty, Ty::F64)
+            } else {
+                matches!(ty, Ty::I64 | Ty::U64 | Ty::F64 | Ty::Bool | Ty::Str)
+            }
+        }
+        _ => false,
+    }
 }
 
 impl<'a> Checker<'a> {
@@ -400,6 +485,9 @@ impl<'a> Checker<'a> {
             fn_nominal_resolutions: HashMap::new(),
             closure_captures: HashMap::new(),
             fn_closure_captures: HashMap::new(),
+            fn_defaults: HashMap::new(),
+            resolved_call_args: HashMap::new(),
+            fn_resolved_call_args: HashMap::new(),
             diagnostics: Vec::new(),
             scopes: Vec::new(),
             capture_stack: Vec::new(),
@@ -1099,6 +1187,46 @@ impl<'a> Checker<'a> {
             ),
             ("url_encode", vec![("s", Ty::Str)], Ty::Str),
             ("url_decode", vec![("s", Ty::Str)], Ty::Str),
+            // Pure math stdlib ([pure])
+            ("math_sqrt", vec![("x", Ty::F64)], Ty::F64),
+            ("math_sin", vec![("x", Ty::F64)], Ty::F64),
+            ("math_cos", vec![("x", Ty::F64)], Ty::F64),
+            ("math_tan", vec![("x", Ty::F64)], Ty::F64),
+            ("math_abs", vec![("x", Ty::F64)], Ty::F64),
+            ("math_floor", vec![("x", Ty::F64)], Ty::F64),
+            ("math_ceil", vec![("x", Ty::F64)], Ty::F64),
+            ("math_round", vec![("x", Ty::F64)], Ty::F64),
+            ("math_pow", vec![("base", Ty::F64), ("exp", Ty::F64)], Ty::F64),
+            ("math_log", vec![("x", Ty::F64)], Ty::F64),
+            ("math_exp", vec![("x", Ty::F64)], Ty::F64),
+            ("math_min", vec![("a", Ty::F64), ("b", Ty::F64)], Ty::F64),
+            ("math_max", vec![("a", Ty::F64), ("b", Ty::F64)], Ty::F64),
+            ("math_clamp", vec![("x", Ty::F64), ("lo", Ty::F64), ("hi", Ty::F64)], Ty::F64),
+            ("math_pi", vec![], Ty::F64),
+            ("math_e", vec![], Ty::F64),
+            // Base64, Hex & Gzip stdlib ([pure])
+            ("base64_encode", vec![("s", Ty::Str)], Ty::Str),
+            (
+                "base64_decode",
+                vec![("s", Ty::Str)],
+                Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
+            ),
+            ("hex_encode", vec![("s", Ty::Str)], Ty::Str),
+            (
+                "hex_decode",
+                vec![("s", Ty::Str)],
+                Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
+            ),
+            (
+                "gzip_compress",
+                vec![("s", Ty::Str)],
+                Ty::Result(Box::new(Ty::Buffer), Box::new(Ty::Str)),
+            ),
+            (
+                "gzip_decompress",
+                vec![("b", Ty::Buffer)],
+                Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
+            ),
             // Async helper ([pure])
             (
                 "yield_now",
@@ -1125,6 +1253,24 @@ impl<'a> Checker<'a> {
             ("list_find", 2),
             ("list_any", 2),
             ("list_all", 2),
+            ("list_sort", 1),
+            ("list_sort_by", 2),
+            ("list_reverse", 1),
+            ("list_dedup", 1),
+            ("list_take", 2),
+            ("list_skip", 2),
+            ("list_zip", 2),
+            ("list_enumerate", 1),
+            ("list_sum", 1),
+            ("list_join", 2),
+            ("set_new", 0),
+            ("set_insert", 2),
+            ("set_remove", 2),
+            ("set_contains", 2),
+            ("set_len", 1),
+            ("set_to_list", 1),
+            ("set_union", 2),
+            ("set_intersect", 2),
             ("chan_new", 0),
             ("chan_send", 2),
             ("chan_recv", 1),
@@ -1174,6 +1320,17 @@ impl<'a> Checker<'a> {
                 vec![("path", Ty::Str)],
                 Ty::Result(Box::new(Ty::List(Box::new(Ty::Str))), Box::new(Ty::Str)),
             ),
+            (
+                "fs_mkdir",
+                vec![("path", Ty::Str)],
+                Ty::Result(Box::new(Ty::Unit), Box::new(Ty::Str)),
+            ),
+            (
+                "fs_walk_dir",
+                vec![("path", Ty::Str)],
+                Ty::Result(Box::new(Ty::List(Box::new(Ty::Str))), Box::new(Ty::Str)),
+            ),
+            ("fs_is_dir", vec![("path", Ty::Str)], Ty::Bool),
             // SQLite structured storage ([fs])
             (
                 "db_open",
@@ -1269,6 +1426,11 @@ impl<'a> Checker<'a> {
                 vec![("srv", Ty::I64)],
                 Ty::Result(Box::new(Ty::I64), Box::new(Ty::Str)),
             ),
+            (
+                "http_try_accept",
+                vec![("srv", Ty::I64)],
+                Ty::Option(Box::new(Ty::I64)),
+            ),
             ("http_req_method", vec![("req", Ty::I64)], Ty::Str),
             ("http_req_path", vec![("req", Ty::I64)], Ty::Str),
             ("http_req_body", vec![("req", Ty::I64)], Ty::Str),
@@ -1355,6 +1517,19 @@ impl<'a> Checker<'a> {
             ("time_now_ms", vec![], Ty::I64),
             ("time_local_offset_min", vec![], Ty::I64),
             ("sleep_ms", vec![("ms", Ty::I64)], Ty::Unit),
+            (
+                "stdin_read_line",
+                vec![],
+                Ty::Result(Box::new(Ty::Str), Box::new(Ty::Str)),
+            ),
+            (
+                "cmd_run",
+                vec![("prog", Ty::Str), ("args", Ty::List(Box::new(Ty::Str)))],
+                Ty::Result(
+                    Box::new(Ty::Tuple(vec![Ty::I64, Ty::Str, Ty::Str])),
+                    Box::new(Ty::Str),
+                ),
+            ),
             (
                 "storage_set",
                 vec![("key", Ty::Str), ("val", Ty::Str)],
@@ -1578,6 +1753,82 @@ impl<'a> Checker<'a> {
                 .entry(self.current_fn_name.clone())
                 .or_default()
                 .insert(key, caps);
+        }
+    }
+
+    fn record_resolved_call_args(&mut self, span: Span, resolved: Vec<ResolvedCallArg>) {
+        let key = (span.start, span.end);
+        self.resolved_call_args.insert(key, resolved.clone());
+        if !self.current_fn_name.is_empty() {
+            self.fn_resolved_call_args
+                .entry(self.current_fn_name.clone())
+                .or_default()
+                .insert(key, resolved);
+        }
+    }
+
+    fn register_param_defaults(&mut self, fn_name: &str, params: &[Param]) {
+        let mut seen_default = false;
+        let mut defaults = Vec::with_capacity(params.len());
+        for p in params {
+            if p.default.is_some() {
+                seen_default = true;
+            } else if seen_default && p.name != "self" {
+                self.diagnostics.push(
+                    Diagnostic::error(
+                        "E0106",
+                        DiagnosticCategory::Syntax,
+                        &self.file,
+                        p.span,
+                        format!(
+                            "required parameter `{}` cannot follow a parameter with a default value in `{fn_name}`",
+                            p.name
+                        ),
+                    )
+                    .with_spec_ref("SKILL.md#functions"),
+                );
+            }
+            defaults.push(p.default.clone());
+        }
+        if defaults.iter().any(Option::is_some) {
+            self.fn_defaults.insert(fn_name.to_string(), defaults);
+        }
+    }
+
+    fn is_send_ty(&self, ty: &Ty, visited: &mut HashSet<String>) -> bool {
+        match ty {
+            Ty::Rc(_) | Ty::Arena | Ty::Buffer => false,
+            Ty::Struct(name) => {
+                if !visited.insert(format!("S:{name}")) {
+                    return true;
+                }
+                self.structs
+                    .get(name)
+                    .is_none_or(|d| d.fields.iter().all(|(_, ft)| self.is_send_ty(ft, visited)))
+            }
+            Ty::Enum(name) => {
+                if !visited.insert(format!("E:{name}")) {
+                    return true;
+                }
+                self.enums.get(name).is_none_or(|d| {
+                    d.variants
+                        .iter()
+                        .all(|(_, fts)| fts.iter().all(|ft| self.is_send_ty(ft, visited)))
+                })
+            }
+            Ty::Option(t)
+            | Ty::List(t)
+            | Ty::Set(t)
+            | Ty::Slice(t)
+            | Ty::Array(t, _)
+            | Ty::Channel(t)
+            | Ty::Task(t)
+            | Ty::Future(t) => self.is_send_ty(t, visited),
+            Ty::Map(k, v) | Ty::Result(k, v) => {
+                self.is_send_ty(k, visited) && self.is_send_ty(v, visited)
+            }
+            Ty::Tuple(ts) => ts.iter().all(|t| self.is_send_ty(t, visited)),
+            _ => true,
         }
     }
 
@@ -1827,6 +2078,7 @@ impl<'a> Checker<'a> {
                                 effects: f.effects.clone(),
                             },
                         );
+                        self.register_param_defaults(&f.name, &f.params);
                     } else {
                         self.generic_fns.insert(f.name.clone(), (**f).clone());
                     }
@@ -1926,7 +2178,7 @@ impl<'a> Checker<'a> {
     fn is_hot_reload_serializable(&self, ty: &Ty, visited: &mut HashSet<String>) -> bool {
         match ty {
             Ty::I64 | Ty::U64 | Ty::F64 | Ty::Bool | Ty::Str | Ty::Html | Ty::Unit => true,
-            Ty::Option(t) | Ty::List(t) | Ty::Array(t, _) => {
+            Ty::Option(t) | Ty::List(t) | Ty::Set(t) | Ty::Array(t, _) => {
                 self.is_hot_reload_serializable(t, visited)
             }
             Ty::Tuple(ts) => ts.iter().all(|t| self.is_hot_reload_serializable(t, visited)),
@@ -2160,6 +2412,7 @@ impl<'a> Checker<'a> {
                             "Option".into(),
                             "Result".into(),
                             "List".into(),
+                            "Set".into(),
                             "Map".into(),
                             "Rc".into(),
                             "Channel".into(),
@@ -2231,6 +2484,20 @@ impl<'a> Checker<'a> {
                         Ty::List(Box::new(Ty::Unknown))
                     } else {
                         Ty::List(Box::new(self.resolve_type(&args[0])))
+                    }
+                }
+                "Set" => {
+                    if args.len() != 1 {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0203",
+                            DiagnosticCategory::TypeError,
+                            &self.file,
+                            te.span,
+                            format!("`Set` expects 1 type argument, found {}", args.len()),
+                        ));
+                        Ty::Set(Box::new(Ty::Unknown))
+                    } else {
+                        Ty::Set(Box::new(self.resolve_type(&args[0])))
                     }
                 }
                 "Map" => {
@@ -2556,12 +2823,13 @@ impl<'a> Checker<'a> {
             self.functions.insert(
                 full_name.clone(),
                 FnSig {
-                    name: full_name,
+                    name: full_name.clone(),
                     params,
                     ret,
                     effects: m.effects.clone(),
                 },
             );
+            self.register_param_defaults(&full_name, &m.params);
         }
 
         if let Some(tr_name) = &imp.trait_name {
@@ -2592,6 +2860,7 @@ impl<'a> Checker<'a> {
                                         .map(|p| Param {
                                             name: p.name.clone(),
                                             ty: subst_type_expr(&p.ty, &subst_map),
+                                            default: p.default.as_ref().map(|d| subst_expr(d, &subst_map)),
                                             span: p.span,
                                         })
                                         .collect(),
@@ -2747,6 +3016,7 @@ impl<'a> Checker<'a> {
                 effects: f.effects.clone(),
             },
         );
+        self.register_param_defaults(&f.name, &f.params);
         self.check_fn(f);
         self.current_type_params = saved_tp;
         self.current_type_param_bounds = saved_bounds;
@@ -2836,6 +3106,7 @@ impl<'a> Checker<'a> {
             effects: concrete.effects.clone(),
         };
         self.functions.insert(mangled.clone(), sig.clone());
+        self.register_param_defaults(&mangled, &concrete.params);
         if self.instantiated_fns.insert(mangled) {
             self.pending_instantiations.push(concrete);
         }
@@ -2860,6 +3131,21 @@ impl<'a> Checker<'a> {
         self.current_fn_sig_line = f.sig_span.line;
 
         self.push_scope();
+        for (p, (_, pty)) in f.params.iter().zip(sig.params.iter()) {
+            if let Some(ref def_expr) = p.default {
+                let saved_eff = std::mem::replace(&mut self.current_effects, EffectSet::pure());
+                let saved_fn = std::mem::take(&mut self.current_fn_name);
+                let def_ty = self.check_expr(def_expr, Some(pty));
+                self.expect_type(
+                    pty,
+                    &def_ty,
+                    def_expr.span,
+                    &format!("default value for parameter `{}` type mismatch", p.name),
+                );
+                self.current_fn_name = saved_fn;
+                self.current_effects = saved_eff;
+            }
+        }
         for (p, (_, pty)) in f.params.iter().zip(sig.params.iter()) {
             self.define_var(
                 p.name.clone(),
@@ -3194,31 +3480,74 @@ impl<'a> Checker<'a> {
             ExprKind::StrLit(_) => Ty::Str,
             ExprKind::FormatStr(parts) => {
                 for p in parts {
-                    if let FormatPart::Expr(e) = p {
-                        let pt = self.check_expr(e, None);
-                        if !matches!(
-                            pt,
-                            Ty::I64
-                                | Ty::U64
-                                | Ty::F64
-                                | Ty::Bool
-                                | Ty::Str
-                                | Ty::Html
-                                | Ty::TypeParam(_)
-                                | Ty::Unknown
-                        ) {
-                            self.diagnostics.push(
-                                Diagnostic::error(
-                                    "E0204",
-                                    DiagnosticCategory::TypeError,
-                                    &self.file,
-                                    e.span,
-                                    format!(
-                                        "cannot interpolate value of type `{pt}` in `f\"...\"`"
-                                    ),
-                                )
-                                .with_spec_ref("SKILL.md#syntax"),
-                            );
+                    match p {
+                        FormatPart::Literal(_) => {}
+                        FormatPart::Expr(e) => {
+                            let pt = self.check_expr(e, None);
+                            if !matches!(
+                                pt,
+                                Ty::I64
+                                    | Ty::U64
+                                    | Ty::F64
+                                    | Ty::Bool
+                                    | Ty::Str
+                                    | Ty::Html
+                                    | Ty::TypeParam(_)
+                                    | Ty::Unknown
+                            ) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "E0204",
+                                        DiagnosticCategory::TypeError,
+                                        &self.file,
+                                        e.span,
+                                        format!(
+                                            "cannot interpolate value of type `{pt}` in `f\"...\"`"
+                                        ),
+                                    )
+                                    .with_spec_ref("SKILL.md#syntax"),
+                                );
+                            }
+                        }
+                        FormatPart::FormattedExpr(e, spec) => {
+                            let pt = self.check_expr(e, None);
+                            if !matches!(
+                                pt,
+                                Ty::I64
+                                    | Ty::U64
+                                    | Ty::F64
+                                    | Ty::Bool
+                                    | Ty::Str
+                                    | Ty::Html
+                                    | Ty::TypeParam(_)
+                                    | Ty::Unknown
+                            ) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "E0204",
+                                        DiagnosticCategory::TypeError,
+                                        &self.file,
+                                        e.span,
+                                        format!(
+                                            "cannot interpolate value of type `{pt}` in `f\"...\"`"
+                                        ),
+                                    )
+                                    .with_spec_ref("SKILL.md#syntax"),
+                                );
+                            } else if !validate_format_spec(spec, &pt) {
+                                self.diagnostics.push(
+                                    Diagnostic::error(
+                                        "E0204",
+                                        DiagnosticCategory::TypeError,
+                                        &self.file,
+                                        e.span,
+                                        format!(
+                                            "invalid format specifier `:{spec}` for type `{pt}` (supported: `:.Nf`, `:x`, `:X`, `:0N`, `:<N`, `:>N`, `:^N`)"
+                                        ),
+                                    )
+                                    .with_spec_ref("SKILL.md#syntax"),
+                                );
+                            }
                         }
                     }
                 }
@@ -3415,7 +3744,8 @@ impl<'a> Checker<'a> {
                 callee,
                 type_args,
                 args,
-            } => self.check_call(callee, type_args, args, expected, expr.span),
+                arg_names,
+            } => self.check_call(callee, type_args, args, arg_names, expected, expr.span),
             ExprKind::Field { target, field } => {
                 let target_ty = self.check_expr(target, None);
                 match target_ty {
@@ -3606,7 +3936,7 @@ impl<'a> Checker<'a> {
                     let assoc_name = format!("{target_name}__{variant}");
                     if let Some(sig) = self.functions.get(&assoc_name).cloned() {
                         self.record_call_resolution(expr.span, assoc_name.clone());
-                        return self.check_sig_call(&assoc_name, &sig, args, expr.span);
+                        return self.check_sig_call(&assoc_name, &sig, args, &[], expr.span);
                     }
                 }
 
@@ -3856,6 +4186,7 @@ impl<'a> Checker<'a> {
                 if idx_ty == Ty::Range {
                     match target_ty {
                         Ty::List(elem) | Ty::Array(elem, _) | Ty::Slice(elem) => Ty::Slice(elem),
+                        Ty::Str => Ty::Str,
                         Ty::Unknown => Ty::Unknown,
                         other => {
                             self.diagnostics.push(Diagnostic::error(
@@ -4121,30 +4452,159 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_sig_call(&mut self, fn_name: &str, sig: &FnSig, args: &[Expr], span: Span) -> Ty {
-        self.check_effect_subset(&sig.effects, span, fn_name);
-        if args.len() != sig.params.len() {
+    fn check_params_with_defaults(
+        &mut self,
+        label: &str,
+        sig_params: &[(String, Ty)],
+        defaults: &[Option<Expr>],
+        args: &[Expr],
+        arg_names: &[Option<String>],
+        span: Span,
+    ) {
+        let has_named = arg_names.iter().any(Option::is_some);
+        if !has_named && args.len() == sig_params.len() {
+            for (arg, (pname, pty)) in args.iter().zip(sig_params.iter()) {
+                let actual = self.check_expr(arg, Some(pty));
+                self.expect_type(
+                    pty,
+                    &actual,
+                    arg.span,
+                    &format!("argument `{pname}` of `{label}` type mismatch"),
+                );
+            }
+            return;
+        }
+
+        let mut assigned: Vec<Option<usize>> = vec![None; sig_params.len()];
+        let mut seen_named = false;
+        let mut next_pos = 0usize;
+        let mut error_reported = false;
+
+        for (i, arg) in args.iter().enumerate() {
+            if let Some(Some(aname)) = arg_names.get(i) {
+                seen_named = true;
+                if let Some(pos) = sig_params.iter().position(|(pn, _)| pn == aname) {
+                    if assigned[pos].is_some() {
+                        self.diagnostics.push(Diagnostic::error(
+                            "E0203",
+                            DiagnosticCategory::TypeError,
+                            &self.file,
+                            arg.span,
+                            format!("duplicate argument `{aname}` in call to `{label}`"),
+                        ));
+                        error_reported = true;
+                    } else {
+                        assigned[pos] = Some(i);
+                    }
+                } else {
+                    let alts = closest_matches(
+                        aname,
+                        sig_params.iter().map(|(n, _)| n.as_str()),
+                        3,
+                    );
+                    self.diagnostics.push(
+                        Diagnostic::error(
+                            "E0201",
+                            DiagnosticCategory::NameResolution,
+                            &self.file,
+                            arg.span,
+                            format!("`{label}` has no parameter named `{aname}`"),
+                        )
+                        .with_alternatives(alts),
+                    );
+                    self.check_expr(arg, None);
+                    error_reported = true;
+                }
+            } else {
+                if seen_named {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0100",
+                        DiagnosticCategory::Syntax,
+                        &self.file,
+                        arg.span,
+                        format!("positional argument cannot follow named argument in `{label}`"),
+                    ));
+                    error_reported = true;
+                }
+                while next_pos < sig_params.len() && assigned[next_pos].is_some() {
+                    next_pos += 1;
+                }
+                if next_pos < sig_params.len() {
+                    assigned[next_pos] = Some(i);
+                    next_pos += 1;
+                } else {
+                    self.check_expr(arg, None);
+                    error_reported = true;
+                }
+            }
+        }
+
+        let mut resolved = Vec::with_capacity(sig_params.len());
+        let mut missing_count = 0usize;
+        for (pidx, (pname, pty)) in sig_params.iter().enumerate() {
+            if let Some(cidx) = assigned[pidx] {
+                let arg = &args[cidx];
+                let actual = self.check_expr(arg, Some(pty));
+                self.expect_type(
+                    pty,
+                    &actual,
+                    arg.span,
+                    &format!("argument `{pname}` of `{label}` type mismatch"),
+                );
+                resolved.push(ResolvedCallArg::CallerArg(cidx));
+            } else if let Some(Some(def_expr)) = defaults.get(pidx) {
+                resolved.push(ResolvedCallArg::DefaultExpr(Box::new(def_expr.clone())));
+            } else {
+                missing_count += 1;
+            }
+        }
+
+        if args.len() > sig_params.len() || (missing_count > 0 && !error_reported) {
+            let min_required = sig_params
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !defaults.get(*i).is_some_and(Option::is_some))
+                .count();
+            let expected_msg = if min_required == sig_params.len() {
+                format!("{}", sig_params.len())
+            } else {
+                format!("{min_required}..={}", sig_params.len())
+            };
             self.diagnostics.push(Diagnostic::error(
                 "E0203",
                 DiagnosticCategory::TypeError,
                 &self.file,
                 span,
                 format!(
-                    "function `{fn_name}` expects {} argument(s), found {}",
-                    sig.params.len(),
+                    "function `{label}` expects {expected_msg} argument(s), found {}",
                     args.len()
                 ),
             ));
         }
-        for (arg, (pname, pty)) in args.iter().zip(sig.params.iter()) {
-            let actual = self.check_expr(arg, Some(pty));
-            self.expect_type(
-                pty,
-                &actual,
-                arg.span,
-                &format!("argument `{pname}` of `{fn_name}` type mismatch"),
-            );
+
+        if resolved.len() == sig_params.len() {
+            self.record_resolved_call_args(span, resolved);
         }
+    }
+
+    fn check_sig_call(
+        &mut self,
+        fn_name: &str,
+        sig: &FnSig,
+        args: &[Expr],
+        arg_names: &[Option<String>],
+        span: Span,
+    ) -> Ty {
+        self.check_effect_subset(&sig.effects, span, fn_name);
+        let defaults = self.fn_defaults.get(fn_name).cloned().unwrap_or_default();
+        self.check_params_with_defaults(
+            fn_name,
+            &sig.params,
+            &defaults,
+            args,
+            arg_names,
+            span,
+        );
         sig.ret.clone()
     }
 
@@ -4153,6 +4613,7 @@ impl<'a> Checker<'a> {
         callee: &Expr,
         type_args: &[TypeExpr],
         args: &[Expr],
+        arg_names: &[Option<String>],
         expected: Option<&Ty>,
         span: Span,
     ) -> Ty {
@@ -4251,28 +4712,25 @@ impl<'a> Checker<'a> {
                 if let Some(sig) = self.functions.get(&method_fn).cloned() {
                     self.record_call_resolution(span, method_fn.clone());
                     self.check_effect_subset(&sig.effects, span, &format!("{nom}.{field}"));
-                    let expected_arg_count = sig.params.len().saturating_sub(1);
-                    if args.len() != expected_arg_count {
-                        self.diagnostics.push(Diagnostic::error(
-                            "E0203",
-                            DiagnosticCategory::TypeError,
-                            &self.file,
-                            span,
-                            format!(
-                                "method `{nom}.{field}` expects {expected_arg_count} argument(s), found {}",
-                                args.len()
-                            ),
-                        ));
-                    }
-                    for (arg, (pname, pty)) in args.iter().zip(sig.params.iter().skip(1)) {
-                        let actual = self.check_expr(arg, Some(pty));
-                        self.expect_type(
-                            pty,
-                            &actual,
-                            arg.span,
-                            &format!("argument `{pname}` of `{nom}.{field}` type mismatch"),
-                        );
-                    }
+                    let all_defaults = self.fn_defaults.get(&method_fn).cloned().unwrap_or_default();
+                    let param_slice = if sig.params.is_empty() {
+                        &[][..]
+                    } else {
+                        &sig.params[1..]
+                    };
+                    let def_slice = if all_defaults.len() > 1 {
+                        &all_defaults[1..]
+                    } else {
+                        &[][..]
+                    };
+                    self.check_params_with_defaults(
+                        &format!("{nom}.{field}"),
+                        param_slice,
+                        def_slice,
+                        args,
+                        arg_names,
+                        span,
+                    );
                     return sig.ret;
                 }
             }
@@ -4343,19 +4801,28 @@ impl<'a> Checker<'a> {
                 {
                     unify_type_expr(ret_te, exp_ret, &mut inferred);
                 }
-                for (param, arg) in decl.params.iter().zip(args.iter()) {
-                    let partial_subst: HashMap<String, TypeExpr> = inferred
-                        .iter()
-                        .map(|(k, v)| (k.clone(), ty_to_type_expr(v, span)))
-                        .collect();
-                    let exp_param = if !partial_subst.is_empty() {
-                        let sub = subst_type_expr(&param.ty, &partial_subst);
-                        Some(self.resolve_type(&sub))
+                for (i, arg) in args.iter().enumerate() {
+                    let param = if let Some(Some(name)) = arg_names.get(i) {
+                        decl.params.iter().find(|p| &p.name == name)
                     } else {
-                        None
+                        decl.params.get(i)
                     };
-                    let arg_ty = self.check_expr(arg, exp_param.as_ref());
-                    unify_type_expr(&param.ty, &arg_ty, &mut inferred);
+                    if let Some(param) = param {
+                        let partial_subst: HashMap<String, TypeExpr> = inferred
+                            .iter()
+                            .map(|(k, v)| (k.clone(), ty_to_type_expr(v, span)))
+                            .collect();
+                        let exp_param = if !partial_subst.is_empty() {
+                            let sub = subst_type_expr(&param.ty, &partial_subst);
+                            Some(self.resolve_type(&sub))
+                        } else {
+                            None
+                        };
+                        let arg_ty = self.check_expr(arg, exp_param.as_ref());
+                        unify_type_expr(&param.ty, &arg_ty, &mut inferred);
+                    } else {
+                        self.check_expr(arg, None);
+                    }
                 }
                 decl.type_params
                     .iter()
@@ -4364,7 +4831,7 @@ impl<'a> Checker<'a> {
             };
             if let Some(sig) = self.instantiate_generic_fn(fn_name, &resolved_targs, span) {
                 self.record_call_resolution(span, sig.name.clone());
-                return self.check_sig_call(&sig.name, &sig, args, span);
+                return self.check_sig_call(&sig.name, &sig, args, arg_names, span);
             }
             return Ty::Unknown;
         }
@@ -4436,7 +4903,7 @@ impl<'a> Checker<'a> {
             return poly_ret;
         }
 
-        self.check_sig_call(fn_name, &sig, args, span)
+        self.check_sig_call(fn_name, &sig, args, arg_names, span)
     }
 
     fn check_builtin_method_call(
@@ -4684,6 +5151,81 @@ impl<'a> Checker<'a> {
                             Some(init_ty)
                         }
                     }
+                    "sort" => {
+                        check_arity(self, 0);
+                        if !matches!(elem_ty, Ty::I64 | Ty::U64 | Ty::F64 | Ty::Str | Ty::Bool | Ty::Unknown) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0204",
+                                DiagnosticCategory::TypeError,
+                                &self.file,
+                                span,
+                                format!("`.sort` requires comparable primitive elements (`i64`, `u64`, `f64`, `str`, `bool`), found `{elem_ty}`"),
+                            ));
+                        }
+                        Some(Ty::List(Box::new(elem_ty)))
+                    }
+                    "sort_by" => {
+                        if check_arity(self, 1) {
+                            let exp_fn = Ty::Fn {
+                                params: vec![elem_ty.clone(), elem_ty.clone()],
+                                ret: Box::new(Ty::I64),
+                                effects: self.current_effects.clone(),
+                            };
+                            let fty = self.check_expr(&args[0], Some(&exp_fn));
+                            if let Ty::Fn { params, ret, effects } = fty {
+                                self.check_effect_subset(&effects, span, ".sort_by comparator");
+                                if params.len() == 2 {
+                                    self.expect_type(&params[0], &elem_ty, args[0].span, "`.sort_by` param 1 mismatch");
+                                    self.expect_type(&params[1], &elem_ty, args[0].span, "`.sort_by` param 2 mismatch");
+                                }
+                                self.expect_type(&Ty::I64, &ret, args[0].span, "`.sort_by` comparator must return `i64`");
+                            }
+                        }
+                        Some(Ty::List(Box::new(elem_ty)))
+                    }
+                    "dedup" => {
+                        check_arity(self, 0);
+                        Some(Ty::List(Box::new(elem_ty)))
+                    }
+                    "take" | "skip" => {
+                        if check_arity(self, 1) {
+                            let n = self.check_expr(&args[0], Some(&Ty::I64));
+                            self.expect_type(&Ty::I64, &n, args[0].span, &format!("`.{method}` count must be `i64`"));
+                        }
+                        Some(Ty::List(Box::new(elem_ty)))
+                    }
+                    "zip" => {
+                        if !check_arity(self, 1) {
+                            return Some(Ty::List(Box::new(Ty::Tuple(vec![elem_ty, Ty::Unknown]))));
+                        }
+                        let other_ty = self.check_expr(&args[0], None);
+                        let u_ty = match other_ty {
+                            Ty::List(u) => *u,
+                            Ty::Unknown => Ty::Unknown,
+                            other => {
+                                self.expect_type(&Ty::List(Box::new(Ty::Unknown)), &other, args[0].span, "`.zip` argument must be `List<U>`");
+                                Ty::Unknown
+                            }
+                        };
+                        Some(Ty::List(Box::new(Ty::Tuple(vec![elem_ty, u_ty]))))
+                    }
+                    "enumerate" => {
+                        check_arity(self, 0);
+                        Some(Ty::List(Box::new(Ty::Tuple(vec![Ty::I64, elem_ty]))))
+                    }
+                    "sum" => {
+                        check_arity(self, 0);
+                        if !matches!(elem_ty, Ty::I64 | Ty::U64 | Ty::F64 | Ty::Unknown) {
+                            self.diagnostics.push(Diagnostic::error(
+                                "E0204",
+                                DiagnosticCategory::TypeError,
+                                &self.file,
+                                span,
+                                format!("`.sum` requires numeric list (`i64`, `u64`, `f64`), found `List<{elem_ty}>`"),
+                            ));
+                        }
+                        Some(elem_ty)
+                    }
                     _ => None,
                 };
                 if res.is_some() {
@@ -4895,6 +5437,7 @@ impl<'a> Checker<'a> {
                         }
                         Some(Ty::Slice(Box::new(et)))
                     }
+                    "to_list" => { check_arity(self, 0); Some(Ty::List(Box::new(et))) }
                     _ => None,
                 };
                 if res.is_some() {
@@ -4932,6 +5475,34 @@ impl<'a> Checker<'a> {
                 };
                 if res.is_some() {
                     self.record_call_resolution(span, format!("__method__task__{method}"));
+                }
+                res
+            }
+            Ty::Set(elem) => {
+                let et = elem.as_ref().clone();
+                let res = match method {
+                    "len" => { check_arity(self, 0); Some(Ty::I64) }
+                    "is_empty" => { check_arity(self, 0); Some(Ty::Bool) }
+                    "insert" | "remove" | "contains" => {
+                        if check_arity(self, 1) {
+                            let v = self.check_expr(&args[0], Some(&et));
+                            self.expect_type(&et, &v, args[0].span, &format!("`Set.{method}` element type mismatch"));
+                        }
+                        Some(Ty::Bool)
+                    }
+                    "to_list" => { check_arity(self, 0); Some(Ty::List(Box::new(et))) }
+                    "union" | "intersect" => {
+                        if check_arity(self, 1) {
+                            let exp_other = Ty::Set(Box::new(et.clone()));
+                            let other = self.check_expr(&args[0], Some(&exp_other));
+                            self.expect_type(&exp_other, &other, args[0].span, &format!("`Set.{method}` expects `Set<{et}>`"));
+                        }
+                        Some(Ty::Set(Box::new(et)))
+                    }
+                    _ => None,
+                };
+                if res.is_some() {
+                    self.record_call_resolution(span, format!("__method__set__{method}"));
                 }
                 res
             }
@@ -5578,6 +6149,212 @@ impl<'a> Checker<'a> {
                 self.expect_type(&elem_ty, &val_ty, args[2].span, "`list_set` value type mismatch");
                 Some(Ty::Unit)
             }
+            "list_sort" | "list_reverse" | "list_dedup" => {
+                if !check_arity(self, 1) {
+                    return Some(Ty::List(Box::new(Ty::Unknown)));
+                }
+                let list_ty = self.check_expr(&args[0], expected);
+                let elem_ty = match list_ty {
+                    Ty::List(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::List(Box::new(Ty::Unknown)), &other, args[0].span, &format!("`{fn_name}` expects `List<T>`"));
+                        Ty::Unknown
+                    }
+                };
+                if fn_name == "list_sort"
+                    && !matches!(elem_ty, Ty::I64 | Ty::U64 | Ty::F64 | Ty::Str | Ty::Bool | Ty::Unknown)
+                {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0204",
+                        DiagnosticCategory::TypeError,
+                        &self.file,
+                        span,
+                        format!("`list_sort` requires primitive comparable elements, found `{elem_ty}`"),
+                    ));
+                }
+                Some(Ty::List(Box::new(elem_ty)))
+            }
+            "list_sort_by" => {
+                if !check_arity(self, 2) {
+                    return Some(Ty::List(Box::new(Ty::Unknown)));
+                }
+                let list_ty = self.check_expr(&args[0], expected);
+                let elem_ty = match list_ty {
+                    Ty::List(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::List(Box::new(Ty::Unknown)), &other, args[0].span, "`list_sort_by` expects `List<T>`");
+                        Ty::Unknown
+                    }
+                };
+                let exp_fn = Ty::Fn {
+                    params: vec![elem_ty.clone(), elem_ty.clone()],
+                    ret: Box::new(Ty::I64),
+                    effects: self.current_effects.clone(),
+                };
+                let fty = self.check_expr(&args[1], Some(&exp_fn));
+                if let Ty::Fn { params, ret, effects } = fty {
+                    self.check_effect_subset(&effects, span, "list_sort_by comparator");
+                    if params.len() == 2 {
+                        self.expect_type(&params[0], &elem_ty, args[1].span, "`list_sort_by` param 1 mismatch");
+                        self.expect_type(&params[1], &elem_ty, args[1].span, "`list_sort_by` param 2 mismatch");
+                    }
+                    self.expect_type(&Ty::I64, &ret, args[1].span, "`list_sort_by` comparator must return `i64`");
+                }
+                Some(Ty::List(Box::new(elem_ty)))
+            }
+            "list_take" | "list_skip" => {
+                if !check_arity(self, 2) {
+                    return Some(Ty::List(Box::new(Ty::Unknown)));
+                }
+                let list_ty = self.check_expr(&args[0], expected);
+                let n_ty = self.check_expr(&args[1], Some(&Ty::I64));
+                self.expect_type(&Ty::I64, &n_ty, args[1].span, &format!("`{fn_name}` count must be `i64`"));
+                let elem_ty = match list_ty {
+                    Ty::List(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::List(Box::new(Ty::Unknown)), &other, args[0].span, &format!("`{fn_name}` expects `List<T>`"));
+                        Ty::Unknown
+                    }
+                };
+                Some(Ty::List(Box::new(elem_ty)))
+            }
+            "list_zip" => {
+                if !check_arity(self, 2) {
+                    return Some(Ty::List(Box::new(Ty::Tuple(vec![Ty::Unknown, Ty::Unknown]))));
+                }
+                let t1 = match self.check_expr(&args[0], None) {
+                    Ty::List(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::List(Box::new(Ty::Unknown)), &other, args[0].span, "`list_zip` arg 1 expects `List<A>`");
+                        Ty::Unknown
+                    }
+                };
+                let t2 = match self.check_expr(&args[1], None) {
+                    Ty::List(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::List(Box::new(Ty::Unknown)), &other, args[1].span, "`list_zip` arg 2 expects `List<B>`");
+                        Ty::Unknown
+                    }
+                };
+                Some(Ty::List(Box::new(Ty::Tuple(vec![t1, t2]))))
+            }
+            "list_enumerate" => {
+                if !check_arity(self, 1) {
+                    return Some(Ty::List(Box::new(Ty::Tuple(vec![Ty::I64, Ty::Unknown]))));
+                }
+                let elem_ty = match self.check_expr(&args[0], None) {
+                    Ty::List(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::List(Box::new(Ty::Unknown)), &other, args[0].span, "`list_enumerate` expects `List<T>`");
+                        Ty::Unknown
+                    }
+                };
+                Some(Ty::List(Box::new(Ty::Tuple(vec![Ty::I64, elem_ty]))))
+            }
+            "list_sum" => {
+                if !check_arity(self, 1) {
+                    return Some(Ty::I64);
+                }
+                let elem_ty = match self.check_expr(&args[0], None) {
+                    Ty::List(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::List(Box::new(Ty::Unknown)), &other, args[0].span, "`list_sum` expects `List<T>`");
+                        Ty::Unknown
+                    }
+                };
+                if !matches!(elem_ty, Ty::I64 | Ty::U64 | Ty::F64 | Ty::Unknown) {
+                    self.diagnostics.push(Diagnostic::error(
+                        "E0204",
+                        DiagnosticCategory::TypeError,
+                        &self.file,
+                        span,
+                        format!("`list_sum` requires numeric list, found `List<{elem_ty}>`"),
+                    ));
+                }
+                Some(elem_ty)
+            }
+            "list_join" => {
+                if !check_arity(self, 2) {
+                    return Some(Ty::Str);
+                }
+                let lt = self.check_expr(&args[0], Some(&Ty::List(Box::new(Ty::Str))));
+                self.expect_type(&Ty::List(Box::new(Ty::Str)), &lt, args[0].span, "`list_join` arg 1 expects `List<str>`");
+                let sep = self.check_expr(&args[1], Some(&Ty::Str));
+                self.expect_type(&Ty::Str, &sep, args[1].span, "`list_join` arg 2 expects `str`");
+                Some(Ty::Str)
+            }
+            "set_new" => {
+                check_arity(self, 0);
+                let ty = match expected {
+                    Some(Ty::Set(t)) => Ty::Set(t.clone()),
+                    _ => Ty::Set(Box::new(Ty::Unknown)),
+                };
+                Some(ty)
+            }
+            "set_insert" | "set_remove" | "set_contains" => {
+                if !check_arity(self, 2) {
+                    return Some(Ty::Bool);
+                }
+                let elem_ty = match self.check_expr(&args[0], None) {
+                    Ty::Set(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::Set(Box::new(Ty::Unknown)), &other, args[0].span, &format!("`{fn_name}` expects `Set<T>`"));
+                        Ty::Unknown
+                    }
+                };
+                let val_ty = self.check_expr(&args[1], Some(&elem_ty));
+                self.expect_type(&elem_ty, &val_ty, args[1].span, &format!("`{fn_name}` element type mismatch"));
+                Some(Ty::Bool)
+            }
+            "set_len" => {
+                if !check_arity(self, 1) {
+                    return Some(Ty::I64);
+                }
+                let st = self.check_expr(&args[0], None);
+                if !matches!(st, Ty::Set(_) | Ty::Unknown) {
+                    self.expect_type(&Ty::Set(Box::new(Ty::Unknown)), &st, args[0].span, "`set_len` expects `Set<T>`");
+                }
+                Some(Ty::I64)
+            }
+            "set_to_list" => {
+                if !check_arity(self, 1) {
+                    return Some(Ty::List(Box::new(Ty::Unknown)));
+                }
+                let elem_ty = match self.check_expr(&args[0], None) {
+                    Ty::Set(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::Set(Box::new(Ty::Unknown)), &other, args[0].span, "`set_to_list` expects `Set<T>`");
+                        Ty::Unknown
+                    }
+                };
+                Some(Ty::List(Box::new(elem_ty)))
+            }
+            "set_union" | "set_intersect" => {
+                if !check_arity(self, 2) {
+                    return Some(Ty::Set(Box::new(Ty::Unknown)));
+                }
+                let et1 = match self.check_expr(&args[0], expected) {
+                    Ty::Set(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.expect_type(&Ty::Set(Box::new(Ty::Unknown)), &other, args[0].span, &format!("`{fn_name}` expects `Set<T>`"));
+                        Ty::Unknown
+                    }
+                };
+                let exp_set = Ty::Set(Box::new(et1.clone()));
+                let s2 = self.check_expr(&args[1], Some(&exp_set));
+                self.expect_type(&exp_set, &s2, args[1].span, &format!("`{fn_name}` arg 2 expects `Set<{et1}>`"));
+                Some(exp_set)
+            }
             "map_new" => {
                 check_arity(self, 0);
                 let ty = match expected {
@@ -6014,6 +6791,19 @@ impl<'a> Checker<'a> {
                                 format!("`spawn` closure expects 0 parameters, found {}", params.len()),
                             ));
                         }
+                        if let Some(caps) = self.closure_captures.get(&(args[0].span.start, args[0].span.end)).cloned() {
+                            for (cap_name, cap_ty) in caps {
+                                if !self.is_send_ty(&cap_ty, &mut HashSet::new()) {
+                                    self.diagnostics.push(Diagnostic::error(
+                                        "E0405",
+                                        DiagnosticCategory::TypeError,
+                                        &self.file,
+                                        args[0].span,
+                                        format!("cannot capture non-Send value `{cap_name}` of type `{cap_ty}` in `spawn` closure"),
+                                    ));
+                                }
+                            }
+                        }
                         Some(Ty::Task(ret))
                     }
                     Ty::Unknown => Some(Ty::Task(Box::new(Ty::Unknown))),
@@ -6126,6 +6916,7 @@ impl<'a> Checker<'a> {
             (Ty::Map(ka, va), Ty::Map(kb, vb)) => {
                 Self::types_compatible(ka, kb) && Self::types_compatible(va, vb)
             }
+            (Ty::Set(a), Ty::Set(b)) => Self::types_compatible(a, b),
             (Ty::Rc(a), Ty::Rc(b)) => Self::types_compatible(a, b),
             (Ty::Channel(a), Ty::Channel(b)) => Self::types_compatible(a, b),
             (Ty::Task(a), Ty::Task(b)) => Self::types_compatible(a, b),
@@ -6231,6 +7022,10 @@ fn ty_to_type_expr(ty: &Ty, span: Span) -> TypeExpr {
         Ty::Map(k, v) => TypeExprKind::Generic {
             name: "Map".into(),
             args: vec![ty_to_type_expr(k, span), ty_to_type_expr(v, span)],
+        },
+        Ty::Set(inner) => TypeExprKind::Generic {
+            name: "Set".into(),
+            args: vec![ty_to_type_expr(inner, span)],
         },
         Ty::Rc(inner) => TypeExprKind::Generic {
             name: "Rc".into(),
@@ -6421,10 +7216,12 @@ fn subst_expr(expr: &Expr, map: &HashMap<String, TypeExpr>) -> Expr {
             callee,
             type_args,
             args,
+            arg_names,
         } => ExprKind::Call {
             callee: Box::new(subst_expr(callee, map)),
             type_args: type_args.iter().map(|t| subst_type_expr(t, map)).collect(),
             args: args.iter().map(|a| subst_expr(a, map)).collect(),
+            arg_names: arg_names.clone(),
         },
         ExprKind::Closure { params, ret, body } => ExprKind::Closure {
             params: params
@@ -6532,6 +7329,9 @@ fn subst_expr(expr: &Expr, map: &HashMap<String, TypeExpr>) -> Expr {
                 .map(|p| match p {
                     FormatPart::Literal(s) => FormatPart::Literal(s.clone()),
                     FormatPart::Expr(e) => FormatPart::Expr(subst_expr(e, map)),
+                    FormatPart::FormattedExpr(e, spec) => {
+                        FormatPart::FormattedExpr(subst_expr(e, map), spec.clone())
+                    }
                 })
                 .collect(),
         ),
@@ -6557,6 +7357,7 @@ fn subst_fn_decl(f: &FnDecl, new_name: &str, map: &HashMap<String, TypeExpr>) ->
             .map(|p| Param {
                 name: p.name.clone(),
                 ty: subst_type_expr(&p.ty, map),
+                default: p.default.as_ref().map(|d| subst_expr(d, map)),
                 span: p.span,
             })
             .collect(),
@@ -6635,6 +7436,9 @@ fn unify_type_expr(pattern: &TypeExpr, actual: &Ty, out: &mut HashMap<String, Ty
             ("Map", Ty::Map(k, v)) if args.len() == 2 => {
                 unify_type_expr(&args[0], k, out);
                 unify_type_expr(&args[1], v, out);
+            }
+            ("Set", Ty::Set(inner)) if args.len() == 1 => {
+                unify_type_expr(&args[0], inner, out);
             }
             (base, Ty::Struct(s)) | (base, Ty::Enum(s)) => {
                 if let Some(rest) = s.strip_prefix(&format!("{base}__")) {

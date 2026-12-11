@@ -354,6 +354,9 @@ fn opt_stmts(stmts: Vec<IrStmt>) -> Vec<IrStmt> {
                 out.push(IrStmt::Continue);
                 break;
             }
+            IrStmt::SourceLine(line) => {
+                out.push(IrStmt::SourceLine(line));
+            }
         }
     }
     out
@@ -426,7 +429,7 @@ fn stmts_disqualify_inline(stmts: &[IrStmt], self_id: FnId, allow_tail_return: b
                     return true;
                 }
             }
-            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => {}
+            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue | IrStmt::SourceLine(_) => {}
         }
     }
     false
@@ -578,6 +581,7 @@ fn remap_stmt_locals(stmt: &IrStmt, offset: u32) -> IrStmt {
         },
         IrStmt::Break => IrStmt::Break,
         IrStmt::Continue => IrStmt::Continue,
+        IrStmt::SourceLine(line) => IrStmt::SourceLine(*line),
     }
 }
 
@@ -1429,7 +1433,7 @@ fn stmts_escape_set(stmts: &[IrStmt], alias_set: &HashSet<LocalId>) -> bool {
                     return true;
                 }
             }
-            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => {}
+            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue | IrStmt::SourceLine(_) => {}
         }
     }
     false
@@ -1861,7 +1865,7 @@ fn scan_owned_local_stmts(
                     scan_owned_local_expr(e, target, non_retaining, info);
                 }
             }
-            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => {}
+            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue | IrStmt::SourceLine(_) => {}
         }
     }
 }
@@ -1943,7 +1947,21 @@ fn rewrite_reclaim_stmts(
                             | IrExpr::CallExtern { ret_ty, .. } => {
                                 if *ret_ty == IrType::F64 { IrType::F64 } else { IrType::I64 }
                             }
-                            IrExpr::Builtin { op: BuiltinOp::LoadF64(_) | BuiltinOp::I64ToF64, .. } => IrType::F64,
+                            IrExpr::Builtin {
+                                op: BuiltinOp::LoadF64(_)
+                                    | BuiltinOp::I64ToF64
+                                    | BuiltinOp::MathAbs
+                                    | BuiltinOp::MathSqrt
+                                    | BuiltinOp::MathFloor
+                                    | BuiltinOp::MathCeil
+                                    | BuiltinOp::MathSin
+                                    | BuiltinOp::MathCos
+                                    | BuiltinOp::MathTan
+                                    | BuiltinOp::MathPow
+                                    | BuiltinOp::MathLog
+                                    | BuiltinOp::MathExp,
+                                ..
+                            } => IrType::F64,
                             _ => IrType::I64,
                         };
                         locals.push(IrLocal {
@@ -2103,7 +2121,7 @@ fn collect_calls_in_stmts(stmts: &[IrStmt], q: &mut VecDeque<FnId>, seen: &mut H
             IrStmt::Loop(b) => collect_calls_in_stmts(b, q, seen),
             IrStmt::Return(Some(e)) => collect_calls_in_expr(e, q, seen),
             IrStmt::TrapIfFalse { cond, .. } => collect_calls_in_expr(cond, q, seen),
-            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => {}
+            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue | IrStmt::SourceLine(_) => {}
         }
     }
 }
@@ -2173,7 +2191,7 @@ fn remap_stmts_fn_ids(stmts: &mut [IrStmt], remap: &[Option<FnId>]) {
             IrStmt::Loop(b) => remap_stmts_fn_ids(b, remap),
             IrStmt::Return(Some(e)) => remap_expr_fn_ids(e, remap),
             IrStmt::TrapIfFalse { cond, .. } => remap_expr_fn_ids(cond, remap),
-            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => {}
+            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue | IrStmt::SourceLine(_) => {}
         }
     }
 }

@@ -1,0 +1,104 @@
+fn format_invoice(label: str, amount: f64, code: i64 = 42, width: i64 = 8) -> str [pure] {
+    let tag = f"[{code:04}] hex={code:x} HEX={code:X}"
+    let left = f"{label:<8}"
+    let _w = width
+    f"{tag} {left} ${amount:.2f}"
+}
+
+fn unique_sorted(xs: List<i64>) -> List<i64> [pure] {
+    xs.sort().dedup()
+}
+
+pub fn run_showcase() -> i64 [pure] {
+    let inv1 = format_invoice("GPU", 129.5)
+    let inv2 = format_invoice(label: "CPU", amount: 89.25, code: 255)
+    let _check_inv = f"{inv1} | {inv2}"
+    let a: Set<i64> = set_new()
+    let _ = a.insert(10)
+    let _ = a.insert(20)
+    let _ = a.insert(10)
+    let b: Set<i64> = set_new()
+    let _ = b.insert(20)
+    let _ = b.insert(30)
+    let u = a.union(b)
+    let inter = a.intersect(b)
+    let nums = [9, 3, 5, 3, 1, 9]
+    let clean = unique_sorted(nums)
+    let top2 = clean.skip(1).take(2)
+    let total = top2.sum()
+    let words = ["ia", "v0.5", "ready"]
+    let joined = words.join("-")
+    let sub = joined[3..7]
+    let arr = [10, 20, 30, 40]
+    let sliced = arr[1..3].to_list()
+    let hypot = math_sqrt(math_pow(3.0, 2.0) + math_pow(4.0, 2.0))
+    let b64 = base64_encode(sub)
+    let hx = hex_encode("IA")
+    let ok_rt = match gzip_compress(joined) {
+        ok(buf) => match gzip_decompress(buf) {
+            ok(s) => s == joined,
+            err(_) => false,
+        },
+        err(_) => false,
+    }
+    if ok_rt && u.len() == 3 && inter.contains(20) && sliced.sum() == 50 && hypot == 5.0 && str_len(b64) > 0 && hx == "4941" {
+        total
+    } else {
+        -1
+    }
+}
+
+pub fn main() -> unit [io] {
+    let inv = format_invoice(label: "Cloud", amount: 49.9, code: 15)
+    println(f"Showcase: {inv}")
+    println(f"Result code = {run_showcase()}")
+}
+
+test "default and named parameters + format specifiers" {
+    let s1 = format_invoice("RAM", 12.345)
+    assert s1 == "[0042] hex=2a HEX=2A RAM      $12.35"
+    let s2 = format_invoice(amount: 7.5, label: "SSD", code: 255)
+    assert s2 == "[0255] hex=ff HEX=FF SSD      $7.50"
+    let n = 5
+    assert f"{n:b}" == "101"
+    assert f"{n:>4}" == "   5"
+    assert f"{n:^5}" == "  5  "
+}
+
+test "set algebra and functional list helpers" {
+    let a: Set<str> = set_new()
+    assert a.insert("alpha")
+    assert !a.insert("alpha")
+    assert a.insert("beta")
+    assert a.len() == 2
+    assert a.contains("alpha")
+    assert a.remove("beta")
+    assert !a.contains("beta")
+    let xs = [5, 1, 4, 1, 3]
+    assert xs.sort().dedup().sum() == 13
+    assert xs.sort_by(|x, y| y - x).take(2).sum() == 9
+    let pairs = ["a", "b"].zip([1, 2])
+    assert pairs.len() == 2
+    let enum_items = ["x", "y"].enumerate()
+    assert enum_items.len() == 2
+}
+
+test "slice, str range, math, base64, hex, gzip parity" {
+    assert run_showcase() == 8
+    let raw = "hello world"
+    assert raw[0..5] == "hello"
+    let b64 = base64_encode("hello!")
+    assert b64 == "aGVsbG8h"
+    let dec = match base64_decode(b64) {
+        ok(s) => s,
+        err(_) => "",
+    }
+    assert dec == "hello!"
+    let hx = hex_encode("ia")
+    assert hx == "6961"
+    let hdec = match hex_decode(hx) {
+        ok(s) => s,
+        err(_) => "",
+    }
+    assert hdec == "ia"
+}

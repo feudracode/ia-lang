@@ -59,7 +59,7 @@ fn intern_type(
     idx
 }
 
-const NUM_OPT_BUILTINS: usize = 44;
+const NUM_OPT_BUILTINS: usize = 58;
 
 fn optional_builtin_slot(op: BuiltinOp) -> Option<usize> {
     match op {
@@ -107,6 +107,20 @@ fn optional_builtin_slot(op: BuiltinOp) -> Option<usize> {
         BuiltinOp::DbClose => Some(41),
         BuiltinOp::TimeLocalOffsetMin => Some(42),
         BuiltinOp::SleepMs => Some(43),
+        BuiltinOp::MathSin => Some(44),
+        BuiltinOp::MathCos => Some(45),
+        BuiltinOp::MathTan => Some(46),
+        BuiltinOp::MathPow => Some(47),
+        BuiltinOp::MathLog => Some(48),
+        BuiltinOp::MathExp => Some(49),
+        BuiltinOp::GzipCompress => Some(50),
+        BuiltinOp::GzipDecompress => Some(51),
+        BuiltinOp::StdinReadLine => Some(52),
+        BuiltinOp::CmdRun => Some(53),
+        BuiltinOp::FsMkdir => Some(54),
+        BuiltinOp::FsWalkDir => Some(55),
+        BuiltinOp::FsIsDir => Some(56),
+        BuiltinOp::HttpTryAccept => Some(57),
         _ => None,
     }
 }
@@ -153,7 +167,7 @@ fn scan_stmts_for_wasm_needs(
             IrStmt::Return(Some(e)) => {
                 scan_expr_for_wasm_needs(e, used_opt, indirect_sigs, uses_spawn);
             }
-            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => {}
+            IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue | IrStmt::SourceLine(_) => {}
         }
     }
 }
@@ -361,6 +375,20 @@ fn compile_wasm_inner(module: &IrModule, map_url: Option<&str>) -> Result<Vec<u8
         ("db_close", vec![ValType::I64], vec![ValType::I64]),
         ("time_local_offset_min", vec![], vec![ValType::I64]),
         ("sleep_ms", vec![ValType::I64], vec![ValType::I64]),
+        ("math_sin", vec![ValType::F64], vec![ValType::F64]),
+        ("math_cos", vec![ValType::F64], vec![ValType::F64]),
+        ("math_tan", vec![ValType::F64], vec![ValType::F64]),
+        ("math_pow", vec![ValType::F64, ValType::F64], vec![ValType::F64]),
+        ("math_log", vec![ValType::F64], vec![ValType::F64]),
+        ("math_exp", vec![ValType::F64], vec![ValType::F64]),
+        ("gzip_compress", vec![ValType::I64], vec![ValType::I64]),
+        ("gzip_decompress", vec![ValType::I64], vec![ValType::I64]),
+        ("stdin_read_line", vec![], vec![ValType::I64]),
+        ("cmd_run", vec![ValType::I64, ValType::I64], vec![ValType::I64]),
+        ("fs_mkdir", vec![ValType::I64], vec![ValType::I64]),
+        ("fs_walk_dir", vec![ValType::I64], vec![ValType::I64]),
+        ("fs_is_dir", vec![ValType::I64], vec![ValType::I64]),
+        ("http_try_accept", vec![ValType::I64], vec![ValType::I64]),
     ];
     let mut opt_imports: [Option<u32>; NUM_OPT_BUILTINS] = [None; NUM_OPT_BUILTINS];
     for (slot, ((name, params, results), used)) in opt_defs.into_iter().zip(used_opt).enumerate() {
@@ -1971,6 +1999,7 @@ impl<'a> FnEmitter<'a> {
                 self.wasm_fn.instruction(&W::Unreachable);
                 self.wasm_fn.instruction(&W::End);
             }
+            IrStmt::SourceLine(_) => {}
         }
     }
 
@@ -2297,6 +2326,22 @@ impl<'a> FnEmitter<'a> {
                     self.emit_expr(&args[0]);
                     self.wasm_fn.instruction(&W::I64TruncSatF64S);
                 }
+                BuiltinOp::MathAbs => {
+                    self.emit_expr(&args[0]);
+                    self.wasm_fn.instruction(&W::F64Abs);
+                }
+                BuiltinOp::MathSqrt => {
+                    self.emit_expr(&args[0]);
+                    self.wasm_fn.instruction(&W::F64Sqrt);
+                }
+                BuiltinOp::MathFloor => {
+                    self.emit_expr(&args[0]);
+                    self.wasm_fn.instruction(&W::F64Floor);
+                }
+                BuiltinOp::MathCeil => {
+                    self.emit_expr(&args[0]);
+                    self.wasm_fn.instruction(&W::F64Ceil);
+                }
                 BuiltinOp::ChanNew => {
                     self.wasm_fn.instruction(&W::Call(self.helper_chan_new));
                 }
@@ -2426,7 +2471,21 @@ impl<'a> FnEmitter<'a> {
                 | BuiltinOp::ArgsGet
                 | BuiltinOp::ClockMs
                 | BuiltinOp::TimeLocalOffsetMin
-                | BuiltinOp::SleepMs => {
+                | BuiltinOp::SleepMs
+                | BuiltinOp::MathSin
+                | BuiltinOp::MathCos
+                | BuiltinOp::MathTan
+                | BuiltinOp::MathPow
+                | BuiltinOp::MathLog
+                | BuiltinOp::MathExp
+                | BuiltinOp::GzipCompress
+                | BuiltinOp::GzipDecompress
+                | BuiltinOp::StdinReadLine
+                | BuiltinOp::CmdRun
+                | BuiltinOp::FsMkdir
+                | BuiltinOp::FsWalkDir
+                | BuiltinOp::FsIsDir
+                | BuiltinOp::HttpTryAccept => {
                     for a in args {
                         self.emit_expr(a);
                     }

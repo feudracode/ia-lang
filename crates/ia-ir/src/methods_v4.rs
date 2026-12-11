@@ -216,6 +216,16 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             ("list", "find") => self.lower_builtin_call("list_find", &full_args, ret_ty, out),
             ("list", "any") => self.lower_builtin_call("list_any", &full_args, ret_ty, out),
             ("list", "all") => self.lower_builtin_call("list_all", &full_args, ret_ty, out),
+            ("list", "sort") => self.lower_builtin_call("list_sort", &full_args, ret_ty, out),
+            ("list", "sort_by") => self.lower_builtin_call("list_sort_by", &full_args, ret_ty, out),
+            ("list", "dedup") => self.lower_builtin_call("list_dedup", &full_args, ret_ty, out),
+            ("list", "take") => self.lower_builtin_call("list_take", &full_args, ret_ty, out),
+            ("list", "skip") => self.lower_builtin_call("list_skip", &full_args, ret_ty, out),
+            ("list", "zip") => self.lower_builtin_call("list_zip", &full_args, ret_ty, out),
+            ("list", "enumerate") => {
+                self.lower_builtin_call("list_enumerate", &full_args, ret_ty, out)
+            }
+            ("list", "sum") => self.lower_builtin_call("list_sum", &full_args, ret_ty, out),
             ("list", "as_slice") => {
                 let lv = self.lower_expr(target, out);
                 let ll = self.alloc_local("__las_l", IrType::I64);
@@ -903,6 +913,70 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                     out,
                 )
             }
+            ("slice", "to_list") => {
+                let sv = self.lower_expr(target, out);
+                let sl = self.alloc_local("__stl_s", IrType::I64);
+                let len = self.alloc_local("__stl_len", IrType::I64);
+                let cap = self.alloc_local("__stl_cap", IrType::I64);
+                let ndata = self.alloc_local("__stl_nd", IrType::I64);
+                let nhdr = self.alloc_local("__stl_nh", IrType::I64);
+                out.push(IrStmt::SetLocal { local: sl, value: sv });
+                out.push(IrStmt::SetLocal {
+                    local: len,
+                    value: IrExpr::Builtin { op: BuiltinOp::LoadI64(8), args: vec![IrExpr::LocalGet(sl)] },
+                });
+                out.push(IrStmt::If {
+                    cond: IrExpr::BinOp {
+                        op: IrBinOp::I64SLt,
+                        lhs: Box::new(IrExpr::LocalGet(len)),
+                        rhs: Box::new(IrExpr::ConstI64(4)),
+                    },
+                    then_body: vec![IrStmt::SetLocal { local: cap, value: IrExpr::ConstI64(4) }],
+                    else_body: vec![IrStmt::SetLocal { local: cap, value: IrExpr::LocalGet(len) }],
+                });
+                out.push(IrStmt::SetLocal {
+                    local: ndata,
+                    value: IrExpr::Builtin {
+                        op: BuiltinOp::Alloc,
+                        args: vec![IrExpr::BinOp {
+                            op: IrBinOp::I64Mul,
+                            lhs: Box::new(IrExpr::LocalGet(cap)),
+                            rhs: Box::new(IrExpr::ConstI64(8)),
+                        }],
+                    },
+                });
+                out.push(IrStmt::MemCopy {
+                    dst: IrExpr::LocalGet(ndata),
+                    src: IrExpr::Builtin { op: BuiltinOp::LoadI64(0), args: vec![IrExpr::LocalGet(sl)] },
+                    len: IrExpr::BinOp {
+                        op: IrBinOp::I64Mul,
+                        lhs: Box::new(IrExpr::LocalGet(len)),
+                        rhs: Box::new(IrExpr::ConstI64(8)),
+                    },
+                });
+                out.push(IrStmt::SetLocal {
+                    local: nhdr,
+                    value: IrExpr::Builtin { op: BuiltinOp::Alloc, args: vec![IrExpr::ConstI64(24)] },
+                });
+                out.push(IrStmt::StoreI64 { ptr: IrExpr::LocalGet(nhdr), offset: 0, value: IrExpr::LocalGet(len) });
+                out.push(IrStmt::StoreI64 { ptr: IrExpr::LocalGet(nhdr), offset: 8, value: IrExpr::LocalGet(cap) });
+                out.push(IrStmt::StoreI64 { ptr: IrExpr::LocalGet(nhdr), offset: 16, value: IrExpr::LocalGet(ndata) });
+                IrExpr::LocalGet(nhdr)
+            }
+
+            // --- Set<T> methods ---
+            ("set", "len") => self.lower_builtin_call("set_len", &full_args, ret_ty, out),
+            ("set", "is_empty") => IrExpr::BinOp {
+                op: IrBinOp::I64Eq,
+                lhs: Box::new(IrExpr::Builtin { op: BuiltinOp::LoadI64(0), args: vec![self.lower_expr(target, out)] }),
+                rhs: Box::new(IrExpr::ConstI64(0)),
+            },
+            ("set", "insert") => self.lower_builtin_call("set_insert", &full_args, ret_ty, out),
+            ("set", "remove") => self.lower_builtin_call("set_remove", &full_args, ret_ty, out),
+            ("set", "contains") => self.lower_builtin_call("set_contains", &full_args, ret_ty, out),
+            ("set", "to_list") => self.lower_builtin_call("set_to_list", &full_args, ret_ty, out),
+            ("set", "union") => self.lower_builtin_call("set_union", &full_args, ret_ty, out),
+            ("set", "intersect") => self.lower_builtin_call("set_intersect", &full_args, ret_ty, out),
 
             // --- Channel<T> & Task<T> methods ---
             ("chan", "send") => self.lower_builtin_call("chan_send", &full_args, ret_ty, out),

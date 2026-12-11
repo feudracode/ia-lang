@@ -287,6 +287,30 @@ test "v0.4 methods, dyn and async" {
 }
 ```
 
+## v0.5: Defaults, Named Args, Format Specs, `Set<T>`, Sort & Stdlib {#v05}
+
+- Default & named params: `fn mk(name: str, port: i64 = 8080)` -> `mk("a")` or `mk(port: 443, name: "a")`.
+- f-string specs: `:.2f`, `:x`, `:X`, `:b`, `:04`, `:<8`, `:>8`, `:^8`. `s[0..3]`, `arr[1..3].to_list()`.
+- `Set<T>`: `set_new()`, `.insert`, `.remove`, `.contains`, `.len`, `.to_list`, `.union`, `.intersect`.
+- `List<T>`: `.sort()`, `.sort_by(|a, b| ...)`, `.dedup()`, `.take(n)`, `.skip(n)`, `.zip(b)`, `.enumerate()`, `.sum()`, `.join(sep)`.
+- `[pure]` `math_*`, `base64_*`, `hex_*`, `gzip_*`; `[io]` `stdin_read_line`, `cmd_run`; `[fs]` `fs_mkdir`, `fs_walk_dir`, `fs_is_dir`; `[net]` `http_try_accept`.
+
+```rust
+fn fmt_v5(name: str, val: f64, code: i64 = 7) -> str [pure] {
+    f"[{code:03}] {name:<4} {val:.2f}"
+}
+
+test "v0.5 ergonomics and stdlib" {
+    let s: Set<i64> = set_new()
+    assert s.insert(10) && !s.insert(10) && s.insert(20)
+    assert [4, 1, 4, 2].sort().dedup().sum() == 7
+    assert fmt_v5(val: 3.5, name: "ia") == "[007] ia   3.50"
+    assert base64_encode("hi") == "aGk="
+    assert hex_encode("ia") == "6961"
+    assert math_sqrt(25.0) == 5.0
+}
+```
+
 ## CLI & AI Agent Tooling
 
 - `ia new <dir> [--template cli|web|api]` — scaffold a CLI, `@hot_reload` Web MVU, or HTTP JSON API project.

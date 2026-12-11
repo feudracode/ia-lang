@@ -201,6 +201,16 @@ enum Cmd {
         #[arg(long)]
         all: bool,
     },
+    /// Emit WebAssembly Component Model WIT interface for a `.ia` file or project
+    Wit {
+        file: Option<PathBuf>,
+        /// Write WIT output to a file instead of stdout
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+        /// Override package name in the WIT header
+        #[arg(long)]
+        name: Option<String>,
+    },
     /// Print lowered backend-agnostic TypedIR (for compiler inspection)
     Ir {
         file: Option<PathBuf>,
@@ -247,6 +257,8 @@ enum Cmd {
     InstallAssoc,
     /// Remove the `.ia` file association
     UninstallAssoc,
+    /// Install `ia` permanently into user bin, add to PATH, and register `.ia` double-click
+    SelfInstall,
 }
 
 /// Double-click entrypoint: serve MVU web apps in the browser, run `main()` (or tests) natively.
@@ -1434,6 +1446,32 @@ fn main() -> ExitCode {
             );
             ExitCode::SUCCESS
         }
+        Cmd::Wit { file, out, name } => {
+            let path = resolve_target_path(file);
+            let bundle = match compile_frontend(&path, false) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return ExitCode::FAILURE;
+                }
+            };
+            let pkg_name = name.as_deref().unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("ia-module")
+            });
+            let wit = ia_surface::emit_wit(&bundle.program, pkg_name);
+            if let Some(out_path) = out {
+                if let Err(e) = fs::write(&out_path, &wit) {
+                    eprintln!("error: failed to write {}: {e}", out_path.display());
+                    return ExitCode::FAILURE;
+                }
+                println!("wrote {}", out_path.display());
+            } else {
+                print!("{wit}");
+            }
+            ExitCode::SUCCESS
+        }
         Cmd::Ir { file } => {
             let path = resolve_target_path(file);
             let bundle = match compile_frontend(&path, false) {
@@ -1553,6 +1591,7 @@ fn main() -> ExitCode {
         }
         Cmd::InstallAssoc => report(assoc::install_file_association()),
         Cmd::UninstallAssoc => report(assoc::uninstall_file_association()),
+        Cmd::SelfInstall => report(assoc::self_install()),
     }
 }
 
@@ -1637,6 +1676,28 @@ mod tests {
                 ..
             }) if t == "aarch64-apple-darwin"
         ));
+
+        let cli_wit = Cli::try_parse_from([
+            "ia",
+            "wit",
+            "examples/transfer.ia",
+            "--name",
+            "bank",
+            "-o",
+            "bank.wit",
+        ])
+        .expect("wit");
+        assert!(matches!(
+            cli_wit.cmd,
+            Some(Cmd::Wit {
+                out: Some(_),
+                name: Some(ref n),
+                ..
+            }) if n == "bank"
+        ));
+
+        let cli_si = Cli::try_parse_from(["ia", "self-install"]).expect("self-install");
+        assert!(matches!(cli_si.cmd, Some(Cmd::SelfInstall)));
     }
 
     #[test]
@@ -1655,15 +1716,29 @@ mod tests {
 
     #[test]
     fn z3_refinement_is_sound_for_unmodeled_and_multipath_obligations() {
-        // 1. Unmodeled obligation (e.g. `match` postcondition) MUST NOT be sent to Z3 or falsely proved!
+        // 1. `transfer.ia` is now natively proved by v0.5 struct/Result/match verifier!
         let transfer_src = include_str!("../../../examples/transfer.ia");
         let parsed = ia_parser::parse(transfer_src, "transfer.ia");
         let checked = ia_typeck::check(&parsed.program, transfer_src, "transfer.ia");
-        let mut rep = ia_ir::verify::verify_program(&parsed.program, &checked);
+        let transfer_rep = ia_ir::verify::verify_program(&parsed.program, &checked);
+        assert_eq!(transfer_rep.proved, 1);
+        assert_eq!(transfer_rep.unknown, 0);
+
+        // 1b. Truly unmodeled obligation (e.g. string call in postcondition) MUST NOT be sent to Z3 or falsely proved!
+        let unmodeled_src = r#"
+pub fn greet_len(s: str) -> i64 [pure]
+    ensures(r => r == str_len(s) + 1)
+{
+    str_len(s) + 1
+}
+"#;
+        let up = ia_parser::parse(unmodeled_src, "unmodeled.ia");
+        let uc = ia_typeck::check(&up.program, unmodeled_src, "unmodeled.ia");
+        let mut rep = ia_ir::verify::verify_program(&up.program, &uc);
         assert_eq!(rep.unknown, 1);
         assert!(
             rep.obligations[0].z3_queries.is_empty(),
-            "match-based ensures must not emit bogus QF_LIA query"
+            "unmodeled ensures must not emit bogus QF_LIA query"
         );
         refine_verify_report_with_solver(&mut rep, |_| {
             panic!("solver must not be invoked on unmodeled obligation")

@@ -12,6 +12,7 @@ mod methods_v4;
 pub mod opt;
 pub mod stdlib_ir;
 pub mod stdlib_v4;
+mod stdlib_v5;
 pub mod verify;
 
 use ia_ast::*;
@@ -183,6 +184,25 @@ pub enum BuiltinOp {
     ChanClose,
     ChanIsClosed,
     ChanFree,
+    // v0.5 Math, Compression, Process, Extended FS, Non-blocking HTTP
+    MathAbs,
+    MathSqrt,
+    MathFloor,
+    MathCeil,
+    MathSin,
+    MathCos,
+    MathTan,
+    MathPow,
+    MathLog,
+    MathExp,
+    GzipCompress,
+    GzipDecompress,
+    StdinReadLine,
+    CmdRun,
+    FsMkdir,
+    FsWalkDir,
+    FsIsDir,
+    HttpTryAccept,
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +298,7 @@ pub enum IrStmt {
         cond: IrExpr,
         msg: StrId,
     },
+    SourceLine(u32),
 }
 
 #[derive(Debug, Clone)]
@@ -535,6 +556,11 @@ impl<'a> Lowerer<'a> {
                         FormatPart::Expr(e) => {
                             first_owned |= segs == 0 && !matches!(cx.ty(e), Some(Ty::Str | Ty::Html));
                         }
+                        FormatPart::FormattedExpr(e, spec) => {
+                            let wide = stdlib_v5::parse_fmt_spec(spec).width > 0;
+                            first_owned |=
+                                segs == 0 && (wide || !matches!(cx.ty(e), Some(Ty::Str | Ty::Html)));
+                        }
                     }
                     segs += 1;
                 }
@@ -544,8 +570,16 @@ impl<'a> Lowerer<'a> {
             ExprKind::Call { callee, .. } => match &callee.kind {
                 ExprKind::Ident(n) => {
                     self.fresh_ret_fns.contains(n)
-                        || (matches!(n.as_str(), "i64_to_str" | "u64_to_str" | "f64_to_str" | "str_concat")
-                            && !self.fn_ids.contains_key(n))
+                        || (matches!(
+                            n.as_str(),
+                            "i64_to_str"
+                                | "u64_to_str"
+                                | "f64_to_str"
+                                | "str_concat"
+                                | "base64_encode"
+                                | "hex_encode"
+                                | "list_join"
+                        ) && !self.fn_ids.contains_key(n))
                 }
                 _ => false,
             },
@@ -1198,6 +1232,7 @@ impl<'a> Lowerer<'a> {
                     format!("{{\"result\":[{},{}]}}", ty_json(ok), ty_json(err))
                 }
                 Ty::List(t) => format!("{{\"list\":{}}}", ty_json(t)),
+                Ty::Set(t) => format!("{{\"set\":{}}}", ty_json(t)),
                 Ty::Tuple(ts) => {
                     let parts: Vec<String> = ts.iter().map(ty_json).collect();
                     format!("{{\"tuple\":[{}]}}", parts.join(","))
@@ -1463,6 +1498,35 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             .and_then(|m| m.get(&key))
             .or_else(|| self.lowerer.checked.call_resolutions.get(&key))
             .cloned()
+    }
+
+    fn resolved_call_args(&self, span: Span) -> Option<Vec<ia_typeck::ResolvedCallArg>> {
+        let key = (span.start, span.end);
+        self.lowerer
+            .checked
+            .fn_resolved_call_args
+            .get(&self.fn_name)
+            .and_then(|m| m.get(&key))
+            .or_else(|| self.lowerer.checked.resolved_call_args.get(&key))
+            .cloned()
+    }
+
+    fn lower_call_args_canonical(
+        &mut self,
+        span: Span,
+        args: &[Expr],
+        out: &mut Vec<IrStmt>,
+    ) -> Vec<IrExpr> {
+        if let Some(plan) = self.resolved_call_args(span) {
+            plan.into_iter()
+                .map(|slot| match slot {
+                    ia_typeck::ResolvedCallArg::CallerArg(i) => self.lower_expr(&args[i], out),
+                    ia_typeck::ResolvedCallArg::DefaultExpr(d) => self.lower_expr(&d, out),
+                })
+                .collect()
+        } else {
+            args.iter().map(|a| self.lower_expr(a, out)).collect()
+        }
     }
 
     fn nominal_resolution(&self, span: Span) -> Option<String> {
@@ -1869,6 +1933,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     fn lower_block_stmts(&mut self, block: &Block, out: &mut Vec<IrStmt>) -> Option<IrExpr> {
         self.push_scope();
         for stmt in &block.stmts {
+            if stmt.span.line > 0 {
+                out.push(IrStmt::SourceLine(stmt.span.line as u32));
+            }
             self.lower_stmt_in_block(stmt, block, out);
         }
         let res = block.tail_expr.as_ref().map(|e| {
@@ -1939,7 +2006,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         {
                             Some(DropAction::FreeList)
                         }
-                        Ty::Map(_, _)
+                        Ty::Map(_, _) | Ty::Set(_)
                             if is_owned_map_init(value)
                                 && !local_escapes_block(&self.esc_cx(), name, enclosing) =>
                         {
@@ -2646,6 +2713,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
             other if self.is_v2_builtin(other) => {
                 self.lower_v2_builtin(other, args, ty, out)
             }
+            other if self.is_v5_builtin(other) => {
+                self.lower_v5_builtin(other, args, ty, out)
+            }
             _ => IrExpr::ConstI64(0),
         }
     }
@@ -2679,6 +2749,14 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                                 out.push(IrStmt::SetLocal { local: l, value: sv });
                                 (IrExpr::LocalGet(l), true)
                             }
+                        }
+                        FormatPart::FormattedExpr(e, spec) => {
+                            let ety = self.expr_ty(e);
+                            let v = self.lower_expr(e, out);
+                            let sv = self.emit_formatted_value(v, &ety, spec, out);
+                            let owned = stdlib_v5::parse_fmt_spec(spec).width > 0
+                                || !matches!(ety, Ty::Str | Ty::Html);
+                            (sv, owned)
                         }
                     };
                     acc = Some(match acc {
@@ -3012,9 +3090,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         if let Some(&fid) = self.lowerer.fn_ids.get(&resolved_fn) {
                             let mut lowered_args = Vec::with_capacity(1 + args.len());
                             lowered_args.push(self.lower_expr(target, out));
-                            for a in args {
-                                lowered_args.push(self.lower_expr(a, out));
-                            }
+                            lowered_args.extend(self.lower_call_args_canonical(expr.span, args, out));
                             return IrExpr::Call {
                                 fn_id: fid,
                                 args: lowered_args,
@@ -3029,8 +3105,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if let Some(resolved_fn) = self.call_resolution(expr.span)
                     && let Some(&fid) = self.lowerer.fn_ids.get(&resolved_fn)
                 {
-                    let lowered_args: Vec<IrExpr> =
-                        args.iter().map(|a| self.lower_expr(a, out)).collect();
+                    let lowered_args = self.lower_call_args_canonical(expr.span, args, out);
                     return IrExpr::Call {
                         fn_id: fid,
                         args: lowered_args,
@@ -3428,23 +3503,47 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                         other if self.is_v2_builtin(other) => {
                             return self.lower_v2_builtin(other, args, &ty, out);
                         }
+                        other if self.is_v5_builtin(other) => {
+                            return self.lower_v5_builtin(other, args, &ty, out);
+                        }
                         _ => {
                             if let Some(&fid) = self.lowerer.fn_ids.get(fn_name) {
                                 let borrowed = self.lowerer.borrowed_params.get(fn_name).cloned();
                                 let mut temps = Vec::new();
-                                let mut lowered_args = Vec::with_capacity(args.len());
-                                for (i, a) in args.iter().enumerate() {
-                                    let v = self.lower_expr(a, out);
-                                    let owned_tmp = borrowed.as_ref().is_some_and(|b| b.get(i) == Some(&true))
-                                        && self.expr_ty(a) == Ty::Str
-                                        && self.is_fresh_str_init(a);
-                                    if owned_tmp {
-                                        let l = self.alloc_local("__arg_tmp", IrType::I64);
-                                        out.push(IrStmt::SetLocal { local: l, value: v });
-                                        temps.push(l);
-                                        lowered_args.push(IrExpr::LocalGet(l));
-                                    } else {
-                                        lowered_args.push(v);
+                                let mut lowered_args = Vec::new();
+                                if let Some(plan) = self.resolved_call_args(expr.span) {
+                                    for (i, slot) in plan.into_iter().enumerate() {
+                                        let expr_ref = match &slot {
+                                            ia_typeck::ResolvedCallArg::CallerArg(ci) => &args[*ci],
+                                            ia_typeck::ResolvedCallArg::DefaultExpr(d) => d.as_ref(),
+                                        };
+                                        let v = self.lower_expr(expr_ref, out);
+                                        let owned_tmp = borrowed.as_ref().is_some_and(|b| b.get(i) == Some(&true))
+                                            && self.expr_ty(expr_ref) == Ty::Str
+                                            && self.is_fresh_str_init(expr_ref);
+                                        if owned_tmp {
+                                            let l = self.alloc_local("__arg_tmp", IrType::I64);
+                                            out.push(IrStmt::SetLocal { local: l, value: v });
+                                            temps.push(l);
+                                            lowered_args.push(IrExpr::LocalGet(l));
+                                        } else {
+                                            lowered_args.push(v);
+                                        }
+                                    }
+                                } else {
+                                    for (i, a) in args.iter().enumerate() {
+                                        let v = self.lower_expr(a, out);
+                                        let owned_tmp = borrowed.as_ref().is_some_and(|b| b.get(i) == Some(&true))
+                                            && self.expr_ty(a) == Ty::Str
+                                            && self.is_fresh_str_init(a);
+                                        if owned_tmp {
+                                            let l = self.alloc_local("__arg_tmp", IrType::I64);
+                                            out.push(IrStmt::SetLocal { local: l, value: v });
+                                            temps.push(l);
+                                            lowered_args.push(IrExpr::LocalGet(l));
+                                        } else {
+                                            lowered_args.push(v);
+                                        }
                                     }
                                 }
                                 let call = IrExpr::Call {
@@ -3600,8 +3699,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 if let Some(resolved_fn) = self.call_resolution(expr.span)
                     && let Some(&fid) = self.lowerer.fn_ids.get(&resolved_fn)
                 {
-                    let lowered_args: Vec<IrExpr> =
-                        args.iter().map(|a| self.lower_expr(a, out)).collect();
+                    let lowered_args = self.lower_call_args_canonical(expr.span, args, out);
                     return IrExpr::Call {
                         fn_id: fid,
                         args: lowered_args,
@@ -3891,6 +3989,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             ev,
                             out,
                         ),
+                        Ty::Str => self.emit_str_slice_raw(tloc, sv, ev, out),
                         _ => IrExpr::ConstI64(0),
                     };
                 }
@@ -5068,6 +5167,7 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                 });
                 IrExpr::LocalGet(res)
             }
+            Ty::Set(elem_ty) => self.lower_set_eq(elem_ty, lv, rv, out),
             _ => IrExpr::BinOp {
                 op: IrBinOp::I64Eq,
                 lhs: Box::new(lv),
@@ -10286,7 +10386,7 @@ fn stmts_may_trap_or_call(stmts: &[IrStmt]) -> bool {
         }
         IrStmt::Loop(b) => stmts_may_trap_or_call(b),
         IrStmt::Return(Some(e)) => expr_may_trap_or_call(e),
-        IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue => false,
+        IrStmt::Return(None) | IrStmt::Break | IrStmt::Continue | IrStmt::SourceLine(_) => false,
     })
 }
 
@@ -10415,7 +10515,19 @@ fn is_owned_list_init(expr: &Expr) -> bool {
             ExprKind::Ident(n)
                 if matches!(
                     n.as_str(),
-                    "list_new" | "str_split" | "list_map" | "list_filter"
+                    "list_new"
+                        | "str_split"
+                        | "list_map"
+                        | "list_filter"
+                        | "list_sort"
+                        | "list_sort_by"
+                        | "list_reverse"
+                        | "list_dedup"
+                        | "list_take"
+                        | "list_skip"
+                        | "list_zip"
+                        | "list_enumerate"
+                        | "set_to_list"
                 )
         ),
         _ => false,
@@ -10426,7 +10538,10 @@ fn is_owned_map_init(expr: &Expr) -> bool {
     matches!(
         &expr.kind,
         ExprKind::Call { callee, .. }
-            if matches!(&callee.kind, ExprKind::Ident(n) if n == "map_new")
+            if matches!(
+                &callee.kind,
+                ExprKind::Ident(n) if matches!(n.as_str(), "map_new" | "set_new" | "set_union" | "set_intersect")
+            )
     )
 }
 
@@ -10615,7 +10730,7 @@ fn expr_escapes(cx: &EscCx, name: &str, expr: &Expr) -> bool {
         ExprKind::Ident(n) => n == name,
         ExprKind::FormatStr(parts) => parts.iter().any(|p| match p {
             FormatPart::Literal(_) => false,
-            FormatPart::Expr(e) => expr_escapes(cx, name, e),
+            FormatPart::Expr(e) | FormatPart::FormattedExpr(e, _) => expr_escapes(cx, name, e),
         }),
         // No operator overloading: binary ops copy or compare, never keep a direct operand.
         ExprKind::Binary { left, right, .. }

@@ -23,10 +23,12 @@ jobs:
         run: |
           cargo clippy --workspace --all-targets -- -D warnings
           cargo clippy -p ia-playground-wasm --target wasm32-unknown-unknown --all-targets -- -D warnings
-      - name: Run full workspace tests with zero warnings (including WASM == Cranelift parity, MCP, LSP, Dev Server)
+      - name: Build native runtime staticlib & run full workspace tests with zero warnings
         env:
           RUSTFLAGS: "-D warnings"
-        run: cargo test --workspace
+        run: |
+          cargo build -p ia-rt-native
+          cargo test --workspace
       - name: Build CLI and verify example binaries & contract fuzzing
         run: |
           cargo run -p ia-cli -- check examples/transfer.ia
@@ -36,7 +38,7 @@ jobs:
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/counter_mvu.ia
           cargo run -p ia-cli -- test --target both --fuzz 64 examples/systems_v2.ia
           cargo run -p ia-cli -- test --target both examples/multi_file_app
-          for f in examples/calculator_ui.ia examples/todo_ui.ia examples/tic_tac_toe_ui.ia examples/expense_tracker_ui.ia examples/json_api_server.ia examples/markdown_to_html.ia examples/cli_csv_analyzer.ia examples/kv_store.ia examples/concurrency_pipeline.ia examples/crypto_auth.ia examples/game_of_life.ia; do
+          for f in examples/calculator_ui.ia examples/todo_ui.ia examples/tic_tac_toe_ui.ia examples/expense_tracker_ui.ia examples/json_api_server.ia examples/markdown_to_html.ia examples/cli_csv_analyzer.ia examples/kv_store.ia examples/concurrency_pipeline.ia examples/crypto_auth.ia examples/game_of_life.ia examples/v5_production_showcase.ia examples/cli_sysadmin_tool.ia; do
             cargo run -p ia-cli -- fmt --check "$f"
             cargo run -p ia-cli -- test --target both --fuzz 64 "$f"
           done
@@ -46,6 +48,8 @@ jobs:
           cargo run -p ia-cli -- build --target native examples/systems_v2.ia -o /tmp/systems_v2
           /tmp/systems_v2
           cargo run -p ia-cli -- verify --json examples/transfer.ia
+          cargo run -p ia-cli -- verify examples/transfer.ia | grep -q "PROVED"
+          cargo run -p ia-cli -- wit examples/transfer.ia
           cargo run -p ia-cli -- verify examples/shapes_and_fib.ia
           cargo run -p ia-cli -- package examples/shapes_and_fib.ia --format macos-dmg --target aarch64-apple-darwin -o /tmp/shapes.dmg
           cargo run -p ia-cli -- package examples/shapes_and_fib.ia --format linux-deb -o /tmp/shapes.deb

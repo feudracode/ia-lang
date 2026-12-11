@@ -1,0 +1,54 @@
+fn summarize_extensions(paths: List<str>) -> List<str> [pure] {
+    let seen: Set<str> = set_new()
+    for p in paths {
+        if str_ends_with(p, ".ia") {
+            let _ = seen.insert("ia")
+        } else {
+            if str_ends_with(p, ".md") {
+                let _ = seen.insert("md")
+            } else {
+                let _ = seen.insert("other")
+            }
+        }
+    }
+    seen.to_list().sort()
+}
+
+fn format_audit_report(dir: str, total_files: i64, exts: List<str>) -> str [pure] {
+    let ext_list = exts.join(", ")
+    f"Audit [{dir:<12}] files={total_files:03} types=[{ext_list}]"
+}
+
+pub fn main() -> unit [io, fs] {
+    let target = "examples"
+    if fs_is_dir(target) {
+        match fs_walk_dir(target) {
+            ok(files) => {
+                let exts = summarize_extensions(files)
+                println(format_audit_report(target, files.len(), exts))
+            },
+            err(e) => println(f"walk error: {e}"),
+        }
+    } else {
+        let _ = fs_mkdir("tmp_ia_audit")
+        let created = fs_is_dir("tmp_ia_audit")
+        println(f"created tmp_ia_audit: {created}")
+    }
+    match cmd_run("rustc", ["--version"]) {
+        ok(res) => println(f"toolchain exit={res.0}: {str_trim(res.1)}"),
+        err(e) => println(f"cmd unavailable: {e}"),
+    }
+}
+
+test "summarize_extensions deduplicates and sorts deterministically" {
+    let sample = ["a.ia", "README.md", "b.ia", "notes.txt", "c.ia"]
+    let exts = summarize_extensions(sample)
+    assert exts.len() == 3
+    assert exts.join(",") == "ia,md,other"
+}
+
+test "audit report formatting and current directory check" {
+    let report = format_audit_report("src", 7, ["ia", "rs"])
+    assert report == "Audit [src         ] files=007 types=[ia, rs]"
+    assert fs_is_dir(".")
+}

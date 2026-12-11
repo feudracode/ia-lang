@@ -8,6 +8,7 @@ use ia_diagnostics::{Diagnostic, DiagnosticCategory, Span, SuggestedPatch};
 use ia_lexer::{Token, TokenKind};
 
 type TypeParamParseResult = Result<(Vec<String>, Vec<(String, Vec<String>)>), ()>;
+type ParsedCallArgs = Result<(Vec<Expr>, Vec<Option<String>>, Span), ()>;
 
 pub struct ParseResult {
     pub program: Program,
@@ -490,15 +491,24 @@ impl<'a> Parser<'a> {
                         kind: TypeExprKind::Named("Self".to_string()),
                         span: pstart,
                     },
+                    default: None,
                     span: pstart,
                 });
             } else {
                 self.expect(&TokenKind::Colon, "`:`")?;
                 let pty = self.parse_type_expr()?;
-                let pspan = pstart.merge(pty.span);
+                let mut pspan = pstart.merge(pty.span);
+                let default = if self.eat(&TokenKind::Eq) {
+                    let dexpr = self.parse_expr(true)?;
+                    pspan = pspan.merge(dexpr.span);
+                    Some(dexpr)
+                } else {
+                    None
+                };
                 params.push(Param {
                     name: pname,
                     ty: pty,
+                    default,
                     span: pspan,
                 });
             }
@@ -1315,20 +1325,14 @@ impl<'a> Parser<'a> {
                     if let Some(type_args) = self.try_parse_type_args()
                         && self.eat(&TokenKind::LParen)
                     {
-                        let mut args = Vec::new();
-                        while !matches!(self.cur().kind, TokenKind::RParen | TokenKind::Eof) {
-                            args.push(self.parse_expr(true)?);
-                            if !self.eat(&TokenKind::Comma) {
-                                break;
-                            }
-                        }
-                        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                        let (args, arg_names, end) = self.parse_call_args()?;
                         let span = expr.span.merge(end);
                         expr = Expr {
                             kind: ExprKind::Call {
                                 callee: Box::new(expr),
                                 type_args,
                                 args,
+                                arg_names,
                             },
                             span,
                         };
@@ -1340,20 +1344,14 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::LParen => {
                     self.advance();
-                    let mut args = Vec::new();
-                    while !matches!(self.cur().kind, TokenKind::RParen | TokenKind::Eof) {
-                        args.push(self.parse_expr(true)?);
-                        if !self.eat(&TokenKind::Comma) {
-                            break;
-                        }
-                    }
-                    let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+                    let (args, arg_names, end) = self.parse_call_args()?;
                     let span = expr.span.merge(end);
                     expr = Expr {
                         kind: ExprKind::Call {
                             callee: Box::new(expr),
                             type_args: Vec::new(),
                             args,
+                            arg_names,
                         },
                         span,
                     };
@@ -2082,6 +2080,28 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn parse_call_args(&mut self) -> ParsedCallArgs {
+        let mut args = Vec::new();
+        let mut arg_names = Vec::new();
+        while !matches!(self.cur().kind, TokenKind::RParen | TokenKind::Eof) {
+            if matches!(self.cur().kind, TokenKind::Ident(_))
+                && matches!(self.peek(1).kind, TokenKind::Colon)
+            {
+                let (aname, _) = self.expect_ident("argument name")?;
+                self.expect(&TokenKind::Colon, "`:`")?;
+                arg_names.push(Some(aname));
+            } else {
+                arg_names.push(None);
+            }
+            args.push(self.parse_expr(true)?);
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let end = self.expect(&TokenKind::RParen, "`)`")?.span;
+        Ok((args, arg_names, end))
+    }
+
     fn parse_fstring_parts(&mut self, raw: &str, span: Span) -> Result<Vec<FormatPart>, ()> {
         let mut parts = Vec::new();
         let mut lit = String::new();
@@ -2104,28 +2124,69 @@ impl<'a> Parser<'a> {
                 let expr_start_byte = cur_byte;
                 let expr_start_char = i;
                 let mut expr_src = String::new();
+                let mut fmt_spec: Option<String> = None;
                 let mut depth = 1usize;
+                let mut paren_depth = 0usize;
+                let mut bracket_depth = 0usize;
                 let mut in_str = false;
                 while i < chars.len() && depth > 0 {
                     let ch = chars[i];
                     if ch == '"' {
                         in_str = !in_str;
-                        expr_src.push(ch);
+                        if let Some(ref mut spec) = fmt_spec {
+                            spec.push(ch);
+                        } else {
+                            expr_src.push(ch);
+                        }
                     } else if ch == '\\' && in_str {
-                        expr_src.push(ch);
+                        if let Some(ref mut spec) = fmt_spec {
+                            spec.push(ch);
+                        } else {
+                            expr_src.push(ch);
+                        }
                         if i + 1 < chars.len() {
                             cur_byte += ch.len_utf8();
                             i += 1;
-                            expr_src.push(chars[i]);
+                            if let Some(ref mut spec) = fmt_spec {
+                                spec.push(chars[i]);
+                            } else {
+                                expr_src.push(chars[i]);
+                            }
                         }
                     } else if ch == '{' && !in_str {
                         depth += 1;
-                        expr_src.push(ch);
-                    } else if ch == '}' && !in_str {
-                        depth -= 1;
-                        if depth > 0 {
+                        if fmt_spec.is_none() {
                             expr_src.push(ch);
                         }
+                    } else if ch == '}' && !in_str {
+                        depth -= 1;
+                        if depth > 0 && fmt_spec.is_none() {
+                            expr_src.push(ch);
+                        }
+                    } else if ch == '(' && !in_str {
+                        paren_depth += 1;
+                        if let Some(ref mut spec) = fmt_spec { spec.push(ch); } else { expr_src.push(ch); }
+                    } else if ch == ')' && !in_str {
+                        paren_depth = paren_depth.saturating_sub(1);
+                        if let Some(ref mut spec) = fmt_spec { spec.push(ch); } else { expr_src.push(ch); }
+                    } else if ch == '[' && !in_str {
+                        bracket_depth += 1;
+                        if let Some(ref mut spec) = fmt_spec { spec.push(ch); } else { expr_src.push(ch); }
+                    } else if ch == ']' && !in_str {
+                        bracket_depth = bracket_depth.saturating_sub(1);
+                        if let Some(ref mut spec) = fmt_spec { spec.push(ch); } else { expr_src.push(ch); }
+                    } else if ch == ':'
+                        && !in_str
+                        && fmt_spec.is_none()
+                        && depth == 1
+                        && paren_depth == 0
+                        && bracket_depth == 0
+                        && !(i + 1 < chars.len() && chars[i + 1] == ':')
+                        && !(i > expr_start_char && chars[i - 1] == ':')
+                    {
+                        fmt_spec = Some(String::new());
+                    } else if let Some(ref mut spec) = fmt_spec {
+                        spec.push(ch);
                     } else {
                         expr_src.push(ch);
                     }
@@ -2184,7 +2245,11 @@ impl<'a> Parser<'a> {
                     self.diagnostics.push(d);
                 }
                 let expr = expr_res?;
-                parts.push(FormatPart::Expr(expr));
+                if let Some(spec) = fmt_spec {
+                    parts.push(FormatPart::FormattedExpr(expr, spec.trim().to_string()));
+                } else {
+                    parts.push(FormatPart::Expr(expr));
+                }
             } else if chars[i] == '}' {
                 if i + 1 < chars.len() && chars[i + 1] == '}' {
                     lit.push('}');

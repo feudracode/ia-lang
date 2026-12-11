@@ -739,6 +739,27 @@ int64_t ia_rt_sleep_ms(int64_t ms) {
     return 0;
 }
 
+double ia_rt_math_sin(double x) { return sin(x); }
+double ia_rt_math_cos(double x) { return cos(x); }
+double ia_rt_math_tan(double x) { return tan(x); }
+double ia_rt_math_pow(double a, double b) { return pow(a, b); }
+double ia_rt_math_log(double x) { return log(x); }
+double ia_rt_math_exp(double x) { return exp(x); }
+int64_t ia_rt_gzip_compress(int64_t s) { (void)s; return ia_alloc_tagged_1(1, ia_alloc_cstr("gzip requires ia_rt_native")); }
+int64_t ia_rt_gzip_decompress(int64_t b) { (void)b; return ia_alloc_tagged_1(1, ia_alloc_cstr("gzip requires ia_rt_native")); }
+int64_t ia_rt_stdin_read_line(void) {
+    char buf[4096];
+    if (!fgets(buf, sizeof(buf), stdin)) return ia_alloc_tagged_1(1, ia_alloc_cstr("eof"));
+    size_t n = strlen(buf);
+    while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r')) buf[--n] = '\0';
+    return ia_alloc_tagged_1(0, ia_alloc_str_bytes(buf, n));
+}
+int64_t ia_rt_cmd_run(int64_t prog, int64_t args) { (void)prog; (void)args; return ia_alloc_tagged_1(1, ia_alloc_cstr("cmd_run requires ia_rt_native")); }
+int64_t ia_rt_fs_mkdir(int64_t p) { (void)p; return ia_alloc_tagged_1(1, ia_alloc_cstr("fs_mkdir requires ia_rt_native")); }
+int64_t ia_rt_fs_walk_dir(int64_t p) { (void)p; return ia_alloc_tagged_1(1, ia_alloc_cstr("fs_walk_dir requires ia_rt_native")); }
+int64_t ia_rt_fs_is_dir(int64_t p) { (void)p; return 0; }
+int64_t ia_rt_http_try_accept(int64_t srv) { (void)srv; return ia_alloc_none(); }
+
 int64_t ia_rt_str_eq(int64_t a, int64_t b) {
     if (a == b) return 1;
     if (!a || !b) return 0;

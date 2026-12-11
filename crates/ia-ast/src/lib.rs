@@ -146,6 +146,8 @@ pub enum Contract {
 pub struct Param {
     pub name: String,
     pub ty: TypeExpr,
+    #[serde(default)]
+    pub default: Option<Expr>,
     pub span: Span,
 }
 
@@ -472,6 +474,7 @@ pub enum PatternKind {
 pub enum FormatPart {
     Literal(String),
     Expr(Expr),
+    FormattedExpr(Expr, String),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -502,6 +505,8 @@ pub enum ExprKind {
         callee: Box<Expr>,
         type_args: Vec<TypeExpr>,
         args: Vec<Expr>,
+        #[serde(default)]
+        arg_names: Vec<Option<String>>,
     },
     Closure {
         params: Vec<(String, Option<TypeExpr>)>,

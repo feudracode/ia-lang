@@ -4,6 +4,9 @@
 //! function signatures, explicit effects, and contracts—cutting LLM context
 //! token usage by 5x–10x on multi-file repositories.
 
+pub mod wit;
+pub use wit::emit_wit;
+
 use ia_ast::{fmt_ast::format_type_expr, Attr, Contract, Item, Program};
 
 fn format_attr_prefix(attrs: &[Attr]) -> String {
@@ -19,6 +22,21 @@ fn format_attr_prefix(attrs: &[Attr]) -> String {
         s.push(' ');
     }
     s
+}
+
+fn format_surface_param(p: &ia_ast::Param) -> String {
+    if p.name == "self" {
+        "self".into()
+    } else if let Some(ref def) = p.default {
+        format!(
+            "{}: {} = {}",
+            p.name,
+            format_type_expr(&p.ty),
+            ia_ast::fmt_ast::format_expr_inline(def)
+        )
+    } else {
+        format!("{}: {}", p.name, format_type_expr(&p.ty))
+    }
 }
 
 #[derive(Default)]
@@ -193,11 +211,7 @@ pub fn extract_surface(module_name: &str, program: &Program, opts: &SurfaceOptio
                 } else {
                     format!("<{}>", f.type_params.join(", "))
                 };
-                let params: Vec<String> = f
-                    .params
-                    .iter()
-                    .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
-                    .collect();
+                let params: Vec<String> = f.params.iter().map(format_surface_param).collect();
                 let ret = f
                     .return_type
                     .as_ref()

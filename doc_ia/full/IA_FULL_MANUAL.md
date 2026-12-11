@@ -1,7 +1,7 @@
-# IA (`.ia`) v0.4 — Complete AI Coding Manual (Full)
+# IA (`.ia`) v0.5 — Complete AI Coding Manual (Full)
 
 > **Single-file exhaustive coding reference for AI assistants.**
-> Feed this entire file to an LLM so it knows every syntax rule, type, receiver method, stdlib API, effect, contract, `async`/`await`, `dyn Trait`, `@repr(C)`/FFI, SQLite, HTTP/TLS/WebSockets, regex, dates, Elm/MVU web UI, CLI/packaging command, diagnostic code, and pitfall in IA v0.4.
+> Feed this entire file to an LLM so it knows every syntax rule, type, receiver method, stdlib API, effect, contract, `async`/`await`, `dyn Trait`, `@repr(C)`/FFI, SQLite, HTTP/TLS/WebSockets, regex, dates, `Set<T>`, Base64/Hex/Gzip, `math_*`, Elm/MVU web UI, WIT/CLI/packaging command, diagnostic code, and pitfall in IA v0.5.
 >
 > Looking for a low-token condensed manual instead? See [`doc_ia/lite/IA_LITE_MANUAL.md`](../lite/IA_LITE_MANUAL.md).
 
@@ -1525,3 +1525,18 @@ test "async csv normalizer" {
     assert out == "alpha|beta|gamma"
 }
 ```
+
+---
+
+## v0.5 Additions (Ergonomics, `Set<T>`, Stdlib & Tooling)
+
+- **Default & Named Parameters**: `fn cfg(host: str, port: i64 = 8080) -> str [pure] { f"{host}:{port}" }` -> `cfg("ia.dev")` or `cfg(port: 443, host: "ia.dev")`. Non-defaults must come before defaults (`E0106`).
+- **f-string Format Specifiers**: `:.Nf` (`f"{x:.2f}"`), `:x` / `:X` (hex), `:b` (binary), `:d`, `:0N` (zero-pad), `:<N` / `:>N` / `:^N` (left/right/center align).
+- **`Set<T>` (`[pure]`)**: `let s: Set<i64> = set_new()`, `.insert(v) -> bool`, `.remove(v) -> bool`, `.contains(v) -> bool`, `.len() -> i64`, `.is_empty() -> bool`, `.to_list() -> List<T>`, `.union(other)`, `.intersect(other)`.
+- **Functional `List<T>`, `Slice<T>` & `str` Slicing (`[pure]`)**: `.sort()`, `.sort_by(|a, b| a - b)`, `.dedup()`, `.take(n)`, `.skip(n)`, `.zip(other)`, `.enumerate()`, `.sum()`, `.join(sep)`, `arr[a..b].to_list()`, `s[a..b]`.
+- **Concurrency Safety (`E0405`)**: `spawn(|| ...)` statically rejects capturing non-`Send` handles (`Rc<T>`, `Arena`).
+- **New Stdlib**:
+  - `[pure]` Math: `math_abs`, `math_sqrt`, `math_floor`, `math_ceil`, `math_round`, `math_sin`, `math_cos`, `math_tan`, `math_pow`, `math_log`, `math_exp`, `math_min`, `math_max`, `math_clamp`, `math_pi`, `math_e`.
+  - `[pure]` Encoding/Compression: `base64_encode`, `base64_decode`, `hex_encode`, `hex_decode`, `gzip_compress`, `gzip_decompress`.
+  - `[io]` / `[fs]` / `[net]`: `stdin_read_line()`, `cmd_run(prog, args) -> Result<(i64, str, str), str>`, `fs_mkdir(path)`, `fs_walk_dir(path)`, `fs_is_dir(path)`, `http_try_accept(srv) -> Option<i64>`.
+- **Tooling**: `ia wit <file.ia>` (Component Model WIT), `ia self-install` (permanent PATH + double-click install), per-statement DWARF `--debug` lines, `.ia/cache/` incremental AST cache, Pro LSP (`references`, `rename`, `inlayHint`, `signatureHelp`, `codeLens`), full-feature `ia-rt-native` staticlib for native AOT builds.

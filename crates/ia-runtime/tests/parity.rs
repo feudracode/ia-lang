@@ -2210,3 +2210,154 @@ fn closure_bare_return_with_inferred_value_type_is_rejected() {
     );
     assert_eq!(out.stdout, "30\n");
 }
+
+#[test]
+fn aot_staticlib_full_features_roundtrip() {
+    assert!(
+        ia_codegen_cranelift::find_ia_rt_native_lib().is_some(),
+        "ia_rt_native staticlib must be built before running aot_staticlib_full_features_roundtrip"
+    );
+    let tmp_dir = std::env::temp_dir().join(format!("ia_aot_v5_{}", std::process::id()));
+    let sub_dir = tmp_dir.join("nested").join("dir");
+    let sub_str = sub_dir.to_string_lossy().replace('\\', "/");
+    let src = format!(
+        r#"
+pub fn main() [io, fs, net] {{
+    match db_open(":memory:") {{
+        ok(db) => {{
+            let _c = db_exec(db, "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT)")
+            let _i = db_exec_params(db, "INSERT INTO items (name) VALUES (?)", ["alpha"])
+            match db_query(db, "SELECT name FROM items") {{
+                ok(rows) => println(f"db={{rows}}"),
+                err(e) => println(f"db_err={{e}}"),
+            }}
+            db_close(db)
+        }},
+        err(e) => println(f"open_err={{e}}"),
+    }}
+    match gzip_compress("hello gzip ia") {{
+        ok(buf) => match gzip_decompress(buf) {{
+            ok(plain) => println(f"gz={{plain}}"),
+            err(e) => println(f"gzd_err={{e}}"),
+        }},
+        err(e) => println(f"gzc_err={{e}}"),
+    }}
+    let m = math_round(math_pow(2.0, 3.0) + math_sin(0.0))
+    println(f"math={{m:.1}}")
+    let _mk = fs_mkdir("{sub_str}")
+    println(f"dir={{fs_is_dir("{sub_str}")}}")
+    match http_listen("127.0.0.1:0") {{
+        ok(srv) => {{
+            let acc = http_try_accept(srv)
+            println(f"try_acc={{acc.is_none()}}")
+            http_close(srv)
+        }},
+        err(e) => println(f"http_err={{e}}"),
+    }}
+}}
+"#
+    );
+    let (prog, checked, diags) = check_source(&src);
+    assert!(diags.is_empty(), "diags: {diags:#?}");
+    let ir = ia_ir::lower(&prog, &checked);
+    let obj = ia_codegen_cranelift::compile_object(&ir).expect("compile_object");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let raw_bin = tmp_dir.join("aot_v5_test");
+    let bin = ia_codegen_cranelift::link_native_executable(&obj, &raw_bin).expect("link AOT");
+    let out = std::process::Command::new(&bin)
+        .output()
+        .expect("run AOT binary");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert!(
+        out.status.success(),
+        "status={} stderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n");
+    assert_eq!(
+        stdout,
+        "db=[{\"name\":\"alpha\"}]\ngz=hello gzip ia\nmath=8.0\ndir=true\ntry_acc=true\n"
+    );
+}
+
+#[test]
+fn v5_showcase_and_sysadmin_examples_pass_parity() {
+    for (name, src) in [
+        (
+            "v5_production_showcase.ia",
+            include_str!("../../../examples/v5_production_showcase.ia"),
+        ),
+        (
+            "cli_sysadmin_tool.ia",
+            include_str!("../../../examples/cli_sysadmin_tool.ia"),
+        ),
+    ] {
+        let (prog, checked, diags) = check_source(src);
+        assert!(diags.is_empty(), "{name} diagnostics: {diags:#?}");
+        let ir = ia_ir::lower(&prog, &checked);
+        let test_names: Vec<String> = ir
+            .tests
+            .iter()
+            .map(|t| t.export_name.clone())
+            .collect();
+        assert!(!test_names.is_empty(), "{name} should have inline tests");
+        for tn in test_names {
+            let outcome = run_parity(&ir, &tn).expect("parity test failed");
+            assert!(
+                outcome.trap.is_none(),
+                "{name} test `{tn}` trapped: {:?}",
+                outcome.trap
+            );
+        }
+        if name == "v5_production_showcase.ia" {
+            let out = run_parity(&ir, "main").expect("main parity");
+            assert_eq!(
+                out.stdout,
+                "Showcase: [0015] hex=f HEX=F Cloud    $49.90\nResult code = 8\n"
+            );
+        }
+    }
+}
+
+#[test]
+fn v5_negative_diagnostics_default_params_send_and_fmt_spec() {
+    // E0106: non-default parameter after default parameter
+    let (_, _, d1) = check_source("fn bad(a: i64 = 1, b: i64) -> i64 [pure] { a + b }");
+    assert!(
+        d1.iter().any(|d| d.code == "E0106"),
+        "expected E0106 for non-default after default, got {d1:#?}"
+    );
+
+    // E0405: capturing non-Send Rc<T> or Arena inside `spawn`
+    let (_, _, d2) = check_source(
+        r#"
+fn worker() -> () [pure] {
+    let r = rc_new(42)
+    let _t = spawn(|| {
+        let _x = rc_get(r)
+        0
+    })
+}
+"#,
+    );
+    assert!(
+        d2.iter().any(|d| d.code == "E0405"),
+        "expected E0405 for Rc capture in spawn, got {d2:#?}"
+    );
+
+    // E0204: invalid f-string format specifier
+    let (_, _, d3) = check_source(
+        r#"
+fn bad_fmt(s: str) -> str [pure] {
+    f"{s:.2f}"
+}
+"#,
+    );
+    assert!(
+        d3.iter().any(|d| d.code == "E0204"),
+        "expected E0204 for :.2f on str, got {d3:#?}"
+    );
+}
+
+

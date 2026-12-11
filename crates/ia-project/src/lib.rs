@@ -3,6 +3,7 @@
 //! Filesystem I/O lives in this crate (outside the 8 OS-free compiler crates so
 //! the browser WASM Playground remains 100% OS-independent).
 
+pub mod cache;
 pub mod pkg;
 pub use pkg::{
     fetch_git_dependency, install_dependencies, is_semver_constraint, parse_dependency_specs,
@@ -207,10 +208,12 @@ pub fn load_from_path_with_options(
         .map(|m| m.dependencies.clone())
         .unwrap_or_default();
 
-    let mut loaded = resolve_with_loader_opts(
+    let cache_dir = project_root.as_ref().map(|r| r.join(".ia").join("cache"));
+    let mut loaded = resolve_with_loader_internal(
         &entry_file,
         &entry_source,
         include_local_tests,
+        cache_dir.as_deref(),
         |mod_path, from_file| {
             let mut searched = Vec::new();
             let mut candidates = Vec::new();
@@ -269,6 +272,19 @@ pub fn resolve_with_loader_opts<F>(
     entry_file: &str,
     entry_source: &str,
     include_dep_tests: bool,
+    loader: F,
+) -> LoadedProject
+where
+    F: FnMut(&[String], &str) -> Result<(String, String), Vec<String>>,
+{
+    resolve_with_loader_internal(entry_file, entry_source, include_dep_tests, None, loader)
+}
+
+fn resolve_with_loader_internal<F>(
+    entry_file: &str,
+    entry_source: &str,
+    include_dep_tests: bool,
+    cache_dir: Option<&Path>,
     mut loader: F,
 ) -> LoadedProject
 where
@@ -277,6 +293,7 @@ where
     let mut resolver = ModuleResolver {
         loader: &mut loader,
         include_dep_tests,
+        cache_dir,
         sources: HashMap::new(),
         diagnostics: Vec::new(),
         loaded_modules: HashMap::new(),
@@ -327,6 +344,7 @@ struct ProcessedModule {
 struct ModuleResolver<'a, F> {
     loader: &'a mut F,
     include_dep_tests: bool,
+    cache_dir: Option<&'a Path>,
     sources: HashMap<String, String>,
     diagnostics: Vec<Diagnostic>,
     loaded_modules: HashMap<String, ProcessedModule>,
@@ -351,7 +369,15 @@ where
         }
         self.loading_stack.push(canonical.clone());
 
-        let parsed = ia_parser::parse(source, file);
+        let parsed = if let Some(program) = cache::load_cached_program(self.cache_dir, file, source) {
+            ia_parser::ParseResult { program, diagnostics: Vec::new() }
+        } else {
+            let p = ia_parser::parse(source, file);
+            if p.diagnostics.is_empty() {
+                cache::save_cached_program(self.cache_dir, file, source, &p.program);
+            }
+            p
+        };
         self.diagnostics.extend(parsed.diagnostics);
 
         let mut pub_items = HashSet::new();
@@ -675,6 +701,7 @@ fn rewrite_module_calls_in_expr(expr: &mut Expr, aliases: &HashMap<String, HashS
                 expr.kind = ExprKind::Call {
                     callee,
                     type_args: moved_targs,
+                    arg_names: Vec::new(),
                     args: moved_args,
                 };
             }
@@ -755,7 +782,7 @@ fn rewrite_module_calls_in_expr(expr: &mut Expr, aliases: &HashMap<String, HashS
         }
         ExprKind::FormatStr(parts) => {
             for p in parts {
-                if let FormatPart::Expr(e) = p {
+                if let FormatPart::Expr(e) | FormatPart::FormattedExpr(e, _) = p {
                     rewrite_module_calls_in_expr(e, aliases);
                 }
             }
@@ -845,6 +872,9 @@ fn rename_fn_decl(f: &mut FnDecl, map: &HashMap<String, String>) {
     for p in &mut f.params {
         locals.insert(p.name.clone());
         rename_type_expr(&mut p.ty, map);
+        if let Some(def) = &mut p.default {
+            rename_expr(def, map, &locals);
+        }
     }
     if let Some(rt) = &mut f.return_type {
         rename_type_expr(rt, map);
@@ -994,6 +1024,7 @@ fn rename_expr(expr: &mut Expr, map: &HashMap<String, String>, locals: &HashSet<
             callee,
             type_args,
             args,
+            ..
         } => {
             rename_expr(callee, map, locals);
             for t in type_args {
@@ -1102,7 +1133,7 @@ fn rename_expr(expr: &mut Expr, map: &HashMap<String, String>, locals: &HashSet<
         }
         ExprKind::FormatStr(parts) => {
             for p in parts {
-                if let FormatPart::Expr(e) = p {
+                if let FormatPart::Expr(e) | FormatPart::FormattedExpr(e, _) = p {
                     rename_expr(e, map, locals);
                 }
             }

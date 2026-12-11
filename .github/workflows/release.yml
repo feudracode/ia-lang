@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version label for artifacts (e.g. v0.4.0)"
+        description: "Version label for artifacts (e.g. v0.5.0)"
         required: false
-        default: "0.4.0"
+        default: "0.5.0"
 
 permissions:
   contents: write
@@ -42,8 +42,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build release `ia` CLI
-        run: cargo build --release -p ia-cli
+      - name: Build release `ia` CLI & native runtime staticlib
+        run: cargo build --release -p ia-rt-native -p ia-cli
 
       - name: Package `ia` compiler binary & sample distributable apps (Unix)
         if: runner.os != 'Windows'
@@ -53,14 +53,14 @@ jobs:
           mkdir -p release_artifacts
           RAW_VER="${GITHUB_REF_NAME}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            RAW_VER="${{ github.event.inputs.tag || '0.4.0' }}"
+            RAW_VER="${{ github.event.inputs.tag || '0.5.0' }}"
           fi
           VER="${RAW_VER#v}"
           VER="${VER#V}"
-          if [ -z "$VER" ]; then VER="0.4.0"; fi
+          if [ -z "$VER" ]; then VER="0.5.0"; fi
           BIN="target/release/ia"
           cp "$BIN" "release_artifacts/ia-${{ matrix.label }}"
-          tar -czf "release_artifacts/ia-${VER}-${{ matrix.label }}.tar.gz" -C target/release ia
+          tar -czf "release_artifacts/ia-${VER}-${{ matrix.label }}.tar.gz" -C target/release ia libia_rt_native.a
           if [ "${{ runner.os }}" = "macOS" ]; then
             "$BIN" package examples/shapes_and_fib.ia --format macos-app --name IA-Demo --version "$VER" -o "release_artifacts/IA-Demo-${VER}-${{ matrix.label }}.app"
             "$BIN" package examples/shapes_and_fib.ia --format macos-dmg --name IA-Demo --version "$VER" -o "release_artifacts/IA-Demo-${VER}-${{ matrix.label }}.dmg"
@@ -82,12 +82,12 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force -Path release_artifacts | Out-Null
-          $rawVer = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag || '0.4.0' }}" } else { $env:GITHUB_REF_NAME }
+          $rawVer = if ("${{ github.event_name }}" -eq "workflow_dispatch") { "${{ github.event.inputs.tag || '0.5.0' }}" } else { $env:GITHUB_REF_NAME }
           $ver = $rawVer.TrimStart('v', 'V')
-          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.4.0" }
+          if ([string]::IsNullOrWhiteSpace($ver)) { $ver = "0.5.0" }
           $bin = "target\release\ia.exe"
           Copy-Item $bin "release_artifacts\ia-${{ matrix.label }}.exe"
-          Compress-Archive -Path $bin, "README.md", "LICENSE" -DestinationPath "release_artifacts\ia-$ver-${{ matrix.label }}.zip" -Force
+          Compress-Archive -Path $bin, "target\release\ia_rt_native.lib", "README.md", "LICENSE" -DestinationPath "release_artifacts\ia-$ver-${{ matrix.label }}.zip" -Force
           & $bin package examples/shapes_and_fib.ia --format windows-zip --name IA-Demo --version $ver -o "release_artifacts\IA-Demo-$ver-${{ matrix.label }}.zip"
           Get-ChildItem release_artifacts
 

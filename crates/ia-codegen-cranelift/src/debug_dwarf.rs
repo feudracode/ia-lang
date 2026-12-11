@@ -120,13 +120,16 @@ impl Writer for DwarfWriter {
     }
 }
 
+/// `(name, sym_id, line, col, code_size, [(offset, line)])`
+pub type DwarfFnSymbol = (String, SymbolId, u32, u32, u32, Vec<(u32, u32)>);
+
 /// Append DWARF v4 debug sections (`.debug_info`, `.debug_abbrev`, `.debug_line`, `.debug_str`)
 /// to a Cranelift `object::write::Object` describing all user functions and their IA source locations.
 pub fn emit_dwarf_sections(
     obj: &mut Object<'_>,
     ir_module: &IrModule,
     source_file: &str,
-    fn_symbols: &[(String, SymbolId, u32, u32, u32)], // (name, sym_id, line, col, code_size)
+    fn_symbols: &[DwarfFnSymbol],
 ) -> Result<(), String> {
     let encoding = Encoding {
         format: Format::Dwarf32,
@@ -163,7 +166,7 @@ pub fn emit_dwarf_sections(
         let root_entry = dwarf.unit.get_mut(root);
         root_entry.set(
             gimli::DW_AT_producer,
-            AttributeValue::String(b"ia-lang 0.4 Cranelift".to_vec()),
+            AttributeValue::String(b"ia-lang 0.5 Cranelift".to_vec()),
         );
         root_entry.set(
             gimli::DW_AT_name,
@@ -180,7 +183,7 @@ pub fn emit_dwarf_sections(
     }
 
     let _ = ir_module;
-    for (idx, (fname, _sym_id, line, col, code_size)) in fn_symbols.iter().enumerate() {
+    for (idx, (fname, _sym_id, line, col, code_size, line_rows)) in fn_symbols.iter().enumerate() {
         let line_num = (*line).max(1) as u64;
         let col_num = (*col).max(1) as u64;
         let size = (*code_size).max(1) as u64;
@@ -207,11 +210,23 @@ pub fn emit_dwarf_sections(
             symbol: idx,
             addend: 0,
         }));
-        line_program.row().file = file_id;
-        line_program.row().line = line_num;
-        line_program.row().column = col_num;
-        line_program.row().address_offset = 0;
-        line_program.generate_row();
+        if line_rows.is_empty() {
+            line_program.row().file = file_id;
+            line_program.row().line = line_num;
+            line_program.row().column = col_num;
+            line_program.row().address_offset = 0;
+            line_program.generate_row();
+        } else {
+            for &(off, row_line) in line_rows {
+                if u64::from(off) < size {
+                    line_program.row().file = file_id;
+                    line_program.row().line = u64::from(row_line.max(1));
+                    line_program.row().column = col_num;
+                    line_program.row().address_offset = u64::from(off);
+                    line_program.generate_row();
+                }
+            }
+        }
         line_program.end_sequence(size);
     }
 
@@ -260,12 +275,12 @@ pub fn emit_dwarf_sections(
         for reloc in &writer.relocs {
             match reloc.target {
                 DwarfRelocTarget::FuncSymbol(idx) => {
-                    if let Some(&(_, sym_id, _, _, _)) = fn_symbols.get(idx) {
+                    if let Some((_, sym_id, _, _, _, _)) = fn_symbols.get(idx) {
                         obj.add_relocation(
                             sec_id,
                             Relocation {
                                 offset: reloc.offset,
-                                symbol: sym_id,
+                                symbol: *sym_id,
                                 addend: reloc.addend,
                                 flags: RelocationFlags::Generic {
                                     kind: RelocationKind::Absolute,
@@ -307,4 +322,86 @@ pub fn emit_dwarf_sections(
     })?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ia_ir::{FnId, IrExpr, IrFunction, IrLocal, IrStmt, IrType, LocalId};
+    use object::{Object as _, ObjectSection as _};
+
+    #[test]
+    fn emits_per_statement_dwarf_line_rows() {
+        let ir = IrModule {
+            strings: Vec::new(),
+            extern_fns: Vec::new(),
+            fn_table: Vec::new(),
+            tests: Vec::new(),
+            main_fn: None,
+            has_mvu: false,
+            opt_stats: ia_ir::opt::OptStats::default(),
+            functions: vec![IrFunction {
+                id: FnId(0),
+                name: "multi_line".into(),
+                exported: true,
+                params: vec![IrLocal { id: LocalId(0), name: "x".into(), ty: IrType::I64 }],
+                locals: vec![
+                    IrLocal { id: LocalId(1), name: "a".into(), ty: IrType::I64 },
+                    IrLocal { id: LocalId(2), name: "b".into(), ty: IrType::I64 },
+                ],
+                stack_slots: Vec::new(),
+                source_file: "multi.ia".into(),
+                source_line: 10,
+                source_col: 1,
+                ret_ty: IrType::I64,
+                body: vec![
+                    IrStmt::SourceLine(11),
+                    IrStmt::Expr(IrExpr::Builtin {
+                        op: ia_ir::BuiltinOp::PrintI64,
+                        args: vec![IrExpr::LocalGet(LocalId(0))],
+                    }),
+                    IrStmt::SourceLine(12),
+                    IrStmt::Expr(IrExpr::Builtin {
+                        op: ia_ir::BuiltinOp::PrintI64,
+                        args: vec![IrExpr::BinOp {
+                            op: ia_ir::IrBinOp::I64Add,
+                            lhs: Box::new(IrExpr::LocalGet(LocalId(0))),
+                            rhs: Box::new(IrExpr::ConstI64(1)),
+                        }],
+                    }),
+                    IrStmt::SourceLine(13),
+                    IrStmt::Return(Some(IrExpr::BinOp {
+                        op: ia_ir::IrBinOp::I64Mul,
+                        lhs: Box::new(IrExpr::LocalGet(LocalId(0))),
+                        rhs: Box::new(IrExpr::ConstI64(2)),
+                    })),
+                ],
+            }],
+        };
+
+        let obj_bytes = crate::compile_object_for_target(&ir, None, "multi.ia", true)
+            .expect("compile_object_for_target");
+        let parsed = object::File::parse(&*obj_bytes).expect("parse object");
+        let line_sec = parsed
+            .sections()
+            .find(|s| s.name().map(|n| n.ends_with("debug_line")).unwrap_or(false))
+            .expect("debug_line section present");
+        let data = line_sec.data().expect("debug_line bytes");
+        assert!(!data.is_empty());
+
+        let debug_line = gimli::DebugLine::new(data, gimli::LittleEndian);
+        let prog = debug_line
+            .program(gimli::DebugLineOffset(0), 8, None, None)
+            .expect("parse DWARF line program");
+        let mut lines = Vec::new();
+        let mut rows = prog.rows();
+        while let Ok(Some((_, row))) = rows.next_row() {
+            if let Some(ln) = row.line() {
+                lines.push(ln.get());
+            }
+        }
+        assert!(lines.contains(&11), "expected line 11 in {lines:?}");
+        assert!(lines.contains(&12), "expected line 12 in {lines:?}");
+        assert!(lines.contains(&13), "expected line 13 in {lines:?}");
+    }
 }

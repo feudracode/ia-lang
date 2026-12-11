@@ -151,6 +151,36 @@ export async function instantiateIaWasm(wasmBytes) {
       sleep_ms() {
         return 0n;
       },
+      math_sin(x) { return Math.sin(x); },
+      math_cos(x) { return Math.cos(x); },
+      math_tan(x) { return Math.tan(x); },
+      math_pow(a, b) { return Math.pow(a, b); },
+      math_log(x) { return Math.log(x); },
+      math_exp(x) { return Math.exp(x); },
+      gzip_compress() {
+        return writeSandboxErr(instanceRef, "gzip unavailable in browser sandbox");
+      },
+      gzip_decompress() {
+        return writeSandboxErr(instanceRef, "gzip unavailable in browser sandbox");
+      },
+      stdin_read_line() {
+        return writeSandboxErr(instanceRef, "stdin unavailable in browser sandbox");
+      },
+      cmd_run() {
+        return writeSandboxErr(instanceRef, "subprocesses unavailable in browser sandbox");
+      },
+      fs_mkdir() {
+        return writeSandboxErr(instanceRef, "filesystem write unavailable in browser sandbox");
+      },
+      fs_walk_dir() {
+        return writeSandboxErr(instanceRef, "filesystem walk unavailable in browser sandbox");
+      },
+      fs_is_dir() {
+        return 0n;
+      },
+      http_try_accept() {
+        return writeSandboxNone(instanceRef);
+      },
       net_http_put() {
         return writeSandboxErr(instanceRef, "raw sockets unavailable in browser sandbox");
       },
@@ -470,6 +500,16 @@ function readTypedValue(memory, view, slotAddr, ty, meta) {
     }
     return { kind: "list", items };
   }
+  if (ty && ty.set) {
+    const ptr = Number(view.getBigInt64(slotAddr, true));
+    const len = Number(view.getBigInt64(ptr, true));
+    const keysPtr = Number(view.getBigInt64(ptr + 16, true));
+    const items = [];
+    for (let i = 0; i < len; i++) {
+      items.push(readTypedValue(memory, view, keysPtr + i * 8, ty.set, meta));
+    }
+    return { kind: "set", items };
+  }
   if (ty && Array.isArray(ty.tuple)) {
     const ptr = Number(view.getBigInt64(slotAddr, true));
     const items = ty.tuple.map((et, idx) =>
@@ -628,6 +668,26 @@ function writeTypedValue(instance, slotAddr, snap, ty, meta, existingSlotValid =
     view.setBigInt64(hdr + 16, BigInt(data), true);
     for (let i = 0; i < len; i++) {
       if (!writeTypedValue(instance, data + i * 8, snap.items[i], ty.list, meta, false)) {
+        return false;
+      }
+    }
+    new DataView(instance.exports.memory.buffer).setBigInt64(slotAddr, BigInt(hdr), true);
+    return true;
+  }
+
+  if (ty && ty.set && snap.kind === "set" && Array.isArray(snap.items)) {
+    const len = snap.items.length;
+    const cap = Math.max(8, len);
+    const hdr = Number(alloc(32n));
+    const kp = Number(alloc(BigInt(cap * 8)));
+    const vp = Number(alloc(BigInt(cap * 8)));
+    const view = new DataView(instance.exports.memory.buffer);
+    view.setBigInt64(hdr, BigInt(len), true);
+    view.setBigInt64(hdr + 8, BigInt(cap), true);
+    view.setBigInt64(hdr + 16, BigInt(kp), true);
+    view.setBigInt64(hdr + 24, BigInt(vp), true);
+    for (let i = 0; i < len; i++) {
+      if (!writeTypedValue(instance, kp + i * 8, snap.items[i], ty.set, meta, false)) {
         return false;
       }
     }
