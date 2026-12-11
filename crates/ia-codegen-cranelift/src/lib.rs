@@ -37,7 +37,7 @@ use ia_ir::*;
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::str::FromStr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -141,65 +141,21 @@ struct JitTask {
     handle: Option<JoinHandle<()>>,
 }
 
-/// Hasher for 8-byte-aligned heap addresses: one multiply instead of SipHash.
-#[derive(Default)]
-struct PtrHasher(u64);
-
-impl std::hash::Hasher for PtrHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 << 8 | u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
-    }
-    fn write_i64(&mut self, v: i64) {
-        self.0 = ((v as u64) >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-}
-
-type PtrMap = HashMap<i64, usize, std::hash::BuildHasherDefault<PtrHasher>>;
-
 struct JitState {
     stdout: String,
     trap: Option<String>,
-    /// Live heap blocks (address -> byte size). Also lets `free` ignore static/foreign pointers.
-    allocations: PtrMap,
     storage: HashMap<String, String>,
-    live_allocs: i64,
-    live_bytes: i64,
     channels: HashMap<i64, JitChannel>,
     tasks: HashMap<i64, JitTask>,
     next_handle: i64,
 }
 
-impl Drop for JitState {
-    fn drop(&mut self) {
-        self.free_all();
-    }
-}
-
-fn heap_layout(bytes: usize) -> std::alloc::Layout {
-    std::alloc::Layout::from_size_align(bytes, 8).expect("heap block layout")
-}
-
 impl JitState {
-    fn free_all(&mut self) {
-        for (ptr, bytes) in self.allocations.drain() {
-            // SAFETY: every entry was produced by `alloc_zeroed` with this exact layout.
-            unsafe { std::alloc::dealloc(ptr as *mut u8, heap_layout(bytes)) };
-        }
-    }
-
     fn new() -> Self {
         Self {
             stdout: String::new(),
             trap: None,
-            allocations: PtrMap::default(),
             storage: HashMap::new(),
-            live_allocs: 0,
-            live_bytes: 0,
             channels: HashMap::new(),
             tasks: HashMap::new(),
             next_handle: 1,
@@ -212,6 +168,11 @@ struct SharedJitCtx {
     fn_table_ptrs: Vec<usize>,
     active_threads: AtomicUsize,
     chan_condvar: Condvar,
+    /// Heap counters for this run (lock-free on the alloc/free fast path).
+    live_allocs: AtomicI64,
+    live_bytes: AtomicI64,
+    /// Every block ever obtained from the system allocator this run, for teardown.
+    blocks: Mutex<Vec<usize>>,
 }
 
 impl SharedJitCtx {
@@ -221,23 +182,101 @@ impl SharedJitCtx {
             fn_table_ptrs,
             active_threads: AtomicUsize::new(0),
             chan_condvar: Condvar::new(),
+            live_allocs: AtomicI64::new(0),
+            live_bytes: AtomicI64::new(0),
+            blocks: Mutex::new(Vec::new()),
         })
     }
+
+    /// Fresh block from the system allocator; `cap` payload bytes, zeroed.
+    fn raw_block(&self, cap: usize) -> usize {
+        let raw = unsafe { std::alloc::alloc_zeroed(block_layout(cap)) };
+        if raw.is_null() {
+            std::alloc::handle_alloc_error(block_layout(cap));
+        }
+        let base = raw as usize;
+        let mut list = self.blocks.lock().unwrap();
+        set_word1(base, list.len() as u64);
+        list.push(base);
+        set_word0(base, BLOCK_MAGIC_BITS | LIVE_BIT | cap as u64);
+        base
+    }
+
+    /// Big block freed: unregister it and give the memory back now.
+    fn release_big(&self, base: usize, cap: usize) {
+        let idx = block_word1(base) as usize;
+        let mut list = self.blocks.lock().unwrap();
+        list.swap_remove(idx);
+        if let Some(&moved) = list.get(idx) {
+            set_word1(moved, idx as u64);
+        }
+        drop(list);
+        unsafe { std::alloc::dealloc(base as *mut u8, block_layout(cap)) };
+    }
+}
+
+impl Drop for SharedJitCtx {
+    /// Blocks still alive when the run ends are reclaimed here (the run is over).
+    fn drop(&mut self) {
+        let mut list = self.blocks.lock().unwrap();
+        for base in list.drain(..) {
+            let cap = (block_word0(base) & CAP_MASK) as usize;
+            unsafe { std::alloc::dealloc(base as *mut u8, block_layout(cap)) };
+        }
+    }
+}
+
+/// Heap block header (16 bytes before the payload):
+/// word0 = magic (top 16 bits) | live bit (bit 47) | payload capacity,
+/// word1 = index in `SharedJitCtx::blocks` (big blocks) / unused (small).
+/// Static string data is laid out with 16 zero bytes in front, so these reads say "not live".
+const BLOCK_HDR: usize = 16;
+const BLOCK_MAGIC_BITS: u64 = 0xA11C << 48;
+const LIVE_BIT: u64 = 1 << 47;
+const CAP_MASK: u64 = LIVE_BIT - 1;
+const SMALL_MAX: usize = 512;
+const CLASS_STEP: usize = 16;
+
+thread_local! {
+    /// Freed small blocks per size class (index = capacity / CLASS_STEP). Thread-local, so the
+    /// fast path takes no lock; a block freed on another thread lands in that thread's list.
+    static FREE_SMALL: RefCell<Vec<Vec<usize>>> =
+        RefCell::new(vec![Vec::new(); SMALL_MAX / CLASS_STEP + 1]);
+}
+
+fn block_word0(base: usize) -> u64 {
+    unsafe { *(base as *const u64) }
+}
+fn block_word1(base: usize) -> u64 {
+    unsafe { *((base + 8) as *const u64) }
+}
+fn set_word0(base: usize, v: u64) {
+    unsafe { *(base as *mut u64) = v }
+}
+fn set_word1(base: usize, v: u64) {
+    unsafe { *((base + 8) as *mut u64) = v }
+}
+fn block_layout(cap: usize) -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(BLOCK_HDR + cap, 16).expect("heap block layout")
+}
+
+/// Run `f` on the current thread's run context without cloning its `Arc`.
+fn with_ctx<R>(f: impl FnOnce(&SharedJitCtx) -> R) -> R {
+    JIT_CTX.with(|c| {
+        if let Some(ctx) = c.borrow().as_ref() {
+            return f(ctx);
+        }
+        let ctx = SharedJitCtx::new(Vec::new());
+        let r = f(&ctx);
+        *c.borrow_mut() = Some(ctx);
+        r
+    })
 }
 
 thread_local! {
     static JIT_CTX: RefCell<Option<Arc<SharedJitCtx>>> = const { RefCell::new(None) };
     /// Frame labels as pointers to static IA strings: decoded only when a trap is formatted.
     static TRACE_STACK: RefCell<Vec<i64>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Lock the current thread's JIT state without cloning its `Arc` (hot path for alloc/free).
-fn with_state<R>(f: impl FnOnce(&mut JitState) -> R) -> R {
-    JIT_CTX.with(|c| {
-        let mut opt = c.borrow_mut();
-        let ctx = opt.get_or_insert_with(|| SharedJitCtx::new(Vec::new()));
-        f(&mut ctx.inner.lock().unwrap())
-    })
 }
 
 fn current_ctx() -> Arc<SharedJitCtx> {
@@ -319,33 +358,49 @@ extern "C" fn rt_print_newline() {
 }
 
 extern "C" fn rt_alloc(size: i64) -> i64 {
-    let bytes = ((size.max(8) as usize) + 7) & !7;
-    // SAFETY: non-zero size, valid power-of-two alignment.
-    let raw = unsafe { std::alloc::alloc_zeroed(heap_layout(bytes)) };
-    if raw.is_null() {
-        std::alloc::handle_alloc_error(heap_layout(bytes));
-    }
-    let ptr = raw as i64;
-    with_state(|st| {
-        st.live_allocs += 1;
-        st.live_bytes += bytes as i64;
-        st.allocations.insert(ptr, bytes);
+    let p = ((size.max(8) as usize) + 7) & !7;
+    let small = p <= SMALL_MAX;
+    let cap = if small { p.next_multiple_of(CLASS_STEP) } else { p };
+    let reused = if small {
+        FREE_SMALL.with(|f| f.borrow_mut()[cap / CLASS_STEP].pop())
+    } else {
+        None
+    };
+    let base = match reused {
+        Some(base) => {
+            unsafe { std::ptr::write_bytes((base + BLOCK_HDR) as *mut u8, 0, cap) };
+            set_word0(base, BLOCK_MAGIC_BITS | LIVE_BIT | cap as u64);
+            base
+        }
+        None => with_ctx(|ctx| ctx.raw_block(cap)),
+    };
+    with_ctx(|ctx| {
+        ctx.live_allocs.fetch_add(1, Ordering::Relaxed);
+        ctx.live_bytes.fetch_add(cap as i64, Ordering::Relaxed);
     });
-    ptr
+    (base + BLOCK_HDR) as i64
 }
 
 extern "C" fn rt_free(ptr: i64) {
     if ptr == 0 {
         return;
     }
-    if let Some(bytes) = with_state(|st| {
-        let bytes = st.allocations.remove(&ptr)?;
-        st.live_allocs -= 1;
-        st.live_bytes -= bytes as i64;
-        Some(bytes)
-    }) {
-        // SAFETY: `ptr` was live in the registry, so it came from `rt_alloc` with this layout.
-        unsafe { std::alloc::dealloc(ptr as *mut u8, heap_layout(bytes)) };
+    let base = ptr as usize - BLOCK_HDR;
+    let w0 = block_word0(base);
+    // Not a live block of ours (double free, static data, foreign pointer): ignore.
+    if (w0 & !CAP_MASK) != BLOCK_MAGIC_BITS | LIVE_BIT {
+        return;
+    }
+    let cap = (w0 & CAP_MASK) as usize;
+    set_word0(base, w0 & !LIVE_BIT);
+    with_ctx(|ctx| {
+        ctx.live_allocs.fetch_sub(1, Ordering::Relaxed);
+        ctx.live_bytes.fetch_sub(cap as i64, Ordering::Relaxed);
+    });
+    if cap <= SMALL_MAX {
+        FREE_SMALL.with(|f| f.borrow_mut()[cap / CLASS_STEP].push(base));
+    } else {
+        with_ctx(|ctx| ctx.release_big(base, cap));
     }
 }
 
@@ -353,15 +408,16 @@ extern "C" fn rt_is_live(ptr: i64) -> i64 {
     if ptr == 0 {
         return 0;
     }
-    with_state(|st| i64::from(st.allocations.contains_key(&ptr)))
+    let w0 = block_word0(ptr as usize - BLOCK_HDR);
+    i64::from((w0 & !CAP_MASK) == BLOCK_MAGIC_BITS | LIVE_BIT)
 }
 
 extern "C" fn rt_live_allocs() -> i64 {
-    current_ctx().inner.lock().unwrap().live_allocs
+    with_ctx(|ctx| ctx.live_allocs.load(Ordering::Relaxed))
 }
 
 extern "C" fn rt_live_bytes() -> i64 {
-    current_ctx().inner.lock().unwrap().live_bytes
+    with_ctx(|ctx| ctx.live_bytes.load(Ordering::Relaxed))
 }
 
 fn alloc_ia_str(s: &str) -> i64 {
@@ -1214,11 +1270,9 @@ fn finish_jit_run(shared: &Arc<SharedJitCtx>) -> NativeRunResult {
         stdout: std::mem::take(&mut st.stdout),
         trap: st.trap.take(),
     };
-    st.free_all();
+    FREE_SMALL.with(|f| f.borrow_mut().iter_mut().for_each(Vec::clear));
     st.channels.clear();
     st.tasks.clear();
-    st.live_allocs = 0;
-    st.live_bytes = 0;
     res
 }
 
@@ -1728,7 +1782,9 @@ fn compile_into_module<M: Module>(
     // 2. Define static string data objects `{ len: i64, bytes: [u8] }`
     let mut data_ids: Vec<DataId> = Vec::with_capacity(ir_module.strings.len());
     for (i, s) in ir_module.strings.iter().enumerate() {
-        let mut bytes = Vec::with_capacity(8 + s.len());
+        // 16 zero bytes in front: the allocator header reads as "not live" (see BLOCK_HDR).
+        let mut bytes = Vec::with_capacity(16 + 8 + s.len());
+        bytes.extend_from_slice(&[0u8; 16]);
         bytes.extend_from_slice(&(s.len() as i64).to_le_bytes());
         bytes.extend_from_slice(s.as_bytes());
         let mut desc = DataDescription::new();
@@ -2190,7 +2246,8 @@ impl<'a, M: Module> ClFnCompiler<'a, M> {
     fn emit_str_addr(&mut self, sid: StrId) -> Value {
         let did = self.data_ids[sid.0 as usize];
         let gv = self.module.declare_data_in_func(did, self.builder.func);
-        self.builder.ins().symbol_value(self.ptr_ty, gv)
+        let base = self.builder.ins().symbol_value(self.ptr_ty, gv);
+        self.builder.ins().iadd_imm_s(base, 16)
     }
 
     fn compile_expr(&mut self, expr: &IrExpr) -> Value {
