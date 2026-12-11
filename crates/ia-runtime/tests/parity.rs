@@ -2368,3 +2368,41 @@ fn parity_integer_division_by_zero_traps_identically() {
     assert_eq!(out.stdout, "4\n");
     assert!(out.trap.as_deref().is_some_and(|t| t.contains("division by zero")), "{out:?}");
 }
+
+#[test]
+fn parity_method_chains_free_intermediates_and_closure_envs() {
+    let out = eval_parity(
+        r#"
+struct P { n: i64, name: str }
+pub fn main() [io] {
+    let b0 = heap_live_allocs()
+    for i in 0..50 {
+        let t = [1, 2, 3, 4].map(|x| x * 3).filter(|x| x % 2 == 0).fold(0, |a, x| a + x)
+    }
+    let leaked = heap_live_allocs() - b0
+    println(f"leaked={leaked}")
+    let base = 10
+    let words = ["a", "bb", "ccc"]
+    let f = |x: i64| x + base
+    let ys = [1, 2, 3].map(f)
+    let zs = ys.filter(|x| x > base + 1).map(|x| x * 2)
+    let total = zs.fold(0, |a, x| a + x)
+    let lens = words.map(|w| w.len()).filter(|n| n > 1)
+    let ps = [P { n: 1, name: "x" }, P { n: 2, name: "y" }].filter(|p| p.n > 1)
+    let first = ps.get(0)
+    let hit = words.find(|w| w.len() == 2) ?? "none"
+    let any3 = words.any(|w| w.len() == 3)
+    let opt = some(4).map(|v| v + base).and_then(|v| if v > 5 { some(v) } else { none }) ?? 0
+    println(f"{ys.len()} {zs.len()} {total} {lens.len()} {hit} {any3} {opt}")
+    match first { some(p) => println(p.name), none => println("none") }
+    println(f(1))
+}
+"#,
+    );
+    assert!(out.trap.is_none(), "{out:?}");
+    assert_eq!(out.stdout, "leaked=0
+3 2 50 2 bb true 14
+y
+11
+", "{out:?}");
+}

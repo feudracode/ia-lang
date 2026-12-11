@@ -423,7 +423,7 @@ struct Lowerer<'a> {
     /// Plain user fns returning `str` whose every result is a fresh allocation (callers own it).
     fresh_ret_fns: std::collections::HashSet<String>,
     /// While lowering a method on a fresh `Option`/`Result` receiver: (receiver span, temp).
-    recv_override: Option<((usize, usize), LocalId)>,
+    overrides: Vec<((usize, usize), LocalId)>,
     strings: Vec<String>,
     string_map: HashMap<String, StrId>,
     fn_ids: HashMap<String, FnId>,
@@ -460,7 +460,7 @@ impl<'a> Lowerer<'a> {
             checked,
             borrowed_params: HashMap::new(),
             fresh_ret_fns: std::collections::HashSet::new(),
-            recv_override: None,
+            overrides: Vec::new(),
             strings: Vec::new(),
             string_map: HashMap::new(),
             fn_ids: HashMap::new(),
@@ -550,6 +550,14 @@ impl<'a> Lowerer<'a> {
             ExprKind::Binary { op: BinOp::Add, .. } => true,
             // Callers only ask in a struct-typed context: a literal is a fresh flat block.
             ExprKind::StructLit { .. } => true,
+            // `[a, b]` and `xs.map(f)` / `xs.filter(p)` build a new list nobody else references.
+            ExprKind::ListLit(_) => true,
+            ExprKind::Call { callee, .. } if matches!(cx.ty(value), Some(Ty::List(_))) => matches!(
+                &callee.kind,
+                ExprKind::Field { target, field }
+                    if matches!(field.as_str(), "map" | "filter")
+                        && matches!(cx.ty(target), Some(Ty::List(_)))
+            ),
             // Option/Result constructors and producers allocate a new tagged wrapper.
             ExprKind::Some(_) | ExprKind::None | ExprKind::Ok(_) | ExprKind::Err(_) => true,
             ExprKind::Call { callee, .. }
@@ -2610,10 +2618,9 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
     }
 
     fn lower_expr(&mut self, expr: &Expr, out: &mut Vec<IrStmt>) -> IrExpr {
-        if let Some((span, l)) = self.lowerer.recv_override
-            && span == (expr.span.start, expr.span.end)
-        {
-            return IrExpr::LocalGet(l);
+        let key = (expr.span.start, expr.span.end);
+        if let Some((_, l)) = self.lowerer.overrides.iter().find(|(sp, _)| *sp == key) {
+            return IrExpr::LocalGet(*l);
         }
         let raw = self.lower_expr_inner(expr, out);
         if let Some((concrete, tr_name)) = self.dyn_coercion(expr.span) {
@@ -3183,26 +3190,60 @@ impl<'a, 'b> FnBuilder<'a, 'b> {
                             return self.lower_dyn_method_call(target, tr_name, m_name, args, &ty, out);
                         }
                         if resolved_fn.starts_with("__method__") {
-                            let consumes = resolved_fn
-                                .rsplit("__")
-                                .next()
-                                .is_some_and(is_option_consuming_method);
-                            if consumes
-                                && matches!(self.expr_ty(target), Ty::Option(_) | Ty::Result(..))
-                                && self.is_fresh_str_init(target)
-                            {
-                                let tv = self.lower_expr(target, out);
-                                let t = self.alloc_local("__recv_tmp", IrType::I64);
-                                out.push(IrStmt::SetLocal { local: t, value: tv });
-                                let saved = self
-                                    .lowerer
-                                    .recv_override
-                                    .replace(((target.span.start, target.span.end), t));
+                            let mname = resolved_fn.rsplit("__").next().unwrap_or("");
+                            let recv_ty = self.expr_ty(target);
+                            let is_list = matches!(recv_ty, Ty::List(_));
+                            let consumes = if is_list {
+                                is_list_consuming_method(mname)
+                            } else {
+                                is_option_consuming_method(mname)
+                            };
+                            let consume_recv = consumes
+                                && (is_list || matches!(recv_ty, Ty::Option(_) | Ty::Result(..)))
+                                && self.is_fresh_str_init(target);
+                            let kind = resolved_fn
+                                .strip_prefix("__method__")
+                                .and_then(|r| r.split_once("__"))
+                                .map_or("", |(k, _)| k);
+                            // Closure literals passed to these methods die with the call: free their env.
+                            let closure_args: Vec<&Expr> = if closure_not_retained(kind, mname) {
+                                args.iter().filter(|a| matches!(a.kind, ExprKind::Closure { .. })).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            if consume_recv || !closure_args.is_empty() {
+                                let mark = self.lowerer.overrides.len();
+                                let mut recv_tmp = None;
+                                if consume_recv {
+                                    let tv = self.lower_expr(target, out);
+                                    let t = self.alloc_local("__recv_tmp", IrType::I64);
+                                    out.push(IrStmt::SetLocal { local: t, value: tv });
+                                    self.lowerer.overrides.push(((target.span.start, target.span.end), t));
+                                    recv_tmp = Some(t);
+                                }
+                                let mut env_tmps = Vec::new();
+                                for a in &closure_args {
+                                    let cv = self.lower_expr(a, out);
+                                    let l = self.alloc_local("__clo_env", IrType::I64);
+                                    out.push(IrStmt::SetLocal { local: l, value: cv });
+                                    self.lowerer.overrides.push(((a.span.start, a.span.end), l));
+                                    env_tmps.push(l);
+                                }
                                 let r = self.lower_builtin_method_call(&resolved_fn, target, args, &ty, out);
-                                self.lowerer.recv_override = saved;
+                                self.lowerer.overrides.truncate(mark);
                                 let res = self.alloc_local("__recv_res", IrType::slot_type(&ty));
                                 out.push(IrStmt::SetLocal { local: res, value: r });
-                                emit_free(IrExpr::LocalGet(t), out);
+                                if let Some(t) = recv_tmp {
+                                    if is_list {
+                                        // Header and element array go; the elements live on elsewhere.
+                                        self.emit_single_drop(t, DropAction::FreeList, out);
+                                    } else {
+                                        emit_free(IrExpr::LocalGet(t), out);
+                                    }
+                                }
+                                for l in env_tmps {
+                                    emit_free(IrExpr::LocalGet(l), out);
+                                }
                                 return IrExpr::LocalGet(res);
                             }
                             return self.lower_builtin_method_call(&resolved_fn, target, args, &ty, out);
@@ -10803,6 +10844,25 @@ fn is_scalar_read_method(method: &str) -> bool {
 /// Option/Result methods that read the tag or payload and never keep the wrapper itself.
 fn is_option_consuming_method(method: &str) -> bool {
     matches!(method, "is_some" | "is_none" | "is_ok" | "is_err" | "unwrap" | "unwrap_or")
+}
+
+/// Builtin methods that call their closure argument during the call and never store it.
+fn closure_not_retained(kind: &str, method: &str) -> bool {
+    match kind {
+        "list" => matches!(method, "map" | "filter" | "fold" | "find" | "any" | "all"),
+        "option" => matches!(method, "map" | "and_then"),
+        "result" => method == "map",
+        _ => false,
+    }
+}
+
+/// List methods that read the receiver and never keep a reference to it (results are scalars,
+/// fresh values or elements, not the list itself).
+fn is_list_consuming_method(method: &str) -> bool {
+    matches!(
+        method,
+        "map" | "filter" | "fold" | "find" | "any" | "all" | "len" | "is_empty" | "join" | "contains"
+    )
 }
 
 /// Builtins returning a newly allocated `Option`/`Result` wrapper.
